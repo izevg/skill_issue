@@ -1,0 +1,15 @@
+# cargo-mutants settings for the skill-issue workspace.
+# See docs/recipes/testing-and-mutants.md and .github/scripts/run-mutants.sh.
+# run-mutants.sh passes --output "$HOME/.cache/skill-issue/mutants/..." per cache key
+# (cargo-mutants does not expand `~` in TOML `output`).
+
+# Debug info slows mutant builds down (pair with `[profile.mutants]` in Cargo.toml).
+profile = "mutants"
+
+# Real-boundary SQLite, MCP, and hook tests need headroom under parallel load.
+timeout_multiplier = 3
+minimum_test_timeout = 60
+
+# Every mutant is either caught by a test or a gap to close. Add an entry here, with a
+# concrete equivalence or platform justification, only for a mutant that cannot be tested.
+exclude_re = []

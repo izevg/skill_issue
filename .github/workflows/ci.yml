@@ -1,0 +1,239 @@
+name: ci
+
+# Enforces the quality gates from AGENTS.md on every push to main/release/* and every PR.
+# Tools come from .mise.toml through mise so versions stay pinned in one place.
+
+on:
+  push:
+    branches: [main, "release/*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rule-of-four:
+    name: rule of four
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: bash .github/scripts/rule-of-four.sh
+
+  docs-and-links:
+    name: docs and links
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # jdx/mise-action v5.2.9
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d
+        with:
+          install_args: python uv
+      - name: Verify relative Markdown links and anchors
+        run: uv run --script .github/scripts/verify-links.py
+
+  quality-and-slop:
+    name: quality and slop
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # jdx/mise-action v5.2.9
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d
+        with:
+          install_args: aqua:koalaman/shellcheck aqua:rhysd/actionlint node pnpm python
+      - name: Install pinned hookah 0.8.0
+        env:
+          HOOKAH_VERSION: "0.8.0"
+          HOOKAH_SHA256: "ca17b12a27c1ff8b9a5e157a625cd27b5f997249775e2ce1beaa87c0ef513fad"
+        run: |
+          archive="hookah-${HOOKAH_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          url="https://github.com/izevg/hookah/releases/download/v${HOOKAH_VERSION}/${archive}"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL "$url" -o "$tmp_dir/$archive"
+          printf '%s  %s\n' "$HOOKAH_SHA256" "$tmp_dir/$archive" | sha256sum -c -
+          tar -xzf "$tmp_dir/$archive" -C "$tmp_dir"
+          mkdir -p "$RUNNER_TEMP/hookah-bin"
+          cp "$tmp_dir/hookah-${HOOKAH_VERSION}-x86_64-unknown-linux-musl/hookah" "$RUNNER_TEMP/hookah-bin/hookah"
+          chmod +x "$RUNNER_TEMP/hookah-bin/hookah"
+          echo "$RUNNER_TEMP/hookah-bin" >>"$GITHUB_PATH"
+          "$RUNNER_TEMP/hookah-bin/hookah" --version
+      - name: Lint shell scripts
+        run: shellcheck .github/scripts/*.sh
+      - name: Lint GitHub Actions workflows
+        run: actionlint
+      - name: Run pinned polyscan structural health check
+        run: bash .github/scripts/run-polyscan.sh
+      - name: Run mandatory hookah slop and hygiene audit
+        run: bash .github/scripts/verify-slop.sh
+
+  formal-verification:
+    name: formal verification (Lean 4 + Z3/Z3py + Specular TLC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Determine whether formal gate is mandatory
+        id: mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          required=true
+          reason="mandatory on ${EVENT_NAME} (${REF_NAME})"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ -d formal || -f Cargo.toml || -d crates ]]; then
+              reason="formal/ or product workspace present"
+            else
+              changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+              if printf '%s\n' "$changed" | grep -Eq '^(formal/|Cargo\.toml$|crates/)'; then
+                reason="PR modifies formal/ or product code"
+              else
+                required=false
+                reason="governance-only bootstrap PR without formal/ or product code"
+              fi
+            fi
+          fi
+          printf 'required=%s\n' "$required" >>"$GITHUB_OUTPUT"
+          if [[ "$required" == "false" ]]; then
+            echo "::notice::bootstrap-only: ${reason}; formal verification skipped (NOT a formal pass)"
+          else
+            echo "formal gate required: ${reason}"
+          fi
+      # jdx/mise-action v5.2.9
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d
+        if: steps.mode.outputs.required == 'true'
+        with:
+          install_args: python uv java
+      - name: Provision Z3, Lean 4, and Specular TLC JARs
+        if: steps.mode.outputs.required == 'true'
+        run: |
+          if [[ ! -d formal ]]; then
+            echo "::error::formal/ directory is missing; formal verification is mandatory (${{ github.ref }})"
+            exit 1
+          fi
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends z3
+          bash .github/scripts/install-formal-tools.sh
+      - name: Run unified formal verification gates
+        if: steps.mode.outputs.required == 'true'
+        run: bash .github/scripts/verify-formal.sh
+
+  rust-test:
+    name: rust test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      # Keep byte-for-byte line endings on Windows fixtures.
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check workspace presence
+        id: ws
+        run: |
+          if [[ -f Cargo.toml ]]; then
+            echo "present=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "present=false" >>"$GITHUB_OUTPUT"
+            echo "Cargo.toml not present yet; skipping Rust checks until Wave 3 lands"
+          fi
+      # jdx/mise-action v5.2.9
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d
+        if: steps.ws.outputs.present == 'true'
+        with:
+          install_args: rust
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.ws.outputs.present == 'true'
+      - name: Format
+        if: steps.ws.outputs.present == 'true' && matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: steps.ws.outputs.present == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        if: steps.ws.outputs.present == 'true'
+        run: cargo test --workspace --no-fail-fast
+
+  mutation:
+    name: mutation (changed code)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      MUTANTS_BASE: origin/${{ github.base_ref }}
+      MUTANTS_JOBS: "3"
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Check workspace presence
+        id: ws
+        run: |
+          if [[ -f Cargo.toml ]]; then
+            echo "present=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "present=false" >>"$GITHUB_OUTPUT"
+            echo "Cargo.toml not present yet; skipping mutation testing until Wave 3 lands"
+          fi
+      # jdx/mise-action v5.2.9
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d
+        if: steps.ws.outputs.present == 'true'
+        with:
+          install_args: rust cargo:cargo-mutants
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.ws.outputs.present == 'true'
+      - name: Resolve pinned mutation cache
+        id: mutation-cache
+        if: steps.ws.outputs.present == 'true'
+        run: |
+          rustc_version="$(rustc --version)"
+          cargo_version="$(cargo --version)"
+          mutants_version="$(cargo mutants --version)"
+          env_key="$(
+            {
+              printf '%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "$rustc_version" "$cargo_version" "$mutants_version"
+              sha256sum Cargo.lock .cargo/mutants.toml
+            } | sha256sum | cut -d ' ' -f 1
+          )"
+          cache_path="$(MUTANTS_ENV_KEY="$env_key" bash .github/scripts/run-mutants.sh --cache-path)"
+          cache_id="$(printf '%s' "$cache_path" | sha256sum | cut -d ' ' -f 1)"
+          printf 'MUTANTS_ENV_KEY=%s\n' "$env_key" >>"$GITHUB_ENV"
+          printf 'path=%s\nkey=mutants-%s\n' "$cache_path" "$cache_id" >>"$GITHUB_OUTPUT"
+      # actions/cache v6.1.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.ws.outputs.present == 'true'
+        with:
+          path: ${{ steps.mutation-cache.outputs.path }}
+          key: ${{ steps.mutation-cache.outputs.key }}
+      - name: Run incremental PR-scoped mutation testing
+        if: steps.ws.outputs.present == 'true'
+        run: bash .github/scripts/run-mutants.sh
