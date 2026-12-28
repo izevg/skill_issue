@@ -1,0 +1,124 @@
+{
+  "smt_models": {
+    "smt/activation_hysteresis.smt2": [
+      "THM-ACT-01",
+      "THM-ACT-02",
+      "THM-ACT-02-OVERFLOW",
+      "THM-ACT-03",
+      "THM-ACT-04",
+      "THM-ACT-05-BASE",
+      "THM-ACT-05-STEP",
+      "THM-ACT-06",
+      "THM-ACT-06-FIXTURE-69",
+      "THM-ACT-06-C1"
+    ],
+    "smt/circuit_breaker_and_replay.smt2": [
+      "THM-CB-02",
+      "THM-CB-03-CLAIM",
+      "THM-CB-03-HALF-OPEN",
+      "THM-CB-03-CLOSED",
+      "THM-SM-07",
+      "THM-SM-11"
+    ],
+    "smt/path_and_patch.smt2": [
+      "THM-PATH-01",
+      "THM-PATH-01-READ",
+      "THM-PATH-04-PREFIX",
+      "THM-PATH-04-NO-IO",
+      "THM-PATH-04",
+      "THM-PATCH-01"
+    ],
+    "smt/quantization_and_rank.smt2": [
+      "THM-RANK-02-ORDER",
+      "THM-RANK-02-SIGNED-ZERO",
+      "THM-RANK-04-RANGE",
+      "THM-RANK-04-MONOTONIC",
+      "THM-RANK-04-FIXTURES"
+    ],
+    "governor/governor.smt2": [
+      "THM-RG-01",
+      "THM-RG-02",
+      "THM-RG-03",
+      "THM-GOV-01-DEBIT",
+      "THM-GOV-01-CEILING",
+      "THM-GOV-02-CACHE"
+    ]
+  },
+  "py_obligations": {
+    "py/activation_proofs.py": [
+      {"id": "THM-ACT-01: coupled required/optional caps", "expected": "unsat"},
+      {"id": "THM-ACT-02: unified partition post-hysteresis abstention", "expected": "unsat"},
+      {"id": "THM-ACT-03: deadband hysteresis stability", "expected": "unsat"},
+      {"id": "THM-ACT-04: integer EMA boundedness", "expected": "unsat"},
+      {"id": "THM-ACT-05: inductive symmetric conflict exclusion", "expected": "unsat"},
+      {"id": "THM-ACT-06: exact rendered token budget", "expected": "unsat"},
+      {"id": "THM-ACT-06b: 69-byte UTF-8 wrapper & escape edge", "expected": "unsat"},
+      {"id": "NEG-ACT-01: missing cap guard witness", "expected": "sat"},
+      {"id": "NEG-ACT-02: premature global floor kill witness", "expected": "sat"},
+      {"id": "NEG-ACT-03: missing hysteresis drops Required", "expected": "sat"},
+      {"id": "NEG-ACT-04: broken EMA weights overflow", "expected": "sat"},
+      {"id": "NEG-ACT-05: asymmetric conflict breaks induction", "expected": "sat"},
+      {"id": "NEG-ACT-06: 48-byte wrapper undercount at 17 tokens", "expected": "sat"}
+    ],
+    "py/ranking_proofs.py": [
+      {"id": "THM-RANK-02: strict total order on scoped keys", "expected": "unsat"},
+      {"id": "THM-RANK-02: IEEE-754 signed zero maps to 0", "expected": "unsat"},
+      {"id": "THM-RANK-02: equal-score cross-scope tiebreak", "expected": "unsat"},
+      {"id": "THM-RANK-04: quantization range and clamp", "expected": "unsat"},
+      {"id": "THM-RANK-04: quantization monotonicity", "expected": "unsat"},
+      {"id": "THM-RANK-04: exact decimal & IEEE-754 fixtures", "expected": "unsat"},
+      {"id": "NEG-RANK-04: half-to-even differs at 0.35005", "expected": "sat"},
+      {"id": "NEG-RANK-04: unclamped quantization exceeds 10000", "expected": "sat"},
+      {"id": "NEG-RANK-02: missing scope tiebreak breaks totality", "expected": "sat"}
+    ],
+    "py/state_and_breaker_proofs.py": [
+      {"id": "THM-CB-02: closed failure threshold, auth & epoch fence", "expected": "unsat"},
+      {"id": "THM-CB-03: full claim/takeover/policy/epoch machine", "expected": "unsat"},
+      {"id": "THM-SM-07: receipt, apply & push_attempt interleaving", "expected": "unsat"},
+      {"id": "THM-SM-11: recommended binding suppression", "expected": "unsat"},
+      {"id": "NEG-CB-02: off-by-one threshold witness", "expected": "sat"},
+      {"id": "NEG-CB-03a: open cooldown bypass witness", "expected": "sat"},
+      {"id": "NEG-CB-03b: takeover at exact lease boundary", "expected": "sat"},
+      {"id": "NEG-CB-03c: wrong owner commits witness", "expected": "sat"},
+      {"id": "NEG-CB-03d: missing epoch fence witness", "expected": "sat"},
+      {"id": "NEG-CB-03e: expired owner commits before takeover", "expected": "sat"},
+      {"id": "NEG-CB-03f: stale closed completion witness", "expected": "sat"},
+      {"id": "NEG-SM-07a: equal-watermark duplicate apply after prune", "expected": "sat"},
+      {"id": "NEG-SM-07b: missing tombstone revives session", "expected": "sat"},
+      {"id": "NEG-SM-11: pin bypasses recommended suppression", "expected": "sat"}
+    ],
+    "py/safety_proofs.py": [
+      {"id": "THM-PATH-01: rooted walk & separate read handle", "expected": "unsat"},
+      {"id": "THM-PATH-04: pre-I/O & symlink target lexical rejection", "expected": "unsat"},
+      {"id": "THM-PATCH-01: ownership-keyed doc patch idempotence", "expected": "unsat"},
+      {"id": "NEG-PATH-01: string prefix accepts /a/bc/x", "expected": "sat"},
+      {"id": "NEG-PATH-04a: missing '..' underflow opens path", "expected": "sat"},
+      {"id": "NEG-PATH-04b: unscanned symlink target opens path", "expected": "sat"},
+      {"id": "NEG-PATCH-01: blind append breaks doc idempotence", "expected": "sat"}
+    ],
+    "governor/governor_proofs.py": [
+      {"id": "THM-GOV-01a: atomic serialized two-writer debit enforces exact +1, caps, and expiry", "expected": "unsat"},
+      {"id": "THM-GOV-01b: exact ceiling coverage for 64/15 and totals 6 (64) / 11 (128)", "expected": "unsat"},
+      {"id": "THM-GOV-01c: exact 429 retry_until_ms maximum never shortens embargo", "expected": "unsat"},
+      {"id": "THM-GOV-02: decide() enforces 11-field cache equality and zero debit on skip/hit", "expected": "unsat"},
+      {"id": "NEG-GOV-01a: stale-read-then-write debit race overshoots cap", "expected": "sat"},
+      {"id": "NEG-GOV-01b: missing 429 retry_until_ms embargo grants during backoff", "expected": "sat"},
+      {"id": "NEG-GOV-01c: omitting cooldown shortens 429 embargo when cooldown dominates", "expected": "sat"},
+      {"id": "NEG-GOV-01d: omitting Retry-After shortens 429 embargo when Retry-After dominates", "expected": "sat"},
+      {"id": "NEG-GOV-02a: non-strict TTL <= accepts expired cache at exact boundary", "expected": "sat"},
+      {"id": "NEG-GOV-02b: cache key omitting policy revision or group boundaries serves mismatch", "expected": "sat"},
+      {"id": "WIT-GOV-01: eligible prompt within cap and outside backoff grants permit", "expected": "sat"},
+      {"id": "WIT-GOV-02: authorized fresh matching cache hit serves with zero debit", "expected": "sat"}
+    ],
+    "governor/read_guard_proofs.py": [
+      {"id": "THM-RG-01: filtered/ranged/truncated/unverifiable read never promotes", "expected": "unsat"},
+      {"id": "THM-RG-02: new native presence requires full candidate and authorized branch", "expected": "unsat"},
+      {"id": "THM-RG-03: 64-bit TouchSet OR, idempotence, partial clear, and reset isolation", "expected": "unsat"},
+      {"id": "NEG-RG-01: missing full-candidate guard promotes filtered read", "expected": "sat"},
+      {"id": "NEG-RG-02: missing host visibility receipt promotes unsolicited read", "expected": "sat"},
+      {"id": "NEG-RG-03: naive pending=0 clear drops concurrent distinct touch", "expected": "sat"},
+      {"id": "WIT-RG-02a: pending full candidate reaches delivered with MCP/CLI parity", "expected": "sat"},
+      {"id": "WIT-RG-02b: unsolicited full candidate reaches delivered with MCP/CLI parity", "expected": "sat"}
+    ]
+  }
+}

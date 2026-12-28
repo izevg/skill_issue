@@ -1,0 +1,8 @@
+name = "skill-issue-formal"
+defaultTargets = ["SkillIssueFormal"]
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "SkillIssueFormal"
