@@ -1,0 +1,5 @@
+/target
+.DS_Store
+/formal/lean/.lake
+/mutants.out
+/mutants.out.old
