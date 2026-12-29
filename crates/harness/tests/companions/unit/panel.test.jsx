@@ -1,15 +1,34 @@
 // @vitest-environment happy-dom
 
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 import Panel, { setup } from '../../../src/plugins/orca/plugin/src/panel.tsx';
-import { parseSessions, parseSkills } from '../../../src/plugins/orca/plugin/src/protocol.ts';
+import { healthInfo, parseSessions, parseSkills, tokenStats } from '../../../src/plugins/orca/plugin/src/protocol.ts';
 import producer from '../fixtures/producer-v1.json';
 import { Host, mountRequests } from './panel-host.jsx';
 
 const { http: fixture } = producer;
 afterEach(cleanup);
+afterEach(() => vi.restoreAllMocks());
+
+function sampleDashboard(sessions = [], patch = {}) {
+  return {
+    workspaceId: 'workspace', name: 'Fixture', sessions, worktrees: [],
+    health: 'Scorer closed', metrics: 'unknown saved, unknown baseline, unknown recommendations, unknown loads',
+    healthInfo: healthInfo(fixture.health), tokenStats: tokenStats({}), uiUrl: 'http://127.0.0.1:45123', ...patch,
+  };
+}
+
+async function mountPanel(handlers) {
+  mountRequests({
+    'skill-issue.settings': () => ({ binary: 'skill-issue', setup: 'suggest' }),
+    ...handlers,
+  });
+  render(<Host Panel={Panel} />);
+  await act(async () => setup({ subscriptions: [] }));
+  return userEvent.setup();
+}
 
 test('Orca panel renders live session counts and pins the explicitly selected child', async () => {
   const sessions = parseSessions(fixture.sessions);
@@ -37,4 +56,77 @@ test('Orca panel renders live session counts and pins the explicitly selected ch
   expect(screen.getByText(/Delivered 0 · Recommended 1/).textContent).toContain('Stale 0');
   expect(requests).toEqual([{ workspaceId: 'workspace', key: sessions[child].key, generation: 1,
     root: 'global', skill: 'pdf-extract', action: 'pin', enabled: true }]);
+});
+
+test('Orca refresh announces the request and updates the timestamp even without new sessions', async () => {
+  const pending = Promise.withResolvers();
+  const initialTime = Date.now() - 10_000;
+  const now = vi.spyOn(Date, 'now').mockReturnValue(initialTime);
+  const dashboard = vi.fn().mockReturnValueOnce(sampleDashboard()).mockReturnValueOnce(pending.promise);
+  const user = await mountPanel({ 'skill-issue.dashboard': dashboard });
+  const actions = within(screen.getByRole('toolbar', { name: 'Panel actions' }));
+  const refresh = actions.getByRole('button', { name: 'Refresh' });
+  const initial = screen.getByText(/Updated/).querySelector('time').dateTime;
+  now.mockReturnValue(initialTime + 10_000);
+
+  await user.click(refresh);
+  const loading = {
+    spinner: screen.getByRole('status').textContent,
+    disabled: refresh.disabled,
+    timestamp: screen.queryByText(/Updated/),
+  };
+  await act(async () => pending.resolve(sampleDashboard()));
+
+  expect(loading).toEqual({ spinner: 'Refreshing status…', disabled: true, timestamp: null });
+  expect(refresh.disabled).toBe(false);
+  expect(screen.queryByRole('status')).toBeNull();
+  expect(screen.getByText(/Updated/).querySelector('time').dateTime).not.toBe(initial);
+  expect(dashboard).toHaveBeenCalledTimes(2);
+});
+
+test('Orca explains how to start tracking sessions and shows only known accounting values', async () => {
+  const user = await mountPanel({ 'skill-issue.dashboard': () => sampleDashboard() });
+
+  const title = screen.getByRole('heading', { name: 'No sessions in this worktree' });
+  const guidance = screen.getByText(/Run a prompt in Codex, Claude, Antigravity, or Cursor/);
+  await user.click(screen.getByRole('tab', { name: 'Health' }));
+
+  expect(title.textContent).toBe('No sessions in this worktree');
+  expect(guidance.textContent).toContain('Tracked skills and token savings appear here automatically.');
+  expect(screen.getByText('No completed session accounting yet')).toBeTruthy();
+  expect(screen.queryByText(/unknown saved/)).toBeNull();
+});
+
+test('Orca tabs show structured details and a dismissible read-only skill preview', async () => {
+  const session = parseSessions(fixture.sessions).find(row => row.child === 'agent');
+  const skills = parseSkills(fixture.detail);
+  const control = vi.fn().mockResolvedValue('# Skill instructions');
+  const user = await mountPanel({
+    'skill-issue.dashboard': () => sampleDashboard([session], { tokenStats: tokenStats({ scorer_tokens_est: 0 }) }),
+    'skill-issue.session': () => skills,
+    'skill-issue.control': control,
+  });
+
+  await user.click(screen.getByRole('button', { name: 'Preview' }));
+  const preview = screen.getByText('# Skill instructions');
+  await user.click(screen.getByRole('button', { name: 'Close' }));
+  const closed = screen.queryByText('# Skill instructions');
+  await user.click(screen.getByRole('tab', { name: 'Health' }));
+  const health = within(screen.getByRole('tabpanel', { name: 'Health' }));
+  const stats = ['Indexed skills', 'Circuit breaker', 'Scorer tokens', 'fixture@1.0.0']
+    .map(label => health.getByText(label).textContent);
+  await user.click(screen.getByRole('tab', { name: 'Settings' }));
+  const settings = within(screen.getByRole('tabpanel', { name: 'Settings' }));
+  const harness = settings.getByRole('combobox', { name: 'Setup harness' }).value;
+  const executable = settings.getByRole('textbox', { name: 'skill-issue executable' }).value;
+  await user.click(screen.getByRole('tab', { name: 'Sessions' }));
+
+  expect(preview.textContent).toBe('# Skill instructions');
+  expect(preview.dataset.language).toBe('markdown');
+  expect(closed).toBeNull();
+  expect(control).toHaveBeenCalledWith(expect.objectContaining({ action: 'preview', key: session.key }));
+  expect(stats).toEqual(['Indexed skills', 'Circuit breaker', 'Scorer tokens', 'fixture@1.0.0']);
+  expect(harness).toBe('codex');
+  expect(executable).toBe('skill-issue');
+  expect(screen.getByRole('tabpanel', { name: 'Sessions' })).toBeTruthy();
 });

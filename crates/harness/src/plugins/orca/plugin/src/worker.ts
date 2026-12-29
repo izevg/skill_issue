@@ -5,12 +5,11 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
-  doctorReport, envelope, errorMessage, healthSummary, origin, parseSessions, parseSkills, previewPath, record, selectedSession,
-  settings, skillPath, tokenSummary, type Control, type Dashboard, type Session
+  doctorReport, envelope, errorMessage, healthInfo, healthSummary, origin, parseSessions, parseSkills, previewPath,
+  record, selectedSession, settings, skillPath, tokenStats, tokenSummary, type Control, type Dashboard, type Session
 } from './protocol'
 
 type Worktree = { id: string; name: string; path: string; projectId?: string | null }
-type Catalog = { focus: Worktree; worktrees: Worktree[]; sessions: Session[]; api: Api }
 type Api = (path: string, body?: Record<string, boolean | number>) => Promise<Record<string, unknown>>
 type Launch = { agent: string; workspaceId: string | null; workspaceKind: string | null }
 
@@ -22,6 +21,10 @@ function invoke(binary: string, args: string[], cwd: string, json = false): Prom
   return new Promise((resolve, reject) => {
     execFile(binary, args, { cwd, encoding: 'utf8', timeout: 15_000, maxBuffer: 1024 * 1024 },
       (error, stdout) => {
+        if (error?.code === 'ENOENT' && binary === 'skill-issue') {
+          resolve(invoke(join(homedir(), '.local', 'bin', binary), args, cwd, json))
+          return
+        }
         if (error && !(json && stdout)) reject(new Error(`skill-issue ${args[0]} failed (${error.code ?? 'execution error'}).`))
         else resolve(stdout)
       })
@@ -57,7 +60,7 @@ function cacheDirectory(): string {
   return join(absoluteEnvironment('XDG_CACHE_HOME') ?? join(homedir(), '.cache'), 'skill-issue')
 }
 
-async function attachApi(): Promise<Api> {
+async function attachApi(): Promise<{ api: Api; uiUrl: string }> {
   const location = join(cacheDirectory(), 'ui-session.json')
   const contents = await readFile(location, 'utf8').catch((error: unknown) => {
     if (record(error).code === 'ENOENT') throw new Error('Start skill-issue ui to connect the dashboard.')
@@ -69,7 +72,7 @@ async function attachApi(): Promise<Api> {
   if (typeof token !== 'string' || !/^[A-Za-z0-9_~+/=-]{32,512}$/.test(token)) {
     throw new Error('Invalid skill-issue UI capability.')
   }
-  return (path, body) => requestApi(address + path, token, body)
+  return { uiUrl: address, api: (path, body) => requestApi(address + path, token, body) }
 }
 
 async function localWorktrees(orca: OrcaWorkerApi, signal?: AbortSignal): Promise<Worktree[]> {
@@ -127,8 +130,11 @@ export function launchObserver(orca: OrcaWorkerApi) {
   }
 }
 
-function worktreeLabels({ worktrees, sessions }: Catalog): string[] {
-  return worktrees.map(w => `${w.name}: ${sessions.filter(s => s.worktree === w.path).length} sessions`)
+function worktreeLabels(worktrees: Worktree[], sessions: Session[]): string[] {
+  return worktrees.map(w => {
+    const count = sessions.filter(s => s.worktree === w.path).length
+    return `${w.name}: ${count} ${count === 1 ? 'session' : 'sessions'}`
+  })
 }
 
 function workspaceRoutes(orca: OrcaWorkerApi) {
@@ -136,34 +142,37 @@ function workspaceRoutes(orca: OrcaWorkerApi) {
     const [context, worktrees] = await Promise.all([orca.host.call('workspace.readContext'), localWorktrees(orca)])
     const focus = worktrees.find(w => w.id === context?.workspaceId)
     if (!focus) return null
-    const siblings = worktrees.filter(w => w.id === focus.id || (focus.projectId != null && w.projectId === focus.projectId))
-    return { focus, worktrees: siblings }
+    const siblings = worktrees.filter(w => w.id !== focus.id && focus.projectId != null && w.projectId === focus.projectId)
+    return { focus, worktrees: [focus, ...siblings] }
   }
 
-  async function catalog(): Promise<Catalog | null> {
+  async function connected() {
     const scope = await focused()
     if (!scope) return null
-    const api = await attachApi()
-    const sessions = parseSessions(await api('/api/v1/sessions'))
-    return { ...scope, sessions, api }
+    return { ...scope, ...await attachApi() }
   }
 
   async function dashboard(): Promise<Dashboard | null> {
-    const data = await catalog()
+    const data = await connected()
     if (!data) return null
-    const { focus, api, sessions } = data
-    const [health, metrics] = await Promise.all([api('/api/v1/health'), api('/api/v1/metrics/summary')])
+    const { focus, api, uiUrl, worktrees } = data
+    const [rows, health, metrics] = await Promise.all([
+      api('/api/v1/sessions'), api('/api/v1/health'), api('/api/v1/metrics/summary')
+    ])
+    const sessions = parseSessions(rows)
     return {
-      workspaceId: focus.id, name: focus.name, worktrees: worktreeLabels(data),
+      workspaceId: focus.id, name: focus.name, worktrees: worktreeLabels(worktrees, sessions),
       sessions: sessions.filter(s => s.worktree === focus.path),
-      health: healthSummary(health), metrics: tokenSummary(metrics)
+      health: healthSummary(health), metrics: tokenSummary(metrics),
+      uiUrl, healthInfo: healthInfo(health), tokenStats: tokenStats(metrics)
     }
   }
 
   async function withSession(input: { workspaceId: string; key: string }) {
-    const data = await catalog()
+    const data = await connected()
     if (data?.focus.id !== input.workspaceId) throw new Error('The focused worktree has changed.')
-    const session = selectedSession(data.sessions.filter(s => s.worktree === data.focus.path), input.key)
+    const sessions = parseSessions(await data.api('/api/v1/sessions'))
+    const session = selectedSession(sessions.filter(s => s.worktree === data.focus.path), input.key)
     if (!session) throw new Error('Select a concrete session in the focused worktree.')
     return { session, api: data.api }
   }

@@ -85,7 +85,7 @@ test.each(['override', 'xdg'])('Orca attaches to the real UI with %s cache disco
   const fixture = await sandbox(cleanup, { cache });
   await fixture.run(['index', 'refresh']);
   const session = await seedSession(fixture, {});
-  const starting = start(fixture, cleanup, ['ui'], 3);
+  const starting = start(fixture, cleanup, ['ui', '--port', '0'], 3);
   await starting.output;
   vi.stubEnv('SKILL_ISSUE_CACHE_DIR', fixture.env.SKILL_ISSUE_CACHE_DIR);
   vi.stubEnv('XDG_CACHE_HOME', fixture.env.XDG_CACHE_HOME);
@@ -94,6 +94,8 @@ test.each(['override', 'xdg'])('Orca attaches to the real UI with %s cache disco
   const dashboard = await host.panels.get('skill-issue.dashboard')();
 
   expect(dashboard.sessions.map(row => row.pk)).toEqual([session]);
+  expect(dashboard.uiUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+  expect(dashboard.healthInfo.indexedSkills).toBeGreaterThan(0);
   expect(host.logs).toEqual([]);
 });
 
@@ -104,7 +106,7 @@ test.each([
 ])('Orca Worker decodes real CLI Doctor output with scorer settings %j', async (options, probe) => {
   const cleanup = cleanupStack();
   const fixture = await sandbox(cleanup, options);
-  const launching = start(fixture, cleanup, ['ui'], 3);
+  const launching = start(fixture, cleanup, ['ui', '--port', '0'], 3);
   await launching.output;
   Object.entries(fixture.env).forEach(([key, value]) => vi.stubEnv(key, value));
   const host = await startOrca(fixture.project, binary());

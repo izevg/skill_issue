@@ -26,6 +26,23 @@ export type Skill = {
   muted: boolean
 }
 
+type HealthInfo = {
+  indexedSkills: number | null
+  issueCount: number | null
+  circuitBreaker: string
+  modelPin: string | null
+  p50Ms: number | null
+  p95Ms: number | null
+}
+
+type TokenStats = {
+  saved: number | null
+  baseline: number | null
+  recommendations: number | null
+  loads: number | null
+  scorer: number | null
+}
+
 export type Dashboard = {
   workspaceId: string
   name: string
@@ -33,6 +50,9 @@ export type Dashboard = {
   worktrees: string[]
   health: string
   metrics: string
+  uiUrl: string
+  healthInfo: HealthInfo
+  tokenStats: TokenStats
 }
 
 type Selection = { workspaceId: string; key: string }
@@ -185,9 +205,44 @@ function label(value: unknown): string {
   return nonempty(value) ?? integer(value)?.toString() ?? 'unknown'
 }
 
+function latency(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+export function healthInfo(data: Record<string, unknown>): HealthInfo {
+  return {
+    indexedSkills: integer(data.indexed_skills),
+    issueCount: integer(data.issue_count),
+    circuitBreaker: label(data.circuit_breaker),
+    modelPin: nonempty(data.model_pin),
+    p50Ms: latency(data.p50_ms ?? data.latency_p50_ms),
+    p95Ms: latency(data.p95_ms ?? data.latency_p95_ms)
+  }
+}
+
+export function tokenStats(data: Record<string, unknown>): TokenStats {
+  return {
+    saved: integer(data.net_tokens_saved_est),
+    baseline: integer(data.static_baseline_est),
+    recommendations: integer(data.runtime_recommendations_est),
+    loads: integer(data.loaded_skills_est),
+    scorer: integer(data.scorer_tokens_est)
+  }
+}
+
 export function healthSummary(data: Record<string, unknown>): string {
   return `~/.agents: ${label(data.indexed_skills)} indexed, ${label(data.issue_count)} issues. ` +
     `Scorer: ${label(data.circuit_breaker)} circuit; pin: ${label(data.model_pin)}.`
+}
+
+export function dashboardFromWorker(data: Dashboard | null): Dashboard | null {
+  if (data === null) return null
+  return {
+    ...data,
+    uiUrl: data.uiUrl ?? '',
+    healthInfo: data.healthInfo ?? healthInfo({}),
+    tokenStats: data.tokenStats ?? tokenStats({})
+  }
 }
 
 export function doctorReport(data: Record<string, unknown>): string {

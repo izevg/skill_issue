@@ -1,5 +1,6 @@
+import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HttpResponse, http } from 'msw';
 import { setupServer } from 'msw/node';
@@ -9,6 +10,11 @@ import { launchObserver } from '../../../src/plugins/orca/plugin/src/worker.ts';
 import { producerFixture } from '../fixtures/capture.mjs';
 import { orcaHost, startOrca } from '../support/orca.mjs';
 import { write } from '../support/runtime.mjs';
+
+vi.mock('node:child_process', async importOriginal => {
+  const original = await importOriginal();
+  return { ...original, execFile: vi.fn(original.execFile) };
+});
 
 const fixture = await producerFixture();
 const address = 'http://127.0.0.1:45123';
@@ -26,7 +32,7 @@ beforeAll(() => server.listen({ onUnhandledFrame: 'error' }));
 afterAll(() => server.close());
 afterEach(() => { server.resetHandlers(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
-async function attach(responses) {
+async function attach(responses, binary) {
   const cache = await mkdtemp(join(tmpdir(), 'orca-companion-'));
   onTestFinished(() => rm(cache, { recursive: true, force: true }));
   vi.stubEnv('SKILL_ISSUE_CACHE_DIR', cache);
@@ -38,7 +44,7 @@ async function attach(responses) {
     reads.push([path, request.headers.get('authorization')]);
     return HttpResponse.json(data);
   })));
-  return { ...await startOrca(worktree), reads };
+  return { ...await startOrca(worktree, binary), reads };
 }
 
 test('Orca dashboard decodes the binary session summary and authenticates its requests', async () => {
@@ -53,6 +59,15 @@ test('Orca dashboard decodes the binary session summary and authenticates its re
   });
   expect(host.reads).toContainEqual(['sessions', 'Bearer ' + token]);
   expect(result.health).toContain('Scorer: closed circuit; pin: fixture@1.0.0.');
+  expect(result.uiUrl).toBe(address);
+  expect(result.healthInfo).toEqual({
+    indexedSkills: 1, issueCount: 0, circuitBreaker: 'closed', modelPin: 'fixture@1.0.0', p50Ms: 1, p95Ms: 1,
+  });
+  expect(result.tokenStats).toEqual({
+    saved: fixture.http.metrics.net_tokens_saved_est, baseline: fixture.http.metrics.static_baseline_est,
+    recommendations: fixture.http.metrics.runtime_recommendations_est, loads: fixture.http.metrics.loaded_skills_est,
+    scorer: fixture.http.metrics.scorer_tokens_est,
+  });
 });
 
 test.each([
@@ -76,6 +91,35 @@ test('Orca reports the code from a Doctor error envelope', () => {
   const report = () => doctorReport(envelope);
 
   expect(report).toThrow(new Error('Doctor reported internal_error.'));
+});
+
+test('Orca retries the default executable from the user bin directory when the GUI PATH misses it', async () => {
+  const host = await attach();
+  const invoke = vi.mocked(execFile)
+    .mockImplementationOnce((_binary, _args, _options, done) =>
+      done(Object.assign(new Error('Missing executable'), { code: 'ENOENT' }), ''))
+    .mockImplementationOnce((_binary, _args, _options, done) => done(null, JSON.stringify(fixture.cli.ok)));
+  onTestFinished(() => invoke.mockReset());
+
+  const report = await host.panels.get('skill-issue.doctor')();
+
+  expect(report).toContain('Scorer probe: ok · noul.');
+  expect(invoke.mock.calls.map(([binary]) => binary)).toEqual([
+    'skill-issue', join(homedir(), '.local', 'bin', 'skill-issue'),
+  ]);
+});
+
+test('Orca preserves a missing custom executable and reports the launch failure', async () => {
+  const binary = '/fixture/custom/skill-issue';
+  const host = await attach({}, binary);
+  const invoke = vi.mocked(execFile).mockImplementationOnce((_binary, _args, _options, done) =>
+    done(Object.assign(new Error('Missing executable'), { code: 'ENOENT' }), ''));
+  onTestFinished(() => invoke.mockReset());
+
+  const report = host.panels.get('skill-issue.doctor')();
+
+  await expect(report).rejects.toThrow('skill-issue doctor failed (ENOENT).');
+  expect(invoke.mock.calls.map(([path]) => path)).toEqual([binary]);
 });
 
 test.each([

@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict'
+import { mockHost, mount, test } from 'orca/testing'
+import * as panel from './src/panel'
+import { healthInfo, tokenStats, type Dashboard, type Session, type Skill } from './src/protocol'
+
+const session: Session = {
+  key: 'session', pk: 'session', harness: 'codex', host: 'host', child: null, worktree: '/fixture', generation: 1,
+  standing: 'idle', counts: { delivered: 0, recommended: 1, load_requested: 0, unknown: 0, stale: 0 },
+  lastEvent: null, saved: 0
+}
+
+const skill: Skill = {
+  root: 'global', id: 'inspect-worktree', standing: 'recommended', reason: 'Matches the current task.',
+  probability: 7500, coherence: null, tier: null, pinned: false, muted: false
+}
+
+const dashboard: Dashboard = {
+  workspaceId: 'fixture', name: 'Fixture worktree', sessions: [session],
+  worktrees: ['Fixture worktree: 1 session', 'Staging: 0 sessions'], uiUrl: 'http://127.0.0.1:45123',
+  health: '', metrics: '',
+  healthInfo: healthInfo({ indexed_skills: 12, issue_count: 2, circuit_breaker: 'closed', model_pin: 'fixture@1.0.0',
+    p50_ms: 1.5, p95_ms: 4 }),
+  tokenStats: tokenStats({ scorer_tokens_est: 0 })
+}
+
+test('The connected panel renders every native tab and opens read-only actions', async () => {
+  const host = mockHost({
+    requests: {
+      'skill-issue.dashboard': dashboard,
+      'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest' },
+      'skill-issue.session': [skill],
+      'skill-issue.control': '# Inspect the focused worktree',
+      'skill-issue.doctor': 'SQLite: healthy.',
+      'skill-issue.configure': settings => settings
+    }
+  })
+  const rendered = await mount(panel, { host })
+  const tabs = { type: 'Tabs', label: 'Dashboard views' }
+
+  const relevance = rendered.find({ type: 'Progress', label: 'Relevance 75%' })
+  await rendered.press({ type: 'Button', text: 'Preview' })
+  const preview = rendered.find({ type: 'CodeView', label: 'Preview: inspect-worktree' })
+  await rendered.press({ type: 'IconButton', label: 'Close' })
+  await rendered.press({ type: 'Button', text: 'Web UI' })
+  await rendered.press({ type: 'Button', text: 'Run doctor' })
+  const latency = rendered.find({ type: 'Text', text: '1.5 / 4 ms' })
+  const report = rendered.find({ type: 'CodeView', label: 'Doctor report' })
+  await rendered.select(tabs, 'settings')
+  await rendered.press({ type: 'Button', text: 'Save settings' })
+  const confirmation = rendered.find({ type: 'Callout', label: 'Settings saved.' })
+
+  assert.equal(relevance?.props.value, 75)
+  assert.equal(preview?.props.code, '# Inspect the focused worktree')
+  assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: dashboard.uiUrl }])
+  assert.ok(latency)
+  assert.equal(report?.props.code, 'SQLite: healthy.')
+  assert.equal(confirmation?.props.tone, 'success')
+  assert.deepEqual(rendered.errors, [])
+  assert.deepEqual(rendered.warnings, [])
+  assert.deepEqual(rendered.refusals, [])
+})

@@ -4,8 +4,11 @@ pub const ORCA_PLUGIN_FILES: &[(&str, &[u8])] = &[
         "orca-plugin.json",
         include_bytes!("plugin/orca-plugin.json"),
     ),
+    ("icon.png", include_bytes!("plugin/icon.png")),
+    ("panel.test.ts", include_bytes!("plugin/panel.test.ts")),
     ("tsconfig.json", include_bytes!("plugin/tsconfig.json")),
     ("src/protocol.ts", include_bytes!("plugin/src/protocol.ts")),
     ("src/worker.ts", include_bytes!("plugin/src/worker.ts")),
     ("src/panel.tsx", include_bytes!("plugin/src/panel.tsx")),
+    ("src/views.tsx", include_bytes!("plugin/src/views.tsx")),
 ];

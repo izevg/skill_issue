@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { Children, useSyncExternalStore } from 'react';
 
 const listeners = new Set();
 let revision = 0;
@@ -26,14 +26,41 @@ export function Host({ Panel }) {
 
 export const Stack = ({ children }) => <div>{children}</div>;
 export const Row = Stack;
+export const Grid = Stack;
 export const Text = ({ children }) => <p>{children}</p>;
+export const Heading = ({ level, children }) => <div role="heading" aria-level={level}>{children}</div>;
 export const Badge = ({ children }) => <span>{children}</span>;
 export const Callout = ({ title, children }) => <section role="alert">{title} {children}</section>;
+export const Card = ({ title, children }) => <section aria-label={title}>{title && <h3>{title}</h3>}{children}</section>;
+export const Toolbar = ({ label, children }) => <div role="toolbar" aria-label={label}>{children}</div>;
+export const EmptyState = ({ title, description, children }) =>
+  <section><h3>{title}</h3><p>{description}</p>{children}</section>;
+export const Collapsible = ({ title, children }) => <details><summary>{title}</summary>{children}</details>;
+export const Spinner = ({ label }) => <span role="status">{label}</span>;
+export const Progress = ({ label, value }) => <progress aria-label={label} value={value} max={100} />;
+export const CodeView = ({ code, label, language }) => <pre aria-label={label} data-language={language}>{code}</pre>;
+export const Code = ({ children }) => <code>{children}</code>;
+export const Separator = () => <hr />;
+export const RelativeTime = ({ at }) => <time dateTime={new Date(at).toISOString()}>just now</time>;
+export const shell = { openExternal: async url => requests.get('shell.openExternal')(url) };
+export const Tab = ({ label, children }) => <div role="tabpanel" aria-label={label}>{children}</div>;
+export function Tabs({ label, value, onChange, children }) {
+  const tabs = Children.toArray(children);
+  return <>
+    <div role="tablist" aria-label={label}>
+      {tabs.map(tab => <button key={tab.props.value} type="button" role="tab"
+        aria-selected={tab.props.value === value} onClick={() => onChange(tab.props.value)}>{tab.props.label}</button>)}
+    </div>
+    {tabs.find(tab => tab.props.value === value)}
+  </>;
+}
 export const Button = ({ children, onPress, disabled }) =>
   <button type="button" onClick={onPress} disabled={disabled}>{children}</button>;
-export const Input = ({ label, value, onChange }) =>
-  <label>{label}<input value={value} onChange={event => onChange(event.target.value)} /></label>;
-export const Select = ({ label, options, value, onChange }) =>
-  <label>{label}<select value={value} onChange={event => onChange(event.target.value)}>
+export const IconButton = ({ label, onPress, disabled }) =>
+  <button type="button" aria-label={label} onClick={onPress} disabled={disabled} />;
+export const Input = ({ label, value, onChange, disabled }) =>
+  <label>{label}<input value={value} disabled={disabled} onChange={event => onChange(event.target.value)} /></label>;
+export const Select = ({ label, options, value, onChange, disabled }) =>
+  <label>{label}<select value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
     {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
   </select></label>;

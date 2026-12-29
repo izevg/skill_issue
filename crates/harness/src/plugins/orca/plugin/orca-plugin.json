@@ -2,6 +2,7 @@
   "manifestVersion": 2,
   "id": "skill-issue",
   "name": "skill-issue",
+  "icon": "icon.png",
   "version": "0.1.0",
   "description": "Shows active session skills, routing reasons, scores, token savings, and hook health for the focused project.",
   "engines": { "orca": ">=1.4.248" },
@@ -16,7 +17,7 @@
   ],
   "contributes": {
     "panels": [
-      { "id": "skill-issue", "title": "skill-issue", "entry": "src/panel.tsx", "ui": "components" }
+      { "id": "skill-issue", "title": "skill-issue", "icon": "hammer", "entry": "src/panel.tsx", "ui": "components" }
     ],
     "commands": [
       { "id": "skill-issue.doctor", "title": "skill-issue: run doctor for this worktree", "when": "workspace" },

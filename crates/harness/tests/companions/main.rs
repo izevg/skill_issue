@@ -25,20 +25,26 @@ fn orca_bundle_contains_the_declared_worker_and_panel() -> Result<(), Error> {
     // Act
     let names = file_names(files);
     let manifest: Value = serde_json::from_slice(file(files, "orca-plugin.json")?)?;
+    let icon = file(files, "icon.png")?;
 
     // Assert
     assert_eq!(
         names,
         [
+            "icon.png",
             "orca-plugin.json",
+            "panel.test.ts",
             "src/panel.tsx",
             "src/protocol.ts",
+            "src/views.tsx",
             "src/worker.ts",
             "tsconfig.json"
         ]
     );
     assert_eq!(manifest["manifestVersion"], 2);
     assert_eq!(manifest["id"], "skill-issue");
+    assert_eq!(manifest["icon"], "icon.png");
+    assert_eq!(icon, include_bytes!("../../../../docs/assets/icon.png"));
     assert_eq!(manifest["version"], "0.1.0");
     assert_eq!(manifest["execution"], "trusted-worker");
     assert_eq!(manifest["pluginApi"], 1);
@@ -46,7 +52,7 @@ fn orca_bundle_contains_the_declared_worker_and_panel() -> Result<(), Error> {
     assert_eq!(manifest["main"], "src/worker.ts");
     assert_eq!(
         manifest["contributes"]["panels"],
-        json!([{"id":"skill-issue","title":"skill-issue","entry":"src/panel.tsx","ui":"components"}])
+        json!([{"id":"skill-issue","title":"skill-issue","icon":"hammer","entry":"src/panel.tsx","ui":"components"}])
     );
     assert_eq!(
         manifest["contributes"]["hooks"],
