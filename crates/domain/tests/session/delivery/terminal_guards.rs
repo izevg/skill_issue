@@ -5,8 +5,8 @@ use super::{
 use skill_issue_domain::DomainError;
 use skill_issue_domain::governor::{NativeOrigin, verify_native_promotion};
 use skill_issue_domain::session::{
-    DeliveryChannel, NativeOriginKey, PRUNE_HORIZON_MS, SessionRef, SessionRegistry, SkillKey,
-    TerminalClass, TransitionOutcome,
+    DeliveryChannel, NativeOriginKey, NativeReadReport, PRUNE_HORIZON_MS, SessionRef,
+    SessionRegistry, SkillKey, TerminalClass, TerminalPayload, TransitionOutcome,
 };
 
 fn with_pending(
@@ -17,29 +17,25 @@ fn with_pending(
         channel,
         ..native_slot(9, 5_000)
     };
-    let requested = registry.request_load(&target, &key, slot, 1_500);
+    let requested = registry.request_load(&target, &key, slot, 1_500, 1_500);
     require_applied(requested, "fixture pending request")?;
     Ok((registry, target, key))
 }
 
 #[test]
 fn pending_slot_rejects_unsolicited_witness() -> Result<(), DomainError> {
-    // Arrange
     let (mut registry, target, key) = with_pending(DeliveryChannel::Native)?;
     let witness = unsolicited_witness(&target, &key)?;
     let report = full_report(&target, &key, 9, Some(&witness), 2_000);
 
-    // Act
-    let result = registry.apply_load_terminal(report, 2_100);
+    let result = registry.apply_load_terminal(report, 2_100, 2_100);
 
-    // Assert
     assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }
 
 #[test]
 fn pending_slot_rejects_witness_from_another_tool() -> Result<(), DomainError> {
-    // Arrange
     let (mut registry, target, key) = with_pending(DeliveryChannel::Native)?;
     let mut facts = promo_input(&target, &key, NativeOrigin::PendingLoad, true, true, 2_000);
     facts.tool_id = "another-tool";
@@ -47,24 +43,25 @@ fn pending_slot_rejects_witness_from_another_tool() -> Result<(), DomainError> {
         verify_native_promotion(&facts).ok_or(DomainError::EmptyField("verified tool receipt"))?;
     let report = full_report(&target, &key, 9, Some(&witness), 2_000);
 
-    // Act
-    let result = registry.apply_load_terminal(report, 2_100);
+    let result = registry.apply_load_terminal(report, 2_100, 2_100);
 
-    // Assert
     assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }
 
-fn mcp_report<'a>(target: &'a SessionRef, key: &'a SkillKey) -> super::TerminalReport<'a> {
+fn mcp_report<'a>(
+    target: &'a SessionRef,
+    key: &'a SkillKey,
+    receipt_ts_ms: i64,
+) -> super::TerminalReport<'a> {
     super::TerminalReport {
         channel: DeliveryChannel::Mcp,
-        ..full_report(target, key, 9, None, 2_000)
+        ..full_report(target, key, 9, None, receipt_ts_ms)
     }
 }
 
 #[test]
 fn terminal_load_rechecks_catalog_availability() -> Result<(), DomainError> {
-    // Arrange
     let (mut registry, target, key) = with_pending(DeliveryChannel::Mcp)?;
     registry
         .catalog
@@ -72,27 +69,29 @@ fn terminal_load_rechecks_catalog_availability() -> Result<(), DomainError> {
         .get_mut(&key.slot_id())
         .ok_or(DomainError::EmptyField("catalog entry"))?
         .available = false;
-    let report = mcp_report(&target, &key);
 
-    // Act
-    let result = registry.apply_load_terminal(report, 2_100);
+    let result = registry.apply_load_terminal(mcp_report(&target, &key, 2_000), 2_100, 2_100);
 
-    // Assert
     assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }
 
 #[test]
 fn native_receipt_at_the_pruned_watermark_is_rejected() -> Result<(), DomainError> {
-    // Arrange
     let (mut registry, target, key) = setup_registry()?;
     let witness = unsolicited_witness(&target, &key)?;
-    registry.prune_before(PRUNE_HORIZON_MS + 2_000);
+    let now = PRUNE_HORIZON_MS + 2_000;
+    registry.prune_before(now);
 
-    // Act
-    let result = registry.apply_native_read(&target, &key, &witness, 2_000, 2_100);
+    let result = registry.apply_native_read(NativeReadReport {
+        target: &target,
+        key: &key,
+        witness: &witness,
+        receipt_ts_ms: 2_000,
+        event_ts_ms: 2_100,
+        now_ms: now,
+    });
 
-    // Assert
     assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }
@@ -109,7 +108,6 @@ macro_rules! retained_origin_case {
     ($test:ident, $field:ident, $value:expr) => {
         #[test]
         fn $test() -> Result<(), DomainError> {
-            // Arrange
             let (mut registry, target, key) = with_pending(DeliveryChannel::Native)?;
             let retained = registry
                 .pending_native_origins
@@ -119,10 +117,8 @@ macro_rules! retained_origin_case {
             let witness = pending_witness(&target, &key, 2_000)?;
             let report = full_report(&target, &key, 9, Some(&witness), 2_000);
 
-            // Act
-            let result = registry.apply_load_terminal(report, 2_100);
+            let result = registry.apply_load_terminal(report, 2_100, 2_100);
 
-            // Assert
             assert_eq!(result, TransitionOutcome::NoOp);
             Ok(())
         }
@@ -142,50 +138,62 @@ retained_origin_case!(
 
 #[test]
 fn native_receipt_cannot_be_newer_than_the_terminal_event() -> Result<(), DomainError> {
-    // Arrange
     let (mut registry, target, key) = setup_registry()?;
     let witness = unsolicited_witness(&target, &key)?;
 
-    // Act
-    let result = registry.apply_native_read(&target, &key, &witness, 2_000, 1_999);
+    let result = registry.apply_native_read(NativeReadReport {
+        target: &target,
+        key: &key,
+        witness: &witness,
+        receipt_ts_ms: 2_000,
+        event_ts_ms: 1_999,
+        now_ms: 2_500,
+    });
 
-    // Assert
     assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }
 
 #[test]
 fn mcp_terminal_at_the_watermark_is_rejected() -> Result<(), DomainError> {
-    // Arrange
     let (mut registry, target, key) = with_pending(DeliveryChannel::Mcp)?;
-    registry.prune_before(PRUNE_HORIZON_MS + 2_000);
-    let report = mcp_report(&target, &key);
+    let now = PRUNE_HORIZON_MS + 2_000;
+    registry.prune_before(now);
 
-    // Act
-    let result = registry.apply_load_terminal(report, 2_000);
+    let result = registry.apply_load_terminal(mcp_report(&target, &key, 2_000), 2_000, now);
 
-    // Assert
     assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }
 
 #[test]
-fn mcp_terminal_does_not_require_a_native_witness() -> Result<(), DomainError> {
-    // Arrange
+fn mcp_terminal_enforces_trusted_now_and_deadline_boundaries() -> Result<(), DomainError> {
     let (mut registry, target, key) = with_pending(DeliveryChannel::Mcp)?;
-    let report = mcp_report(&target, &key);
+    let future_receipt =
+        registry.apply_load_terminal(mcp_report(&target, &key, 3_500), 2_100, 2_100);
+    let exact_timeout_rejected = registry.apply_load_terminal(
+        super::TerminalReport {
+            target: &target,
+            key: &key,
+            invocation_id: 9,
+            channel: DeliveryChannel::Mcp,
+            payload: TerminalPayload::TimedOut { sampled_ms: 5_000 },
+            native_witness: None,
+        },
+        5_000,
+        5_000,
+    );
+    let exact_boundary_receipt =
+        registry.apply_load_terminal(mcp_report(&target, &key, 5_000), 5_000, 5_000);
 
-    // Act
-    let result = registry.apply_load_terminal(report, 2_100);
-
-    // Assert
-    assert_eq!(result, TransitionOutcome::Applied);
+    assert_eq!(future_receipt, TransitionOutcome::NoOp);
+    assert_eq!(exact_timeout_rejected, TransitionOutcome::NoOp);
+    assert_eq!(exact_boundary_receipt, TransitionOutcome::Applied);
     Ok(())
 }
 
 #[test]
 fn native_receipt_rechecks_current_catalog_content() -> Result<(), DomainError> {
-    // Arrange
     let (mut registry, target, key) = setup_registry()?;
     let witness = unsolicited_witness(&target, &key)?;
     registry
@@ -195,10 +203,15 @@ fn native_receipt_rechecks_current_catalog_content() -> Result<(), DomainError> 
         .ok_or(DomainError::EmptyField("catalog entry"))?
         .digest = "changed".into();
 
-    // Act
-    let result = registry.apply_native_read(&target, &key, &witness, 2_000, 2_100);
+    let result = registry.apply_native_read(NativeReadReport {
+        target: &target,
+        key: &key,
+        witness: &witness,
+        receipt_ts_ms: 2_000,
+        event_ts_ms: 2_100,
+        now_ms: 2_100,
+    });
 
-    // Assert
     assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }

@@ -4,18 +4,20 @@ use skill_issue_application::{
     ApplicationError,
     ports::{
         BindingSnapshot, BreakerFinalizeRequest, CatalogPublishOutcome, CatalogPublishRequest,
-        ClaimProbeRequest, ClaimedProbe, DebounceMark, FenceResult, IndexedSkillRecord,
-        LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit,
-        LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission, PostDebitRequest,
-        PromptReservationOutcome, ReservePromptRequest, ScopedSkillRoot, ScoredTurnCommit,
-        SessionSnapshot, SkippedTurnCommit, StateStorePort, StoreHealth,
+        ClaimProbeRequest, ClaimPromptOwnerRequest, ClaimedProbe, DebounceMark, FenceResult,
+        IndexedSkillRecord, LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition,
+        LoadStageCommit, LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission,
+        PostDebitRequest, PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest,
+        ScopedSkillRoot, ScoredTurnCommit, SessionSnapshot, SkippedTurnCommit, StateStorePort,
+        StoreHealth,
     },
 };
 use skill_issue_domain::{
+    activation::evaluate_push,
     breaker::BreakerState,
     governor::{CommittedPermit, TouchSet},
     retrieval::LexicalEvidence,
-    session::{SessionRef, SessionRegistry, SkillKey, TransitionOutcome},
+    session::{CommittedTurnDecision, SessionRef, SessionRegistry, SkillKey, TransitionOutcome},
 };
 
 use super::{BODY, CATALOG, Error, PROJECT, SKILL, fs, session, unused_port};
@@ -105,6 +107,17 @@ impl StateStorePort for Store {
             .filter(|((scope, _), _)| project == scope)
             .map(|(_, record)| record.clone())
             .collect())
+    }
+
+    fn list_eligible_skills_with_revision(
+        &self,
+        project: &str,
+    ) -> Result<(u64, Vec<IndexedSkillRecord>), ApplicationError> {
+        Ok((2, self.list_eligible_skills(project)?))
+    }
+
+    fn list_skill_roots(&self) -> Result<Vec<ScopedSkillRoot>, ApplicationError> {
+        Ok(self.roots.values().cloned().collect())
     }
 
     fn list_eligible_skills_at_revision(
@@ -199,14 +212,47 @@ impl StateStorePort for Store {
             Err,
         )
     }
+    fn claim_prompt_owner(
+        &self,
+        _req: &ClaimPromptOwnerRequest,
+    ) -> Result<PromptOwnerOutcome, ApplicationError> {
+        Ok(PromptOwnerOutcome::Claimed)
+    }
     fn finish_prompt(&self, _req: &SkippedTurnCommit) -> Result<(), ApplicationError> {
         Ok(())
     }
     fn commit_scored_turn(
         &self,
-        _req: &ScoredTurnCommit,
-    ) -> Result<FenceResult<()>, ApplicationError> {
-        Ok(FenceResult::Accepted(()))
+        req: &ScoredTurnCommit,
+    ) -> Result<FenceResult<CommittedTurnDecision>, ApplicationError> {
+        let candidates: Vec<_> = req.candidates.iter().map(|c| c.candidate.clone()).collect();
+        let keys: BTreeMap<(&str, &str), SkillKey> = req
+            .candidates
+            .iter()
+            .map(|c| {
+                (
+                    (c.key.scope_root_id.as_str(), c.key.skill_id.as_str()),
+                    c.key.clone(),
+                )
+            })
+            .collect();
+        let pack = evaluate_push(req.policy, req.topic_reset, &candidates);
+        let required = pack
+            .required
+            .iter()
+            .filter_map(|c| keys.get(&c.scoped_id()).cloned())
+            .collect();
+        let optional = pack
+            .optional
+            .iter()
+            .filter_map(|c| keys.get(&c.scoped_id()).cloned())
+            .collect();
+        Ok(FenceResult::Accepted(CommittedTurnDecision {
+            required,
+            optional,
+            frame: pack.frame,
+            reason: pack.reason,
+        }))
     }
     fn commit_skipped_turn(
         &self,

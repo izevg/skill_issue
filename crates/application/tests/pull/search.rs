@@ -46,6 +46,7 @@ fn spend_one_unbound_permit(store: &MemoryStore, cfg: &StaticConfig) -> Result<(
             fence: skill_issue_application::ports::BreakerFence::capture(
                 &skill_issue_domain::breaker::BreakerState::closed(),
             ),
+            session_fence: skill_issue_application::ports::DebitSessionFence::Unbound,
             required_posts: 1,
             debounce: None,
         },

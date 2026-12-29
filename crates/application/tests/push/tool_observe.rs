@@ -1,3 +1,4 @@
+use skill_issue_application::ApplicationError;
 use skill_issue_application::ports::ArtifactStat;
 use skill_issue_application::push::{
     HostReceiptEvidence, PushDeps, PushOutcome, ToolInput, ToolObserveDeps, ToolObserveOutcome,
@@ -32,12 +33,12 @@ fn receipt_with_digest(digest: &str, ts: i64) -> HostReceiptEvidence {
 fn seed_artifact(fs: &MemoryFs) {
     fs.stats.borrow_mut().insert(
         (ROOT_ID.into(), SKILL_PATH.into()),
-        ArtifactStat {
+        Ok(Some(ArtifactStat {
             canonical_path: SKILL_PATH.into(),
             file_handle: 42,
             utf8_bytes: 64,
             digest: "sha256:file-sql-opt".into(),
-        },
+        })),
     );
 }
 
@@ -70,7 +71,7 @@ fn workspace_sql_read_records_touch_and_prevents_stable_ack() -> Result<(), Stri
         MockScorer::default(),
         FixedClock::at(1_000),
     );
-    scorer.set_noul(vec![0], MockScorer::score_single(0, 7_500));
+    scorer.set_noul(vec![0], MockScorer::score_single(0, 1_000));
     let cfg = StaticConfig::valid()?;
     let push_deps = PushDeps {
         store: &store,
@@ -88,6 +89,7 @@ fn workspace_sql_read_records_touch_and_prevents_stable_ack() -> Result<(), Stri
         &push_deps,
         &prompt_req(sref.clone(), "p1", "initial", 1_000),
     );
+    scorer.set_noul(vec![0], MockScorer::score_single(0, 7_500));
 
     let touched = handle_tool_observed(
         &obs_deps,
@@ -109,11 +111,17 @@ fn workspace_sql_read_records_touch_and_prevents_stable_ack() -> Result<(), Stri
     clock.set(5_000);
     let after = handle_user_prompt(&push_deps, &prompt_req(sref, "p2", "ok", 5_000));
 
-    assert!(matches!(
+    assert_eq!(
         touched,
-        ToolObserveOutcome::TouchRecorded { strong, .. } if strong != 0
+        ToolObserveOutcome::TouchRecorded {
+            strong: 1 << 2,
+            weak: 0,
+        }
+    );
+    assert!(matches!(
+        after,
+        PushOutcome::Recommended(ref rec) if rec.required_ids == vec!["sql-opt"] && rec.optional_ids.is_empty()
     ));
-    assert!(matches!(after, PushOutcome::Recommended(_)));
     assert_eq!(scorer.total_posts(), 2);
     Ok(())
 }
@@ -237,6 +245,116 @@ fn native_receipt_with_mismatched_catalog_digest_is_rejected() -> Result<(), Str
     );
 
     assert_eq!(out, ToolObserveOutcome::NoOp);
+    Ok(())
+}
+
+#[test]
+fn unavailable_or_stale_key_short_circuits_before_stat_error() -> Result<(), String> {
+    let sref = root_session("t-unavail")?;
+    let mut rec = make_skill_record("sql-opt", "SQL tuning");
+    rec.available = false;
+    let store = started_store(vec![rec], &sref)?;
+    let (fs, clock) = (MemoryFs::default(), FixedClock::at(2_000));
+    fs.stats.borrow_mut().insert(
+        (ROOT_ID.into(), SKILL_PATH.into()),
+        Err(ApplicationError::IoError("permission denied".into())),
+    );
+    let deps = ToolObserveDeps {
+        store: &store,
+        fs: &fs,
+        clock: &clock,
+    };
+
+    let unavail_out = handle_tool_observed(
+        &deps,
+        &artifact_read(
+            sref.clone(),
+            "call-unavail",
+            receipt_with_digest("sha256:file-sql-opt", 2_000),
+        ),
+    );
+
+    let live_sref = root_session("t-stale-key")?;
+    let live_store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &live_sref)?;
+    let live_deps = ToolObserveDeps {
+        store: &live_store,
+        fs: &fs,
+        clock: &clock,
+    };
+    let mut stale_receipt = receipt_with_digest("sha256:file-sql-opt", 2_000);
+    stale_receipt.skill_key.version_hash = "sha256:older-fp".into();
+    let stale_out = handle_tool_observed(
+        &live_deps,
+        &artifact_read(live_sref.clone(), "call-stale-key", stale_receipt),
+    );
+
+    assert_eq!(unavail_out, ToolObserveOutcome::NoOp);
+    assert_eq!(stale_out, ToolObserveOutcome::NoOp);
+    assert!(
+        store.registry.borrow().sessions[&sref.key]
+            .bindings
+            .is_empty()
+    );
+    assert!(
+        live_store.registry.borrow().sessions[&live_sref.key]
+            .bindings
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn native_promotion_requires_both_live_stat_bytes_and_digest_to_match_catalog() -> Result<(), String>
+{
+    let (sref, store, fs, clock) = native_fixture("t-stat-dim", 2_000)?;
+    fs.stats.borrow_mut().insert(
+        (ROOT_ID.into(), SKILL_PATH.into()),
+        Ok(Some(ArtifactStat {
+            canonical_path: SKILL_PATH.into(),
+            file_handle: 42,
+            utf8_bytes: 64,
+            digest: "sha256:same-len-different-bytes".into(),
+        })),
+    );
+    let deps = ToolObserveDeps {
+        store: &store,
+        fs: &fs,
+        clock: &clock,
+    };
+    let same_len_diff_digest = handle_tool_observed(
+        &deps,
+        &artifact_read(
+            sref.clone(),
+            "call-same-len",
+            receipt_with_digest("sha256:file-sql-opt", 2_000),
+        ),
+    );
+
+    fs.stats.borrow_mut().insert(
+        (ROOT_ID.into(), SKILL_PATH.into()),
+        Ok(Some(ArtifactStat {
+            canonical_path: SKILL_PATH.into(),
+            file_handle: 42,
+            utf8_bytes: 65,
+            digest: "sha256:file-sql-opt".into(),
+        })),
+    );
+    let diff_len_same_digest = handle_tool_observed(
+        &deps,
+        &artifact_read(
+            sref.clone(),
+            "call-diff-len",
+            receipt_with_digest("sha256:file-sql-opt", 2_000),
+        ),
+    );
+
+    assert_eq!(same_len_diff_digest, ToolObserveOutcome::NoOp);
+    assert_eq!(diff_len_same_digest, ToolObserveOutcome::NoOp);
+    assert!(
+        store.registry.borrow().sessions[&sref.key]
+            .bindings
+            .is_empty()
+    );
     Ok(())
 }
 

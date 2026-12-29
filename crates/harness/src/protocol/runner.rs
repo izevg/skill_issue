@@ -65,6 +65,8 @@ pub struct HookEventEvidence {
     /// Verified live parent reference when starting a child session.
     pub parent: Option<SessionRef>,
     pub event_id: String,
+    /// Independently verified host turn identifier, if supplied by the trusted launcher.
+    pub host_turn_id: Option<String>,
     pub event_ts_ms: i64,
 }
 
@@ -109,15 +111,9 @@ fn dispatch(deps: &HookDeps<'_>, event: &SkillEvent, evidence: &HookEventEvidenc
     }
     match event {
         SkillEvent::PromptSubmit {
-            prompt,
-            prompt_id,
-            turn_id,
-            ..
+            prompt, prompt_id, ..
         } => {
-            let id = prompt_id
-                .as_ref()
-                .or(turn_id.as_ref())
-                .unwrap_or(&evidence.event_id);
+            let id = prompt_id.as_deref().unwrap_or(&evidence.event_id);
             prompt_outcome(deps, evidence, id, prompt)
         }
         SkillEvent::ToolObserved { .. } => observe(deps, event, evidence),
@@ -137,6 +133,7 @@ fn prompt_outcome(
     let req = PromptRequest {
         session: evidence.binding.session.clone(),
         prompt_id: id.into(),
+        host_turn_id: evidence.host_turn_id.clone(),
         request_digest: deps.tool_observe.fs.sha256_hex(prompt.as_bytes()),
         event_ts_ms: evidence.event_ts_ms,
         prompt: prompt.into(),

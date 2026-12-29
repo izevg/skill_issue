@@ -78,8 +78,9 @@ fn lifecycle_command(event: LifecycleEvent) -> (LifecycleTransition, Option<Stri
             event_ts_ms,
         } => {
             let key = format!(
-                "{:?}:{:?}:{:?}:{}",
-                session.key.harness, session.key.host, session.scope, source_id
+                "{}|{}:{source_id}",
+                session.canonical_bound_scope_key(),
+                source_id.len()
             );
             (
                 LifecycleTransition::Start(SessionEventMeta {

@@ -1,6 +1,12 @@
 use rusqlite::{Connection, OptionalExtension, params};
-use skill_issue_application::{ApplicationError, ports::PostDebitRequest};
-use skill_issue_domain::governor::{OperationScope, decision::ledger::MINUTE_WINDOW_MS};
+use skill_issue_application::{
+    ApplicationError,
+    ports::{DebitSessionFence, PostDebitRequest},
+};
+use skill_issue_domain::governor::{
+    OperationScope, SkipReason, decision::ledger::MINUTE_WINDOW_MS,
+};
+use skill_issue_domain::session::SessionRef;
 
 use super::{Scope, encode, fence_value, sql_error};
 use crate::{digest::sha256_hex, sqlite_store::session};
@@ -25,87 +31,206 @@ fn op_id(value: &impl serde::Serialize) -> Result<String, ApplicationError> {
 impl Debit {
     pub(super) fn resolve(
         db: &Connection,
-        scope: &OperationScope,
-        endpoint: &str,
-    ) -> Result<Option<Self>, ApplicationError> {
-        match scope {
-            OperationScope::PromptTurn {
+        req: &PostDebitRequest,
+        now: u64,
+    ) -> Result<Result<Self, SkipReason>, ApplicationError> {
+        let scope = &req.grant.scope;
+        let endpoint = &req.endpoint_key;
+        match (scope, &req.session_fence) {
+            (
+                OperationScope::PromptTurn {
+                    session_id,
+                    turn_seq,
+                },
+                DebitSessionFence::PromptTurn {
+                    session,
+                    prompt_id,
+                    turn_seq: fence_seq,
+                    owner_token,
+                },
+            ) => Self::resolve_prompt(
+                db,
                 session_id,
-                turn_seq,
-            } => Self::bound(db, session_id, Some(*turn_seq), scope, endpoint),
-            OperationScope::BoundSearch {
+                *turn_seq,
+                (session, prompt_id, *fence_seq, owner_token),
+                now,
+            ),
+            (
+                OperationScope::BoundSearch {
+                    session_id,
+                    turn_seq,
+                    ..
+                },
+                DebitSessionFence::BoundSearch {
+                    session,
+                    turn_seq: fence_seq,
+                },
+            ) => Self::resolve_bound_search(
+                db,
                 session_id,
-                turn_seq,
-                ..
-            } => Self::bound(db, session_id, *turn_seq, scope, endpoint),
-            OperationScope::OnlineEval { run_id, .. } => {
-                let id = op_id(&("eval", run_id))?;
-                let total = db.query_row("SELECT COALESCE(SUM(posts_sent), 0) FROM operation_usage WHERE aggregate_id = ?1",
-                    [&id], |row| row.get(0)).map_err(sql_error)?;
-                Self::operation(
-                    db,
-                    scope,
-                    endpoint,
-                    "online_eval",
-                    Some(Aggregate::Eval(id, total)),
-                )
+                *turn_seq,
+                (session, *fence_seq),
+                (scope, endpoint),
+            ),
+            (OperationScope::OnlineEval { run_id, .. }, DebitSessionFence::Unbound) => {
+                Self::online_eval(db, run_id, scope, endpoint)
             }
-            OperationScope::UnboundSearch { .. } => {
+            (OperationScope::UnboundSearch { .. }, DebitSessionFence::Unbound) => {
                 Self::operation(db, scope, endpoint, "unbound_search", None)
             }
-            OperationScope::DoctorProbe { .. } => {
+            (OperationScope::DoctorProbe { .. }, DebitSessionFence::Unbound) => {
                 Self::operation(db, scope, endpoint, "doctor_probe", None)
             }
+            _ => Ok(Err(SkipReason::BreakerDenied)),
         }
     }
 
-    fn bound(
+    fn resolve_prompt(
         db: &Connection,
         session_id: &str,
-        seq: Option<u64>,
+        turn_seq: u64,
+        fence: (&SessionRef, &str, u64, &str),
+        now: u64,
+    ) -> Result<Result<Self, SkipReason>, ApplicationError> {
+        let (session, prompt_id, fence_seq, owner_token) = fence;
+        if session_id != session.key.canonical_session_id()
+            || turn_seq != fence_seq
+            || owner_token.is_empty()
+        {
+            return Ok(Err(SkipReason::BreakerDenied));
+        }
+        Ok(
+            Self::bound_prompt(db, session, (prompt_id, turn_seq, owner_token), now)?
+                .ok_or(SkipReason::BreakerDenied),
+        )
+    }
+
+    fn resolve_bound_search(
+        db: &Connection,
+        session_id: &str,
+        turn_seq: Option<u64>,
+        fence: (&SessionRef, Option<u64>),
+        target: (&OperationScope, &str),
+    ) -> Result<Result<Self, SkipReason>, ApplicationError> {
+        let (session, fence_seq) = fence;
+        if session_id != session.key.canonical_session_id() || turn_seq != fence_seq {
+            return Ok(Err(SkipReason::BreakerDenied));
+        }
+        Self::bound_search(db, session, turn_seq, target.0, target.1)
+    }
+
+    fn online_eval(
+        db: &Connection,
+        run_id: &str,
         scope: &OperationScope,
         endpoint: &str,
-    ) -> Result<Option<Self>, ApplicationError> {
-        let pk = session::opaque_pk(session_id);
-        let live = db
+    ) -> Result<Result<Self, SkipReason>, ApplicationError> {
+        let id = op_id(&("eval", run_id))?;
+        let total = db
             .query_row(
-                "SELECT context_generation, posts_sent FROM sessions WHERE session_pk = ?1",
-                [&pk],
-                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+                "SELECT COALESCE(SUM(posts_sent), 0) FROM operation_usage WHERE aggregate_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        Self::operation(
+            db,
+            scope,
+            endpoint,
+            "online_eval",
+            Some(Aggregate::Eval(id, total)),
+        )
+    }
+
+    fn verify_live_session(
+        db: &Connection,
+        session: &SessionRef,
+    ) -> Result<Option<(String, u64)>, ApplicationError> {
+        let pk = session::pk(&session.key);
+        let sent = db
+            .query_row(
+                "SELECT posts_sent FROM sessions
+                 WHERE session_pk = ?1 AND project_key = ?2 AND worktree_path = ?3
+                 AND context_generation = ?4",
+                params![
+                    pk,
+                    session.scope.project_root,
+                    session.scope.worktree_id,
+                    session.generation
+                ],
+                |row| row.get::<_, u64>(0),
             )
             .optional()
             .map_err(sql_error)?;
-        let Some((generation, sent)) = live else {
+        Ok(sent.map(|count| (pk, count)))
+    }
+
+    fn bound_prompt(
+        db: &Connection,
+        session: &SessionRef,
+        turn_ref: (&str, u64, &str),
+        now: u64,
+    ) -> Result<Option<Self>, ApplicationError> {
+        let (prompt_id, seq, owner_token) = turn_ref;
+        let Some((pk, session_sent)) = Self::verify_live_session(db, session)? else {
             return Ok(None);
         };
-        let aggregate = Some(Aggregate::Session(pk.clone(), sent));
-        let Some(seq) = seq else {
-            return Self::operation(db, scope, endpoint, "bound_search", aggregate);
-        };
-        let turn = db
+        let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
+        let turn_sent = db
             .query_row(
                 "SELECT turn_posts_sent FROM turn_reservations
                  WHERE session_pk = ?1 AND context_generation = ?2 AND turn_seq = ?3
-                 AND (NOT ?4 OR (finalized = 0 AND scorer_owner IS NOT NULL))",
-                params![
-                    pk,
-                    generation,
-                    seq,
-                    matches!(scope, OperationScope::PromptTurn { .. })
-                ],
-                |row| row.get(0),
+                 AND prompt_event_id = ?4 AND scorer_owner = ?5 AND finalized = 0
+                 AND (owner_expires_ms IS NULL OR owner_expires_ms >= ?6)",
+                params![pk, session.generation, seq, prompt_id, owner_token, now_i64],
+                |row| row.get::<_, u64>(0),
             )
             .optional()
             .map_err(sql_error)?;
-        let Some(sent) = turn else {
+        let Some(prior_posts) = turn_sent else {
             return Ok(None);
         };
         Ok(Some(Self {
-            op: op_id(&("turn", &pk, generation, seq))?,
+            op: op_id(&("turn", &pk, session.generation, seq))?,
             kind: "turn",
-            turn: Some((pk, generation, seq)),
+            turn: Some((pk.clone(), session.generation, seq)),
+            aggregate: Some(Aggregate::Session(pk, session_sent)),
+            prior_posts,
+        }))
+    }
+
+    fn bound_search(
+        db: &Connection,
+        session: &SessionRef,
+        seq: Option<u64>,
+        scope: &OperationScope,
+        endpoint: &str,
+    ) -> Result<Result<Self, SkipReason>, ApplicationError> {
+        let Some((pk, session_sent)) = Self::verify_live_session(db, session)? else {
+            return Ok(Err(SkipReason::BreakerDenied));
+        };
+        let aggregate = Some(Aggregate::Session(pk.clone(), session_sent));
+        let Some(seq) = seq else {
+            return Self::operation(db, scope, endpoint, "bound_search", aggregate);
+        };
+        let turn_sent = db
+            .query_row(
+                "SELECT turn_posts_sent FROM turn_reservations
+                 WHERE session_pk = ?1 AND context_generation = ?2 AND turn_seq = ?3",
+                params![pk, session.generation, seq],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let Some(prior_posts) = turn_sent else {
+            return Ok(Err(SkipReason::BreakerDenied));
+        };
+        Ok(Ok(Self {
+            op: op_id(&("turn", &pk, session.generation, seq))?,
+            kind: "turn",
+            turn: Some((pk, session.generation, seq)),
             aggregate,
-            prior_posts: sent,
+            prior_posts,
         }))
     }
 
@@ -115,7 +240,7 @@ impl Debit {
         endpoint: &str,
         kind: &'static str,
         aggregate: Option<Aggregate>,
-    ) -> Result<Option<Self>, ApplicationError> {
+    ) -> Result<Result<Self, SkipReason>, ApplicationError> {
         let op = op_id(&Scope(scope.clone()))?;
         let previous = db
             .query_row(
@@ -126,11 +251,11 @@ impl Debit {
             .optional()
             .map_err(sql_error)?;
         let prior_posts = match previous {
-            Some((key, _)) if key != endpoint => return Ok(None),
+            Some((key, _)) if key != endpoint => return Ok(Err(SkipReason::Budget)),
             Some((_, count)) => count,
             None => 0,
         };
-        Ok(Some(Self {
+        Ok(Ok(Self {
             op,
             kind,
             turn: None,
@@ -143,8 +268,8 @@ impl Debit {
         &self,
         db: &Connection,
         req: &PostDebitRequest,
+        now: u64,
     ) -> Result<bool, ApplicationError> {
-        let now = req.grant.now_ms;
         let cutoff = i64::try_from(now)
             .map_err(|_| ApplicationError::InvalidArgs("POST timestamp out of range".into()))?
             - i64::try_from(MINUTE_WINDOW_MS)
@@ -184,8 +309,8 @@ impl Debit {
         db: &Connection,
         req: &PostDebitRequest,
         id: u64,
+        now: u64,
     ) -> Result<(), ApplicationError> {
-        let now = req.grant.now_ms;
         let next = id.checked_add(1).ok_or_else(|| {
             ApplicationError::StoreUnavailable("POST permit IDs exhausted".into())
         })?;

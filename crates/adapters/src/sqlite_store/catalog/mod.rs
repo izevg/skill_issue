@@ -26,8 +26,10 @@ const VISIBLE: &str = "WITH ranked AS (
       PARTITION BY s.skill_id ORDER BY r.priority DESC, r.scope_root_id, s.rel_path
     ) AS rank
     FROM skills s JOIN skill_roots r USING (scope_root_id)
-    WHERE r.scope_kind = 'global' OR (r.scope_kind = 'extra' AND r.project_key IS NULL)
-      OR r.project_key = ?1
+    WHERE s.is_active = 1
+      AND (r.scope_kind = 'global'
+           OR (r.scope_kind = 'extra' AND (r.project_key IS NULL OR r.project_key = ?1))
+           OR (r.scope_kind = 'project' AND r.project_key = ?1))
 )";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -190,31 +192,61 @@ pub(super) fn lexical(
     })
 }
 
+fn parse_root_kind(kind: &str) -> Result<RootKind, ApplicationError> {
+    match kind {
+        "global" => Ok(RootKind::Global),
+        "extra" => Ok(RootKind::Extra),
+        "project" => Ok(RootKind::Project),
+        _ => Err(ApplicationError::StoreCorrupt(
+            "Invalid skill root kind".into(),
+        )),
+    }
+}
+
 pub(super) fn root(db: &Connection, id: &str) -> Result<Option<ScopedSkillRoot>, ApplicationError> {
     let row = db.query_row(
         "SELECT scope_kind, project_key, root_path, priority FROM skill_roots WHERE scope_root_id = ?1", [id],
         |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional().map_err(sql_error)?;
     row.map(|(kind, project_key, root_path, priority)| {
-        let scope_kind = match kind.as_str() {
-            "global" => RootKind::Global,
-            "extra" => RootKind::Extra,
-            "project" => RootKind::Project,
-            _ => {
-                return Err(ApplicationError::StoreCorrupt(
-                    "Invalid skill root kind".into(),
-                ));
-            }
-        };
         Ok(ScopedSkillRoot {
             scope_root_id: id.into(),
-            scope_kind,
+            scope_kind: parse_root_kind(&kind)?,
             project_key,
             root_path,
             priority,
         })
     })
     .transpose()
+}
+
+pub(super) fn roots(db: &Connection) -> Result<Vec<ScopedSkillRoot>, ApplicationError> {
+    rows(
+        db,
+        "SELECT scope_root_id, scope_kind, project_key, root_path, priority FROM skill_roots
+         ORDER BY priority DESC, scope_root_id",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?
+    .into_iter()
+    .map(|(scope_root_id, kind, project_key, root_path, priority)| {
+        Ok(ScopedSkillRoot {
+            scope_root_id,
+            scope_kind: parse_root_kind(&kind)?,
+            project_key,
+            root_path,
+            priority,
+        })
+    })
+    .collect()
 }
 
 pub(super) fn revision(db: &Connection) -> Result<u64, ApplicationError> {
@@ -226,11 +258,39 @@ pub(super) fn revision(db: &Connection) -> Result<u64, ApplicationError> {
     .map_err(sql_error)
 }
 
+fn catalog_entry_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<((String, String), CatalogEntry)> {
+    let key = SkillKey::new(
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?,
+    );
+    Ok((
+        key.slot_id(),
+        CatalogEntry {
+            key,
+            digest: row.get(3)?,
+            bytes: row.get(4)?,
+            available: row.get(5)?,
+            scope_priority: row.get(6)?,
+            project_key: row.get(7)?,
+            rel_path: row.get(8)?,
+        },
+    ))
+}
+
 pub(super) fn active_catalog(db: &Connection) -> Result<ActiveCatalog, ApplicationError> {
-    let entries = rows(db, "SELECT scope_root_id, skill_id, content_fingerprint, file_sha256, body_bytes, is_active FROM skills", [], |row| {
-        let key = SkillKey::new(row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?);
-        Ok((key.slot_id(), CatalogEntry { key, digest: row.get(3)?, bytes: row.get(4)?, available: row.get(5)? }))
-    })?.into_iter().collect();
+    let entries = rows(
+        db,
+        "SELECT s.scope_root_id, s.skill_id, s.content_fingerprint, s.file_sha256, s.body_bytes,
+                s.is_active, r.priority, r.project_key, s.rel_path
+         FROM skills s JOIN skill_roots r USING (scope_root_id)",
+        [],
+        catalog_entry_row,
+    )?
+    .into_iter()
+    .collect();
     Ok(ActiveCatalog {
         revision: revision(db)?,
         entries,

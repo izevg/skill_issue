@@ -1,6 +1,8 @@
 //! Abstract typed cache key and strict observation-batch completeness validation (`THM-GOV-02`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::DomainError;
 
 const MAX_BPS: u16 = 10_000;
 
@@ -58,6 +60,9 @@ pub struct AbstractCacheKey {
 }
 
 /// Single cached numeric observation with optional choice sentinel.
+///
+/// In `choice` mode every observation in a group MUST carry that group's exact validated
+/// `none_bps: Some(n)`. In `noul` mode every observation MUST have `none_bps: None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedObservation {
     /// Opaque handle index.
@@ -68,6 +73,53 @@ pub struct CachedObservation {
     pub group_id: u32,
     /// Choice `__none__` sentinel basis points `[0..=10_000]`.
     pub none_bps: Option<u16>,
+}
+
+/// Validated `noul` probability observation (no choice sentinel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoulObservation {
+    /// Opaque handle index.
+    pub handle: u32,
+    /// Quantized score in basis points `[0..=10_000]`.
+    pub score_bps: u16,
+    /// Zero-based chunk index.
+    pub group_id: u32,
+}
+
+/// Single candidate raw score inside a validated `choice` group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChoiceCandidateObservation {
+    /// Opaque handle index.
+    pub handle: u32,
+    /// Raw choice probability in basis points `[0..=10_000]`.
+    pub raw_bps: u16,
+}
+
+/// Validated `choice` group carrying one shared `__none__` sentinel joined to all candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceGroupObservation {
+    /// Zero-based group index.
+    pub group_id: u32,
+    /// Validated `__none__` sentinel basis points `[0..=10_000]`.
+    pub none_bps: u16,
+    /// All candidate raw scores in this group.
+    pub candidates: Vec<ChoiceCandidateObservation>,
+}
+
+impl ChoiceGroupObservation {
+    /// Returns the strict positive margin `raw_bps - none_bps` iff `raw_bps > none_bps`.
+    pub fn passing_margin(&self, raw_bps: u16) -> Option<u16> {
+        (raw_bps > self.none_bps).then(|| raw_bps - self.none_bps)
+    }
+}
+
+/// Typed scoring observations separating direct `noul` from sentinel-gated `choice` groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScoredObservations {
+    /// Direct `noul` scores.
+    Noul(Vec<NoulObservation>),
+    /// Group-bound `choice` scores where every candidate shares its group's `__none__` sentinel.
+    Choice(Vec<ChoiceGroupObservation>),
 }
 
 /// Stored cache batch with creation timestamp and TTL.
@@ -102,8 +154,71 @@ fn choice_group_valid(group: &ChoiceGroup, observations: &[CachedObservation]) -
     let row_handles: Vec<u32> = rows.iter().map(|o| o.handle).collect();
     let expected: BTreeSet<u32> = group.handles.iter().copied().collect();
     let unique_handles: BTreeSet<u32> = row_handles.iter().copied().collect();
-    let sentinel_count = rows.iter().filter(|o| o.none_bps.is_some()).count();
-    rows.len() == group.handles.len() && unique_handles == expected && sentinel_count == 1
+    let sentinel = rows.first().and_then(|o| o.none_bps);
+    let uniform_sentinel =
+        sentinel.is_some_and(|s| s <= MAX_BPS && rows.iter().all(|o| o.none_bps == Some(s)));
+    rows.len() == group.handles.len() && unique_handles == expected && uniform_sentinel
+}
+
+/// Resolves raw `CachedObservation` rows into typed `ScoredObservations`, enforcing that
+/// `choice` groups have a single valid uniform sentinel across every member and `noul` rows
+/// carry no sentinel.
+pub fn resolve_observations(
+    mode: &str,
+    observations: &[CachedObservation],
+) -> Result<ScoredObservations, DomainError> {
+    if observations.is_empty() {
+        return Err(DomainError::EmptyField("observations"));
+    }
+    if is_choice_mode(mode) {
+        return resolve_choice_groups(observations);
+    }
+    let mut out = Vec::with_capacity(observations.len());
+    for obs in observations {
+        if obs.score_bps > MAX_BPS || obs.none_bps.is_some() {
+            return Err(DomainError::InvalidThresholds("invalid noul observation"));
+        }
+        out.push(NoulObservation {
+            handle: obs.handle,
+            score_bps: obs.score_bps,
+            group_id: obs.group_id,
+        });
+    }
+    Ok(ScoredObservations::Noul(out))
+}
+
+fn resolve_choice_groups(
+    observations: &[CachedObservation],
+) -> Result<ScoredObservations, DomainError> {
+    let mut grouped: BTreeMap<u32, Vec<&CachedObservation>> = BTreeMap::new();
+    for obs in observations {
+        if obs.score_bps > MAX_BPS {
+            return Err(DomainError::InvalidThresholds("choice score out of range"));
+        }
+        grouped.entry(obs.group_id).or_default().push(obs);
+    }
+    let mut groups = Vec::with_capacity(grouped.len());
+    for (group_id, rows) in grouped {
+        let Some(sentinel) = rows.first().and_then(|o| o.none_bps) else {
+            return Err(DomainError::InvalidThresholds("choice_sentinel_invalid"));
+        };
+        if sentinel > MAX_BPS || rows.iter().any(|o| o.none_bps != Some(sentinel)) {
+            return Err(DomainError::InvalidThresholds("choice_sentinel_invalid"));
+        }
+        let candidates = rows
+            .into_iter()
+            .map(|o| ChoiceCandidateObservation {
+                handle: o.handle,
+                raw_bps: o.score_bps,
+            })
+            .collect();
+        groups.push(ChoiceGroupObservation {
+            group_id,
+            none_bps: sentinel,
+            candidates,
+        });
+    }
+    Ok(ScoredObservations::Choice(groups))
 }
 
 /// Validates exact handle order/uniqueness, ordered group IDs, and bounded choice sentinels.
@@ -132,7 +247,7 @@ pub fn batch_complete_and_valid(
                 .iter()
                 .all(|g| choice_group_valid(g, observations))
     } else {
-        true
+        key.choice_groups.is_empty() && observations.iter().all(|o| o.none_bps.is_none())
     };
     bounds_ok
         && obs_handles == key_handles

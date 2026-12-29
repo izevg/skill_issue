@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 
-use sha2::{Digest, Sha256};
 use skill_issue_application::{
     ApplicationError,
     ports::{RawSkillFile, ResourceEntry},
@@ -8,7 +7,7 @@ use skill_issue_application::{
 use skill_issue_domain::safety::{ObjId, WalkOutcome};
 
 use super::{Node, RESOURCE_LIMIT, SKILL_LIMIT, denied, read, walk};
-use crate::digest::{hex, sha256_hex};
+use crate::digest::sha256_hex;
 
 struct Scanner<'a> {
     anchor: &'a Node,
@@ -162,25 +161,22 @@ fn resource(rel_path: String, node: &Node) -> Result<ResourceEntry, ApplicationE
     })
 }
 
-fn frame(hash: &mut Sha256, bytes: &[u8]) {
-    hash.update((bytes.len() as u64).to_be_bytes());
-    hash.update(bytes);
-}
-
 fn fingerprint(bytes: &[u8], resources: &[ResourceEntry]) -> Result<String, ApplicationError> {
-    let mut hash = Sha256::new();
-    frame(&mut hash, b"skill-content-v1");
-    frame(&mut hash, bytes);
-    hash.update((resources.len() as u64).to_be_bytes());
+    let mut entries: Vec<(&str, [u8; 32])> = Vec::with_capacity(resources.len());
     for item in resources {
-        frame(&mut hash, item.rel_path.as_bytes());
-        for pair in item.sha256.as_bytes().as_chunks::<2>().0 {
+        let mut digest = [0_u8; 32];
+        for (slot, pair) in digest
+            .iter_mut()
+            .zip(item.sha256.as_bytes().as_chunks::<2>().0)
+        {
             let raw =
                 std::str::from_utf8(pair).map_err(|_| denied(WalkOutcome::InvalidFileType))?;
-            let byte =
+            *slot =
                 u8::from_str_radix(raw, 16).map_err(|_| denied(WalkOutcome::InvalidFileType))?;
-            hash.update([byte]);
         }
+        entries.push((item.rel_path.as_str(), digest));
     }
-    Ok(format!("sha256:{}", hex(&hash.finalize())))
+    let framed = skill_issue_domain::identity::encode_skill_content_v1(bytes, &entries)
+        .map_err(|_| denied(WalkOutcome::InvalidFileType))?;
+    Ok(format!("sha256:{}", sha256_hex(&framed)))
 }

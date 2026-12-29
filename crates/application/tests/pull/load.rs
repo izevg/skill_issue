@@ -35,6 +35,13 @@ fn canonical_record() -> skill_issue_application::ports::IndexedSkillRecord {
 fn seed_skill_file(fs: &MemoryFs) {
     let root_id = ObjId { dev: 1, ino: 1 };
     let file_id = ObjId { dev: 1, ino: 11 };
+    let file_hex = FILE_SHA.trim_start_matches("sha256:");
+    let cat_hex = CATALOG_SHA.trim_start_matches("sha256:");
+    fs.set_digest(BODY.as_bytes(), file_hex);
+    if let Ok(encoded) = skill_issue_domain::identity::encode_skill_content_v1(BODY.as_bytes(), &[])
+    {
+        fs.set_digest(encoded, cat_hex);
+    }
     fs.files.borrow_mut().insert(
         "skills/sql-opt/SKILL.md".into(),
         ReadFileResult {

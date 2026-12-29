@@ -222,17 +222,46 @@ fn repeated_session_notice_claim_cannot_consume_a_later_notice() -> TestResult {
     let dir = tempfile::tempdir()?;
     let (updater, _) = updater(dir.path())?;
     set_notice(&updater, "0.2.0")?;
-    updater.claim_pending_notice("session-start-1")?;
-    set_notice(&updater, "0.3.0")?;
     // Act
+    let initial = updater.claim_pending_notice("session-start-1")?;
+    set_notice(&updater, "0.3.0")?;
     let repeated = updater.claim_pending_notice("session-start-1")?;
     let fresh = updater.claim_pending_notice("session-start-2")?;
     // Assert
-    assert_eq!(repeated, None);
     assert_eq!(
-        fresh,
+        (initial, repeated, fresh),
+        (
+            Some(Event::Available {
+                version: "0.2.0".into()
+            }),
+            None,
+            Some(Event::Available {
+                version: "0.3.0".into()
+            }),
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn busy_update_lock_returns_none_without_consuming_pending_notice() -> TestResult {
+    // Arrange
+    let dir = tempfile::tempdir()?;
+    let (updater, _) = updater(dir.path())?;
+    set_notice(&updater, "0.4.0")?;
+    let mut busy_result = None;
+    // Act
+    updater.with_update_lock(&mut |_| {
+        busy_result = Some(updater.claim_pending_notice("session-busy")?);
+        Ok(())
+    })?;
+    let after_unlock = updater.claim_pending_notice("session-busy")?;
+    // Assert
+    assert_eq!(busy_result, Some(None));
+    assert_eq!(
+        after_unlock,
         Some(Event::Available {
-            version: "0.3.0".into()
+            version: "0.4.0".into()
         })
     );
     Ok(())

@@ -5,14 +5,14 @@ use skill_issue_domain::retrieval::baseline_keyword_rank;
 
 use crate::ApplicationError;
 use crate::ports::{
-    EndpointPrivacyPolicy, GlobalConfig, IndexedSkillRecord, ScoredCandidateItem,
-    SystemOneEndpointConfig,
+    DebitSessionFence, EndpointPrivacyPolicy, GlobalConfig, IndexedSkillRecord,
+    ScoredCandidateItem, SystemOneEndpointConfig,
 };
 use crate::scoring::key_builder::select_semantic_shortlist;
 use crate::scoring::{
     ApprovedJudgeState, BatchRequest, BatchRunError, ScoringDeps, load_scoped_config,
-    pack_approved_state, record_to_shortlist, redact_and_build_candidates, run_scored_batch,
-    scope_digest_unbound,
+    pack_approved_state, record_to_shortlist, redact_and_build_candidates, resolve_scored_handles,
+    run_scored_batch, scope_digest_unbound, validate_startup_config,
 };
 
 pub use crate::scoring::ScorerRuntimeDeps as EvalDeps;
@@ -187,14 +187,14 @@ fn online_context(
     deps: &EvalDeps<'_>,
     project: &str,
 ) -> Result<OnlinePlanContext, ApplicationError> {
+    let (_, endpoint) = validate_startup_config(deps.config, false)?;
     let cfg = load_scoped_config(deps.config, project)?;
-    if !cfg.scorer_enabled {
+    let Some(endpoint) = endpoint.filter(|_| cfg.scorer_enabled) else {
         return Err(ApplicationError::ScorerUnavailable {
             reason: "scorer_disabled".into(),
             detail: "online eval requires scorer_enabled = true".into(),
         });
-    }
-    let endpoint = deps.config.load_endpoint_config()?;
+    };
     let privacy = deps
         .config
         .load_endpoint_privacy(endpoint.canonical_identity())?;
@@ -278,6 +278,7 @@ fn execute_online_case(
                 run_id: req.run_id.clone(),
                 case_id: req.case_id.clone(),
             },
+            session_fence: DebitSessionFence::Unbound,
             scope_digest: scope_digest_unbound(),
             catalog_fingerprint: &context.catalog_fp,
             rendered_state: &plan.state,
@@ -290,15 +291,13 @@ fn execute_online_case(
         },
     )
     .map_err(map_eval_err)?;
-    let mut ranked: Vec<(u16, String)> = out
-        .observations
+    let pairs = resolve_scored_handles(out.mode, &out.observations)?;
+    let mut ranked: Vec<(u16, String)> = pairs
         .into_iter()
-        .filter(|obs| obs.none_bps.is_none_or(|none| obs.score_bps > none))
-        .filter_map(|obs| {
+        .filter_map(|(handle, margin)| {
             let rec = plan
                 .selected
-                .get(usize::try_from(obs.handle).unwrap_or(usize::MAX))?;
-            let margin = obs.score_bps.saturating_sub(obs.none_bps.unwrap_or(0));
+                .get(usize::try_from(handle).unwrap_or(usize::MAX))?;
             Some((margin, rec.key.skill_id.clone()))
         })
         .collect();

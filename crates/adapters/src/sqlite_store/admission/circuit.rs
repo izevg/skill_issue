@@ -2,7 +2,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use skill_issue_application::{
     ApplicationError,
-    ports::{BreakerFence, BreakerFinalizeRequest, ClaimProbeRequest, ClaimedProbe, FenceResult},
+    ports::{
+        BreakerFence, BreakerFinalizeRequest, ClaimProbeRequest, ClaimedProbe, ClockPort,
+        FenceResult,
+    },
 };
 use skill_issue_domain::{
     breaker::{BreakerMode, BreakerState, CompletionOutcome, ProbeLease, TripOrigin, claim_probe},
@@ -163,17 +166,38 @@ fn error_kind(outcome: CompletionOutcome) -> Option<&'static str> {
     })
 }
 
+pub(super) fn updated_floor(db: &Connection, endpoint: &str) -> Result<u64, ApplicationError> {
+    let raw: i64 = db
+        .query_row(
+            "SELECT COALESCE((SELECT updated_at_ms FROM circuit_breaker WHERE endpoint_key = ?1), 0)",
+            [endpoint],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    Ok(u64::try_from(raw.max(0)).unwrap_or(0))
+}
+
 fn clock_floor(db: &Connection, endpoint: &str, now: i64) -> Result<i64, ApplicationError> {
-    db.query_row("SELECT MAX(?2, COALESCE((SELECT updated_at_ms FROM circuit_breaker WHERE endpoint_key = ?1), 0))",
-        params![endpoint, now], |row| row.get(0)).map_err(sql_error)
+    db.query_row(
+        "SELECT MAX(
+            ?2,
+            COALESCE((SELECT updated_at_ms FROM circuit_breaker WHERE endpoint_key = ?1), 0),
+            COALESCE((SELECT last_clock_ms FROM permit_clock WHERE singleton = 1), 0)
+        )",
+        params![endpoint, now],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
 }
 
 pub(in crate::sqlite_store) fn claim(
     db: &Connection,
     req: &ClaimProbeRequest,
+    clock: &dyn ClockPort,
 ) -> Result<Option<ClaimedProbe>, ApplicationError> {
     let live = breaker(db, &req.endpoint_key)?;
-    let now = clock_floor(db, &req.endpoint_key, req.now_ms)?;
+    let sampled = i64::try_from(clock.now_ms()).unwrap_or(i64::MAX);
+    let now = clock_floor(db, &req.endpoint_key, sampled)?;
     if now < live.retry_until_ms {
         return Ok(None);
     }
@@ -261,8 +285,10 @@ fn after_embargo(
 pub(in crate::sqlite_store) fn complete(
     db: &Connection,
     req: &BreakerFinalizeRequest,
+    clock: &dyn ClockPort,
 ) -> Result<FenceResult<BreakerState>, ApplicationError> {
-    let now_ms = clock_floor(db, &req.endpoint_key, req.now_ms)?;
+    let sampled = i64::try_from(clock.now_ms()).unwrap_or(i64::MAX);
+    let now_ms = clock_floor(db, &req.endpoint_key, sampled)?;
     let req = BreakerFinalizeRequest {
         now_ms,
         ..req.clone()

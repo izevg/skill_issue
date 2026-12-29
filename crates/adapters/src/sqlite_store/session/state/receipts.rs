@@ -88,21 +88,31 @@ pub(in crate::sqlite_store::session) fn save_receipts(
     Ok(())
 }
 
-pub(in crate::sqlite_store::session) fn save_native_origins(
+pub(in crate::sqlite_store) fn save_native_origins(
     db: &Connection,
     reg: &SessionRegistry,
     key: &SessionKey,
 ) -> Result<(), ApplicationError> {
     let id = pk(key);
+    db.execute("DELETE FROM native_origins WHERE session_pk = ?1", [&id])
+        .map_err(sql_error)?;
     for (origin, pending) in &reg.pending_native_origins {
         if &origin.session == key {
             let terminal = pending
                 .terminal
                 .map(|terminal| encode(&TerminalRow(terminal)))
                 .transpose()?;
-            db.execute("INSERT INTO native_origins VALUES (?1, ?2, ?3, ?4, ?5)
-                ON CONFLICT(session_pk, generation, tool_id) DO UPDATE SET terminal = excluded.terminal",
-                params![id, origin.generation, origin.tool_id, pending.invocation_id, terminal]).map_err(sql_error)?;
+            db.execute(
+                "INSERT INTO native_origins VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    id,
+                    origin.generation,
+                    origin.tool_id,
+                    pending.invocation_id,
+                    terminal
+                ],
+            )
+            .map_err(sql_error)?;
         }
     }
     Ok(())

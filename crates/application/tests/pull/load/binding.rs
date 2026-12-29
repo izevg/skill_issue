@@ -245,7 +245,33 @@ fn substring_matches_across_reference_files_are_ambiguous() -> Result<(), String
         ),
     ];
     record.resource_count = 2;
+    let resources_for_hash: [(&str, [u8; 32]); 2] = [
+        (
+            "references/a.md",
+            [
+                0x48, 0x6f, 0x26, 0x87, 0xb2, 0x77, 0xe8, 0x21, 0x29, 0x96, 0xf8, 0xe1, 0x83, 0x82,
+                0x6c, 0x20, 0xc8, 0x72, 0xdc, 0x83, 0xd1, 0x7a, 0xe3, 0xcb, 0x56, 0x93, 0xe6, 0xe3,
+                0x6c, 0xe1, 0xbd, 0x38,
+            ],
+        ),
+        (
+            "references/b.md",
+            [
+                0x32, 0xcf, 0xcd, 0x38, 0x06, 0x5b, 0x2a, 0xbf, 0xf4, 0xa7, 0x38, 0xb2, 0xc4, 0x05,
+                0xdb, 0xd7, 0x88, 0x2b, 0xeb, 0x7b, 0x05, 0x7f, 0x57, 0x5d, 0x8f, 0x80, 0x5d, 0x0d,
+                0x9e, 0x46, 0x6c, 0xc6,
+            ],
+        ),
+    ];
     let fixture = LoadFixture::with_record("tied-reference-heading", record)?;
+    if let Ok(encoded) =
+        skill_issue_domain::identity::encode_skill_content_v1(BODY.as_bytes(), &resources_for_hash)
+    {
+        fixture.fs.set_digest(
+            encoded,
+            "976c7136488318a00b8f0148dc3a38ba62ac78326bdb7b4616c6050d11e117a1",
+        );
+    }
     fixture.fs.resources.borrow_mut().extend([
         (
             ("skills/sql-opt".into(), "references/a.md".into()),

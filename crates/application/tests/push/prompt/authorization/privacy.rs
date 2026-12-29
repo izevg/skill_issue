@@ -1,9 +1,11 @@
 use super::*;
-use skill_issue_application::ports::ScoredCandidateItem;
+use skill_issue_application::ports::{DebitSessionFence, ScoredCandidateItem};
 use skill_issue_application::scoring::{
     ApprovedJudgeState, BatchRequest, BatchRunError, ScoringDeps, run_scored_batch,
+    scope_digest_for_bound,
 };
 use skill_issue_domain::governor::OperationScope;
+use skill_issue_domain::session::{HarnessNamespace, ScopeKey, SessionRef};
 
 const SYNTHETIC_SECRET: &str = "fixture-credential-needle";
 
@@ -51,6 +53,7 @@ impl PrivacyFixture {
                 scope: OperationScope::UnboundSearch {
                     operation_id: "privacy".into(),
                 },
+                session_fence: DebitSessionFence::Unbound,
                 scope_digest: "privacy",
                 catalog_fingerprint: "rev:1",
                 rendered_state: state,
@@ -60,15 +63,6 @@ impl PrivacyFixture {
             },
         )
         .map(|_| ())
-    }
-
-    fn assert_denied(&self, result: Result<(), BatchRunError>) {
-        assert_eq!(
-            result,
-            Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
-        );
-        assert_eq!(*self.cache.get_calls.borrow(), 0);
-        assert_eq!(self.scorer.total_posts(), 0);
     }
 }
 
@@ -97,7 +91,12 @@ fn matching_policy_can_still_deny_the_current_request() -> Result<(), String> {
 
     let result = f.run(&rendered, candidate());
 
-    f.assert_denied(result);
+    assert_eq!(
+        result,
+        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+    );
+    assert_eq!(*f.cache.get_calls.borrow(), 0);
+    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -109,7 +108,12 @@ fn matching_policy_can_still_deny_catalog_metadata() -> Result<(), String> {
 
     let result = f.run(&rendered, candidate());
 
-    f.assert_denied(result);
+    assert_eq!(
+        result,
+        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+    );
+    assert_eq!(*f.cache.get_calls.borrow(), 0);
+    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -143,7 +147,12 @@ fn judge_state_approved_by_a_stale_policy_is_denied() -> Result<(), String> {
 
     let result = f.run(&rendered, candidate());
 
-    f.assert_denied(result);
+    assert_eq!(
+        result,
+        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+    );
+    assert_eq!(*f.cache.get_calls.borrow(), 0);
+    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -158,7 +167,12 @@ fn private_key_marker_in_candidate_name_is_denied() -> Result<(), String> {
 
     let result = f.run(&rendered, item);
 
-    f.assert_denied(result);
+    assert_eq!(
+        result,
+        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+    );
+    assert_eq!(*f.cache.get_calls.borrow(), 0);
+    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -174,7 +188,12 @@ fn configured_secret_in_candidate_description_is_denied() -> Result<(), String> 
 
     let result = f.run(&rendered, item);
 
-    f.assert_denied(result);
+    assert_eq!(
+        result,
+        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+    );
+    assert_eq!(*f.cache.get_calls.borrow(), 0);
+    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -190,7 +209,12 @@ fn endpoint_credential_in_rendered_state_is_denied() -> Result<(), String> {
 
     let result = f.run(&rendered, candidate());
 
-    f.assert_denied(result);
+    assert_eq!(
+        result,
+        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+    );
+    assert_eq!(*f.cache.get_calls.borrow(), 0);
+    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -204,6 +228,27 @@ fn configured_secret_in_model_pin_is_denied() -> Result<(), String> {
 
     let result = f.run(&rendered, candidate());
 
-    f.assert_denied(result);
+    assert_eq!(
+        result,
+        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+    );
+    assert_eq!(*f.cache.get_calls.borrow(), 0);
+    assert_eq!(f.scorer.total_posts(), 0);
+    Ok(())
+}
+
+#[test]
+fn bound_scope_digest_is_injective_across_colon_boundaries() -> Result<(), String> {
+    let left = SessionRef::try_root(HarnessNamespace::Codex, ScopeKey::new("/repo:x", "y"), "s1")
+        .map_err(|e| e.to_string())?;
+    let right = SessionRef::try_root(HarnessNamespace::Codex, ScopeKey::new("/repo", "x:y"), "s1")
+        .map_err(|e| e.to_string())?;
+
+    let left_digest = scope_digest_for_bound(&left);
+    let right_digest = scope_digest_for_bound(&right);
+
+    assert_ne!(left_digest, right_digest);
+    assert!(left_digest.starts_with("bound-v2:"));
+    assert!(right_digest.starts_with("bound-v2:"));
     Ok(())
 }

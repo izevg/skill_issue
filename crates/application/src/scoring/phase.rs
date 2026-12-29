@@ -34,7 +34,7 @@ pub(super) struct PhaseState {
     pub(super) halted: bool,
     pub(super) outcomes: Vec<BatchChunkOutcome>,
     pub(super) observations: Vec<CachedObservation>,
-    pub(super) detail: Option<(u8, String)>,
+    pub(super) detail: Option<(u8, usize, String)>,
     pub(super) auth_permit: Option<CommittedPermit>,
 }
 
@@ -51,7 +51,13 @@ impl PhaseState {
         }
     }
 
-    fn note_detail(&mut self, kind: BatchChunkOutcome, embargo: bool, msg: String) {
+    fn note_detail(
+        &mut self,
+        kind: BatchChunkOutcome,
+        embargo: bool,
+        chunk_idx: usize,
+        msg: String,
+    ) {
         let rank = match kind {
             BatchChunkOutcome::PolicyDenied => 0,
             BatchChunkOutcome::Auth => 1,
@@ -60,8 +66,12 @@ impl PhaseState {
             BatchChunkOutcome::Unsupported => 4,
             BatchChunkOutcome::BadChunk | BatchChunkOutcome::Valid => 5,
         };
-        if self.detail.as_ref().is_none_or(|(old, _)| rank < *old) {
-            self.detail = Some((rank, msg));
+        if self
+            .detail
+            .as_ref()
+            .is_none_or(|(old_rank, old_idx, _)| (rank, chunk_idx) < (*old_rank, *old_idx))
+        {
+            self.detail = Some((rank, chunk_idx, msg));
         }
     }
 
@@ -76,7 +86,9 @@ impl PhaseState {
             BatchRunError::AuthFailed(_) => 1,
             _ => u8::MAX,
         };
-        self.detail.as_ref().is_some_and(|(rank, _)| *rank < limit)
+        self.detail
+            .as_ref()
+            .is_some_and(|(rank, _, _)| *rank < limit)
     }
 }
 
@@ -100,7 +112,7 @@ fn admit_one_post(
             session.clone(),
             DebounceMark {
                 generation: session.generation,
-                batch_identity: key.clone(),
+                batch_digest: deps.cache.batch_key_digest(key),
                 admitted_ms: now_ms,
             },
         )
@@ -117,6 +129,7 @@ fn admit_one_post(
             config: *req.invocation,
         },
         fence: lease.fence.clone(),
+        session_fence: req.session_fence.clone(),
         required_posts,
         debounce,
     };
@@ -177,7 +190,7 @@ struct PhaseDriver<'a, 'b> {
     chunk_size: usize,
     parallelism: usize,
     phase: PhaseState,
-    outstanding: BTreeMap<u64, CommittedPermit>,
+    outstanding: BTreeMap<u64, (usize, CommittedPermit)>,
     error: Option<BatchRunError>,
 }
 
@@ -200,7 +213,7 @@ impl PhaseDriver<'_, '_> {
             required,
             self.first_key.filter(|_| idx == 0),
         )?;
-        self.outstanding.insert(permit.id, permit.clone());
+        self.outstanding.insert(permit.id, (idx, permit.clone()));
         self.phase.posts_sent += 1;
         let group = u32::try_from(idx).unwrap_or(u32::MAX);
         Ok(Some(build_post(
@@ -228,16 +241,20 @@ impl ScorerPhaseDriver for PhaseDriver<'_, '_> {
     }
 
     fn observe(&mut self, permit_id: u64, wire: ScorerWireOutcome) {
-        let Some(permit) = self.outstanding.remove(&permit_id) else {
+        let Some((chunk_idx, permit)) = self.outstanding.remove(&permit_id) else {
             self.error = Some(BatchRunError::BadResponse(
                 "unmatched scorer completion".into(),
             ));
             return;
         };
         self.lease.last_permit = Some(permit);
-        if let Err(error) =
-            handle_wire_outcome(self.deps, self.req, self.lease, &mut self.phase, wire)
-        {
+        if let Err(error) = handle_wire_outcome(
+            self.deps,
+            self.req,
+            self.lease,
+            &mut self.phase,
+            (self.mode, chunk_idx, wire),
+        ) {
             self.error = Some(error);
         }
     }

@@ -188,6 +188,9 @@ CREATE TABLE turn_reservations (
     catalog_revision    INTEGER NOT NULL,
     finalized           INTEGER NOT NULL DEFAULT 0,
     turn_posts_sent     INTEGER NOT NULL DEFAULT 0 CHECK (turn_posts_sent >= 0),
+    owner_expires_ms    INTEGER,
+    substantive         INTEGER NOT NULL DEFAULT 1 CHECK (substantive IN (0, 1)),
+    reset_pending       INTEGER NOT NULL DEFAULT 0 CHECK (reset_pending IN (0, 1)),
     PRIMARY KEY (session_pk, context_generation, turn_key),
     UNIQUE (session_pk, context_generation, turn_seq),
     UNIQUE (session_pk, prompt_event_id)
@@ -331,6 +334,8 @@ CREATE TABLE touch_history (
     session_pk TEXT NOT NULL REFERENCES sessions(session_pk) ON DELETE CASCADE,
     event_json TEXT NOT NULL
 );
+
+CREATE INDEX idx_touch_history_session ON touch_history(session_pk, touch_seq);
 
 CREATE TABLE permit_clock (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

@@ -45,7 +45,7 @@ fn registered(lib: &Library, project: &Path) -> TestResult<(SqliteStore, Session
     store.apply_lifecycle(&LifecycleTransition::Start(SessionEventMeta {
         session: session.clone(),
         source_id: "start".into(),
-        event_ts_ms: 1,
+        event_ts_ms: i64::try_from(SystemClock.now_ms())?,
     }))?;
     Ok((store, session))
 }
@@ -116,12 +116,13 @@ fn indexed_resource_is_returned_via_the_verified_skill_directory() -> TestResult
 }
 
 fn observed(session: SessionRef, operand: String) -> ToolObserveRequest {
+    let now = i64::try_from(SystemClock.now_ms()).unwrap_or(i64::MAX);
     ToolObserveRequest {
         session,
         tool_id: "native-read".into(),
         workspace_rel_path: None,
         host_receipt: None,
-        event_ts_ms: 10,
+        event_ts_ms: now,
         input: ToolInput::ReadFile {
             path: operand,
             success: Some(true),
@@ -199,6 +200,7 @@ fn indexed_artifact_promotes_an_authenticated_native_receipt() -> TestResult {
     let operand = path_text(&path)?;
     let read = lib.adapter.read_contained_file(&lib.root, &row.rel_path)?;
     let mut req = observed(session.clone(), operand.clone());
+    let receipt_ts_ms = req.event_ts_ms;
     req.host_receipt = Some(HostReceiptEvidence {
         origin: NativeOrigin::Unsolicited,
         pending_origin_retained: false,
@@ -209,7 +211,7 @@ fn indexed_artifact_promotes_an_authenticated_native_receipt() -> TestResult {
         observed_handle: read.file_obj_id.ino,
         observed_bytes: read.total_bytes,
         observed_digest: format!("sha256:{}", read.sha256),
-        receipt_ts_ms: 9,
+        receipt_ts_ms,
     });
     let deps = ToolObserveDeps {
         store: &store,

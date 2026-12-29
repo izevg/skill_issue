@@ -126,12 +126,7 @@ pub fn catalog_for(records: &[IndexedSkillRecord], revision: u64) -> ActiveCatal
         .map(|r| {
             (
                 r.key.slot_id(),
-                CatalogEntry {
-                    key: r.key.clone(),
-                    digest: r.digest.clone(),
-                    bytes: r.bytes,
-                    available: r.available,
-                },
+                CatalogEntry::global(r.key.clone(), r.digest.clone(), r.bytes, r.available),
             )
         })
         .collect();
@@ -218,6 +213,7 @@ pub fn started_store(
                 source_id: "start-1".into(),
             },
             100,
+            100,
         )
         .map_err(|e| e.to_string())?;
     (started == TransitionOutcome::Applied)
@@ -261,6 +257,7 @@ pub fn prompt_req(
     skill_issue_application::push::PromptRequest {
         session: sref,
         prompt_id: id.into(),
+        host_turn_id: None,
         request_digest: format!("dig-{id}"),
         event_ts_ms: ts,
         prompt: text.into(),

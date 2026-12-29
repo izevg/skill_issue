@@ -6,7 +6,7 @@ use skill_issue_domain::session::{BindingStatus, DeliveryChannel, SessionRef};
 
 use crate::ApplicationError;
 use crate::ports::{ClockPort, ConfigPort, IndexedSkillRecord, SessionSnapshot, StateStorePort};
-use crate::scoring::load_scoped_config;
+use crate::scoring::{load_scoped_config, load_status_config};
 
 /// Injected ports for status and catalog inspection.
 pub struct StatusDeps<'a> {
@@ -122,14 +122,20 @@ pub fn get_skill_status(
     let project = scope.as_ref().map_or(req.project_root.as_str(), |snap| {
         snap.session.scope.project_root.as_str()
     });
+    let (_, endpoint) = load_status_config(deps.config)?;
     let cfg = load_scoped_config(deps.config, project)?;
     let health = deps.store.health_check()?;
-    let endpoint = deps.config.load_endpoint_config()?;
-    let breaker = deps.store.load_breaker(endpoint.canonical_identity())?;
-    let breaker_state = match breaker.mode {
-        BreakerMode::Closed => "closed",
-        BreakerMode::Open => "open",
-        BreakerMode::HalfOpen(_) => "half_open",
+    let (breaker_state, trip_origin, retry_until_ms) = match endpoint.as_ref() {
+        Some(endpoint) => {
+            let breaker = deps.store.load_breaker(endpoint.canonical_identity())?;
+            let state = match breaker.mode {
+                BreakerMode::Closed => "closed",
+                BreakerMode::Open => "open",
+                BreakerMode::HalfOpen(_) => "half_open",
+            };
+            (state, breaker.trip_origin, breaker.retry_until_ms)
+        }
+        None => ("closed", None, 0),
     };
     let revision = scope
         .as_ref()
@@ -147,8 +153,8 @@ pub fn get_skill_status(
         issue_count: health.issue_count,
         effective_invocation: cfg.invocation,
         breaker_state,
-        trip_origin: breaker.trip_origin,
-        retry_until_ms: breaker.retry_until_ms,
+        trip_origin,
+        retry_until_ms,
         bindings,
     })
 }

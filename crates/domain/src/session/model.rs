@@ -1,5 +1,6 @@
 //! Core data types for namespaced sessions, authoritative catalog, and receipts.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use crate::DomainError;
@@ -8,6 +9,18 @@ use crate::governor::touch_set::TouchFocus;
 
 /// Inclusive replay-horizon pruning window (7 days in milliseconds).
 pub const PRUNE_HORIZON_MS: i64 = 604_800_000;
+/// Maximum allowed positive clock skew for authenticated event timestamps (60 seconds).
+pub const MAX_FUTURE_SKEW_MS: i64 = 60_000;
+/// Idle expiry window required before an unpinned session may be retired (30 days).
+pub const SESSION_RETIRE_TTL_MS: i64 = 30 * 86_400_000;
+
+/// Checks replay horizon and future clock skew against trusted `now_ms`:
+/// `event_ts_ms >= 0 && event_ts_ms > now_ms - PRUNE_HORIZON_MS && event_ts_ms <= now_ms + MAX_FUTURE_SKEW_MS`.
+pub fn valid_event_time(event_ts_ms: i64, now_ms: i64) -> bool {
+    let cut = now_ms.saturating_sub(PRUNE_HORIZON_MS);
+    let max_ts = now_ms.saturating_add(MAX_FUTURE_SKEW_MS);
+    event_ts_ms >= 0 && event_ts_ms > cut && event_ts_ms <= max_ts
+}
 
 pub use crate::identity::{
     HarnessNamespace, HostIdentity, ScopeKey, SessionKey, SessionRef, SkillKey,
@@ -24,6 +37,28 @@ pub struct CatalogEntry {
     pub bytes: u64,
     /// Whether the skill is currently readable and active.
     pub available: bool,
+    /// Shadowing scope priority (`project=100`, `extra=50`, `global=10`).
+    pub scope_priority: u16,
+    /// Owning canonical project root (`None` for global or user-global extra roots).
+    pub project_key: Option<String>,
+    /// Normalized relative path inside the root for deterministic tie-breaking.
+    pub rel_path: String,
+}
+
+impl CatalogEntry {
+    /// Convenience constructor for global-scope entries (priority 10, no project owner).
+    pub fn global(key: SkillKey, digest: impl Into<String>, bytes: u64, available: bool) -> Self {
+        let rel_path = format!("skills/{}/SKILL.md", key.skill_id);
+        Self {
+            key,
+            digest: digest.into(),
+            bytes,
+            available,
+            scope_priority: 10,
+            project_key: None,
+            rel_path,
+        }
+    }
 }
 
 /// Authoritative catalog snapshot guarded by monotonic revision.
@@ -33,6 +68,62 @@ pub struct ActiveCatalog {
     pub revision: u64,
     /// Active entries indexed by `(scope_root_id, skill_id)`.
     pub entries: BTreeMap<(String, String), CatalogEntry>,
+}
+
+impl ActiveCatalog {
+    /// Resolves the active deterministic shadowing winner for `(project_root, skill_id)`.
+    ///
+    /// Inactive rows (`available == false`) are excluded BEFORE ranking (`M01`).
+    pub fn active_winner(&self, project_root: &str, skill_id: &str) -> Option<&CatalogEntry> {
+        self.entries
+            .values()
+            .filter(|e| {
+                e.available
+                    && e.key.skill_id == skill_id
+                    && e.project_key
+                        .as_deref()
+                        .is_none_or(|owner| owner == project_root)
+            })
+            .min_by_key(|e| {
+                (
+                    Reverse(e.scope_priority),
+                    e.key.scope_root_id.as_str(),
+                    e.rel_path.as_str(),
+                )
+            })
+    }
+
+    /// Computes the active winner map (`skill_id -> winner`) visible to `project_root`.
+    pub fn winners_for_project(&self, project_root: &str) -> BTreeMap<&str, &CatalogEntry> {
+        let mut winners: BTreeMap<&str, &CatalogEntry> = BTreeMap::new();
+        for entry in self.entries.values() {
+            if !entry.available
+                || !entry
+                    .project_key
+                    .as_deref()
+                    .is_none_or(|owner| owner == project_root)
+            {
+                continue;
+            }
+            let rank = (
+                Reverse(entry.scope_priority),
+                entry.key.scope_root_id.as_str(),
+                entry.rel_path.as_str(),
+            );
+            let replace = winners.get(entry.key.skill_id.as_str()).is_none_or(|cur| {
+                let cur_rank = (
+                    Reverse(cur.scope_priority),
+                    cur.key.scope_root_id.as_str(),
+                    cur.rel_path.as_str(),
+                );
+                rank < cur_rank
+            });
+            if replace {
+                winners.insert(entry.key.skill_id.as_str(), entry);
+            }
+        }
+        winners
+    }
 }
 
 /// Verified delivery channel for full skill contents.
@@ -263,6 +354,10 @@ pub struct SessionState {
     pub parent_key: Option<SessionKey>,
     /// Active bindings indexed by `(scope_root_id, skill_id)`.
     pub bindings: BTreeMap<(String, String), BindingRecord>,
+    /// Whether the operator pinned this session against retirement/pruning.
+    pub pinned: bool,
+    /// Most recent trusted activity timestamp in milliseconds.
+    pub last_activity_ms: i64,
     /// Inclusive replay watermark timestamp (`event_ts <= watermark` rejected).
     pub watermark_ms: i64,
     /// Latest reserved prompt timestamp.
@@ -284,6 +379,8 @@ impl SessionState {
             touch_focus: TouchFocus::default(),
             parent_key: None,
             bindings: BTreeMap::new(),
+            pinned: false,
+            last_activity_ms: 0,
             watermark_ms: -1,
             latest_prompt_ts_ms: -1,
             next_turn_seq: 1,
@@ -295,6 +392,16 @@ impl SessionState {
     /// Returns the validated reference for this live generation.
     pub fn session_ref(&self) -> &SessionRef {
         &self.session_ref
+    }
+
+    /// Returns the current workspace `TouchFocus` checkpoint.
+    pub fn touch_focus(&self) -> TouchFocus {
+        self.touch_focus
+    }
+
+    /// Restores a persisted `TouchFocus` checkpoint directly without synthetic replay.
+    pub fn restore_touch_focus(&mut self, focus: TouchFocus) {
+        self.touch_focus = focus;
     }
 }
 

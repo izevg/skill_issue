@@ -7,8 +7,8 @@ use skill_issue_domain::governor::{
     classify_shell_command, verify_native_promotion,
 };
 use skill_issue_domain::session::{
-    ActiveCatalog, CatalogEntry, DeliveryChannel, EventReceipt, HarnessNamespace, PendingSlot,
-    ScopeKey, SessionRef, SessionRegistry, SkillKey, TerminalPayload, TerminalReport,
+    ActiveCatalog, CatalogEntry, DeliveryChannel, EventReceipt, HarnessNamespace, NativeReadReport,
+    PendingSlot, ScopeKey, SessionRef, SessionRegistry, SkillKey, TerminalPayload, TerminalReport,
     TransitionOutcome,
 };
 
@@ -20,12 +20,7 @@ fn setup_registry() -> Result<(SessionRegistry, SessionRef, SkillKey), DomainErr
     };
     catalog.entries.insert(
         key.slot_id(),
-        CatalogEntry {
-            key: key.clone(),
-            digest: "sha256:ok".to_string(),
-            bytes: 120,
-            available: true,
-        },
+        CatalogEntry::global(key.clone(), "sha256:ok", 120, true),
     );
     let mut reg = SessionRegistry::new(catalog);
     let target = SessionRef::try_root(
@@ -38,6 +33,7 @@ fn setup_registry() -> Result<(SessionRegistry, SessionRef, SkillKey), DomainErr
         EventReceipt::Start {
             source_id: "st".to_string(),
         },
+        1_000,
         1_000,
     )?;
     require_applied(outcome, "fixture session start")?;
@@ -93,16 +89,13 @@ fn promo_input<'a>(
 
 #[test]
 fn request_load_rejects_stale_fingerprint_without_creating_binding() -> Result<(), DomainError> {
-    // Arrange
     let (mut reg, target, _) = setup_registry()?;
     let stale_key = SkillKey::new("global", "rust", "v0-stale");
     let mut slot = native_slot(1, 5_000);
     slot.version_hash = "v0-stale".to_string();
 
-    // Act
-    let out = reg.request_load(&target, &stale_key, slot, 1_500);
+    let out = reg.request_load(&target, &stale_key, slot, 1_500, 1_500);
 
-    // Assert
     assert_eq!(out, TransitionOutcome::NoOp);
     assert!(
         reg.sessions
@@ -136,7 +129,7 @@ fn full_report<'a>(
 
 fn timed_out_registry() -> Result<(SessionRegistry, SessionRef, SkillKey), DomainError> {
     let (mut registry, target, key) = setup_registry()?;
-    let requested = registry.request_load(&target, &key, native_slot(7, 2_000), 1_500);
+    let requested = registry.request_load(&target, &key, native_slot(7, 2_000), 1_500, 1_500);
     require_applied(requested, "fixture pending request")?;
     let timeout = registry.apply_load_terminal(
         TerminalReport {
@@ -147,6 +140,7 @@ fn timed_out_registry() -> Result<(SessionRegistry, SessionRef, SkillKey), Domai
             payload: TerminalPayload::TimedOut { sampled_ms: 2_001 },
             native_witness: None,
         },
+        2_001,
         2_001,
     );
     require_applied(timeout, "fixture pending timeout")?;
@@ -169,35 +163,6 @@ fn pending_witness(
     .ok_or(DomainError::EmptyField("pending witness"))
 }
 
-#[test]
-fn late_pending_native_receipt_after_timeout_is_rejected() -> Result<(), DomainError> {
-    // Arrange
-    let (mut reg, target, key) = timed_out_registry()?;
-    let witness = pending_witness(&target, &key, 1_900)?;
-    let report = full_report(&target, &key, 7, Some(&witness), 1_900);
-
-    // Act
-    let result = reg.apply_load_terminal(report, 2_500);
-
-    // Assert
-    assert_eq!(result, TransitionOutcome::NoOp);
-    Ok(())
-}
-
-#[test]
-fn timed_out_pending_origin_cannot_be_reinterpreted_as_unsolicited() -> Result<(), DomainError> {
-    // Arrange
-    let (mut reg, target, key) = timed_out_registry()?;
-    let witness = unsolicited_witness(&target, &key)?;
-
-    // Act
-    let result = reg.apply_native_read(&target, &key, &witness, 2_000, 2_500);
-
-    // Assert
-    assert_eq!(result, TransitionOutcome::NoOp);
-    Ok(())
-}
-
 fn unsolicited_witness(
     target: &SessionRef,
     key: &SkillKey,
@@ -214,37 +179,69 @@ fn unsolicited_witness(
 }
 
 #[test]
+fn late_pending_native_receipt_after_timeout_is_rejected() -> Result<(), DomainError> {
+    let (mut reg, target, key) = timed_out_registry()?;
+    let witness = pending_witness(&target, &key, 1_900)?;
+    let report = full_report(&target, &key, 7, Some(&witness), 1_900);
+
+    let result = reg.apply_load_terminal(report, 2_500, 2_500);
+
+    assert_eq!(result, TransitionOutcome::NoOp);
+    Ok(())
+}
+
+fn native_read_report<'a>(
+    target: &'a SessionRef,
+    key: &'a SkillKey,
+    witness: &'a VerifiedNativeReadWitness,
+    receipt_ts_ms: i64,
+) -> NativeReadReport<'a> {
+    NativeReadReport {
+        target,
+        key,
+        witness,
+        receipt_ts_ms,
+        event_ts_ms: 2_500,
+        now_ms: 2_500,
+    }
+}
+
+#[test]
+fn timed_out_pending_origin_cannot_be_reinterpreted_as_unsolicited() -> Result<(), DomainError> {
+    let (mut reg, target, key) = timed_out_registry()?;
+    let witness = unsolicited_witness(&target, &key)?;
+
+    let result = reg.apply_native_read(native_read_report(&target, &key, &witness, 2_000));
+
+    assert_eq!(result, TransitionOutcome::NoOp);
+    Ok(())
+}
+
+#[test]
 fn current_unsolicited_native_witness_establishes_delivery() -> Result<(), DomainError> {
-    // Arrange
     let (mut reg, target, key) = setup_registry()?;
     let witness = unsolicited_witness(&target, &key)?;
 
-    // Act
-    let result = reg.apply_native_read(&target, &key, &witness, 2_000, 2_500);
+    let result = reg.apply_native_read(native_read_report(&target, &key, &witness, 2_000));
 
-    // Assert
     assert_eq!(result, TransitionOutcome::Applied);
     Ok(())
 }
 
 #[test]
 fn previous_generation_unsolicited_witness_is_rejected() -> Result<(), DomainError> {
-    // Arrange
     let (mut reg, target, key) = setup_registry()?;
     let witness = unsolicited_witness(&target, &key)?;
     let current = compact(&mut reg, &target)?;
 
-    // Act
-    let result = reg.apply_native_read(&current, &key, &witness, 2_000, 2_500);
+    let result = reg.apply_native_read(native_read_report(&current, &key, &witness, 2_000));
 
-    // Assert
     assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }
 
 #[test]
 fn previous_generation_pending_witness_is_rejected_with_current_slot() -> Result<(), DomainError> {
-    // Arrange
     let (mut reg, target, key) = setup_registry()?;
     let witness = pending_witness(&target, &key, 2_000)?;
     let current = compact(&mut reg, &target)?;
@@ -252,73 +249,59 @@ fn previous_generation_pending_witness_is_rejected_with_current_slot() -> Result
         generation: 2,
         ..native_slot(9, 5_000)
     };
-    let requested = reg.request_load(&current, &key, slot, 1_900);
+    let requested = reg.request_load(&current, &key, slot, 1_900, 1_900);
     require_applied(requested, "fixture pending request in current generation")?;
     let report = full_report(&current, &key, 9, Some(&witness), 2_000);
 
-    // Act
-    let result = reg.apply_load_terminal(report, 2_100);
+    let result = reg.apply_load_terminal(report, 2_100, 2_100);
 
-    // Assert
     assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }
 
 #[test]
 fn matched_pending_native_requires_witness_and_delivers_when_valid() -> Result<(), DomainError> {
-    // Arrange
     let (mut reg, target, key) = setup_registry()?;
-    let requested = reg.request_load(&target, &key, native_slot(9, 5_000), 1_500);
+    let requested = reg.request_load(&target, &key, native_slot(9, 5_000), 1_500, 1_500);
     require_applied(requested, "fixture pending request")?;
     let witness = pending_witness(&target, &key, 2_000)?;
     let report = full_report(&target, &key, 9, Some(&witness), 2_000);
 
-    // Act
-    let outcome = reg.apply_load_terminal(report, 2_000);
+    let outcome = reg.apply_load_terminal(report, 2_000, 2_000);
 
-    // Assert
     assert_eq!(outcome, TransitionOutcome::Applied);
     Ok(())
 }
 
 #[test]
 fn pending_origin_retained_without_slot_match_is_rejected() -> Result<(), DomainError> {
-    // Arrange
     let (_, target, key) = setup_registry()?;
     let input = promo_input(&target, &key, NativeOrigin::PendingLoad, true, false, 2_000);
 
-    // Act
     let witness = verify_native_promotion(&input);
 
-    // Assert
     assert_eq!(witness, None);
     Ok(())
 }
 
 #[test]
 fn pending_slot_match_without_retained_origin_is_rejected() -> Result<(), DomainError> {
-    // Arrange
     let (_, target, key) = setup_registry()?;
     let input = promo_input(&target, &key, NativeOrigin::PendingLoad, false, true, 2_000);
 
-    // Act
     let witness = verify_native_promotion(&input);
 
-    // Assert
     assert_eq!(witness, None);
     Ok(())
 }
 
 #[test]
 fn unsolicited_read_rejects_a_replaced_receipt_timestamp() -> Result<(), DomainError> {
-    // Arrange
     let (mut registry, target, key) = setup_registry()?;
     let witness = unsolicited_witness(&target, &key)?;
 
-    // Act
-    let result = registry.apply_native_read(&target, &key, &witness, 2_001, 2_500);
+    let result = registry.apply_native_read(native_read_report(&target, &key, &witness, 2_001));
 
-    // Assert
     assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }

@@ -1,0 +1,335 @@
+//! Probes `P6`-`P9` and `M02`, `M03`, `M09`, `M10`, `M13`, `M14`.
+
+use std::{fs, path::Path, sync::Arc};
+
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use skill_issue_adapters::{
+    clock::SystemClock, config::AppPaths, library_fs::ContainedLibraryFs,
+    scorer_cache::SqliteScorerCache, sqlite_store::SqliteStore,
+};
+use skill_issue_application::{
+    ApplicationError,
+    ports::{
+        ClockPort, LifecycleCommitOutcome, LifecycleTransition, LoadStageOutcome, ScorerCachePort,
+        SessionEventMeta, StateStorePort,
+    },
+    scoring::key_builder::scope_digest_for_bound,
+};
+use skill_issue_domain::{
+    governor::AbstractCacheKey,
+    identity::host_turn_key,
+    session::{
+        BindingStatus, HarnessNamespace, MAX_FUTURE_SKEW_MS, PRUNE_HORIZON_MS,
+        SESSION_RETIRE_TTL_MS, ScopeKey, SessionRef, TransitionOutcome,
+    },
+};
+
+use crate::{
+    CompositionEnv, HttpReply, LoopbackServer, TestResult, full_terminal, stage_commit,
+    timeout_terminal,
+};
+
+fn decode_mcp_text(frame: &Value) -> TestResult<Value> {
+    let text = frame["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing MCP text content")?;
+    Ok(serde_json::from_str(text)?)
+}
+
+#[test]
+fn p6_replay_horizon_and_future_skew_rejected_before_prune_and_after_restart() -> TestResult {
+    let now = PRUNE_HORIZON_MS + 100_000;
+    let (server, env) = CompositionEnv::build_idle(u64::try_from(now)?, &[])?;
+    let target = SessionRef::try_root(
+        HarnessNamespace::Codex,
+        ScopeKey::new("/project", "/project/wt"),
+        "time-check",
+    )?;
+    let start_at = |source: &str, ts: i64| {
+        LifecycleTransition::Start(SessionEventMeta {
+            session: target.clone(),
+            source_id: source.into(),
+            event_ts_ms: ts,
+        })
+    };
+
+    let ancient = env.store.apply_lifecycle(&start_at("old", 1))?;
+    let exact_horizon = env.store.apply_lifecycle(&start_at("edge-old", 100_000))?;
+    let future = env
+        .store
+        .apply_lifecycle(&start_at("fut", now + MAX_FUTURE_SKEW_MS + 1))?;
+    let reopened = SqliteStore::open_with_clock(env.store.path(), env.clock.clone())?;
+    let ancient_after_reopen = reopened.apply_lifecycle(&start_at("old-2", 50_000))?;
+    let valid_edge = reopened.apply_lifecycle(&start_at("ok", now + MAX_FUTURE_SKEW_MS))?;
+    assert_eq!(server.finish()?, 0);
+
+    assert_eq!(ancient, LifecycleCommitOutcome::Rejected);
+    assert_eq!(exact_horizon, LifecycleCommitOutcome::Rejected);
+    assert_eq!(future, LifecycleCommitOutcome::Rejected);
+    assert_eq!(ancient_after_reopen, LifecycleCommitOutcome::Rejected);
+    assert_eq!(valid_edge, LifecycleCommitOutcome::Applied);
+    Ok(())
+}
+
+#[test]
+fn p7_trusted_clock_governs_receipt_and_timeout_boundaries() -> TestResult {
+    let (server, env) = CompositionEnv::build_idle(
+        2_000,
+        &[("sql-opt", "SQL tuning"), ("rust-opt", "Rust tuning")],
+    )?;
+    let sql = env
+        .store
+        .load_skill_record("/project", "sql-opt")?
+        .ok_or("Missing sql-opt")?;
+    let rust = env
+        .store
+        .load_skill_record("/project", "rust-opt")?
+        .ok_or("Missing rust-opt")?;
+    assert_eq!(
+        env.store.stage_load_request(&stage_commit(
+            &env.session,
+            &env.root,
+            &sql,
+            1,
+            2_000,
+            5_000
+        ))?,
+        LoadStageOutcome::Staged
+    );
+    assert_eq!(
+        env.store.stage_load_request(&stage_commit(
+            &env.session,
+            &env.root,
+            &rust,
+            2,
+            2_000,
+            5_000
+        ))?,
+        LoadStageOutcome::Staged
+    );
+
+    let future_receipt = env.store.apply_load_terminal_report(&full_terminal(
+        &env.session,
+        &sql,
+        1,
+        3_500,
+        2_000,
+    ))?;
+    env.clock.set(5_000);
+    let exact_timeout_rejected =
+        env.store
+            .apply_load_terminal_report(&timeout_terminal(&env.session, &rust, 2, 5_000))?;
+    let exact_receipt_ok = env.store.apply_load_terminal_report(&full_terminal(
+        &env.session,
+        &sql,
+        1,
+        5_000,
+        5_000,
+    ))?;
+    env.clock.set(5_001);
+    let past_deadline_timeout =
+        env.store
+            .apply_load_terminal_report(&timeout_terminal(&env.session, &rust, 2, 5_001))?;
+    assert_eq!(server.finish()?, 0);
+
+    assert_eq!(future_receipt, TransitionOutcome::NoOp);
+    assert_eq!(exact_timeout_rejected, TransitionOutcome::NoOp);
+    assert_eq!(exact_receipt_ok, TransitionOutcome::Applied);
+    assert_eq!(past_deadline_timeout, TransitionOutcome::Applied);
+    Ok(())
+}
+
+#[test]
+fn p8_mcp_load_pending_expires_on_status_blocks_late_callback_and_allows_retry() -> TestResult {
+    let (server, env) = CompositionEnv::build_idle(10_000, &[("sql-opt", "SQL tuning")])?;
+    let load1 =
+        decode_mcp_text(&env.mcp_call("load_skill", json!({"skill_id": "sql-opt"}), true)?)?;
+    assert_eq!(load1["delivery_state"], "load_requested", "load1={load1}");
+
+    env.clock.set(15_001);
+    let status = decode_mcp_text(&env.mcp_call("skill_status", json!({}), true)?)?;
+    let sql = env
+        .store
+        .load_skill_record("/project", "sql-opt")?
+        .ok_or("Missing sql-opt")?;
+    let late = env.store.apply_load_terminal_report(&full_terminal(
+        &env.session,
+        &sql,
+        101,
+        14_000,
+        15_001,
+    ))?;
+    let retry =
+        decode_mcp_text(&env.mcp_call("load_skill", json!({"skill_id": "sql-opt"}), true)?)?;
+    assert_eq!(server.finish()?, 0);
+
+    assert_eq!(status["session"]["skills"][0]["delivery_state"], "unknown");
+    assert_eq!(late, TransitionOutcome::NoOp);
+    assert_eq!(retry["delivery_state"], "load_requested");
+    Ok(())
+}
+
+#[test]
+fn p9_and_m10_injective_scope_and_session_keys_isolate_colon_collisions() -> TestResult {
+    let a = SessionRef::try_root(HarnessNamespace::Codex, ScopeKey::new("/repo:x", "y"), "s1")?;
+    let b = SessionRef::try_root(HarnessNamespace::Codex, ScopeKey::new("/repo", "x:y"), "s1")?;
+    let dir = tempfile::tempdir()?;
+    let cache = SqliteScorerCache::new(dir.path().join("scores.sqlite3"));
+
+    let digest_a = scope_digest_for_bound(&a);
+    let digest_b = scope_digest_for_bound(&b);
+    let make_key = |scope: String| AbstractCacheKey {
+        schema_version: 2,
+        endpoint_key: "ep".into(),
+        model_pin: "pin".into(),
+        policy_revision: 1,
+        scope_digest: scope,
+        catalog_fingerprint: "rev:1".into(),
+        mode: "noul".into(),
+        template_revision: 1,
+        rendered_state: "state".into(),
+        ordered_candidates: Vec::new(),
+        authorized_request_bodies: Vec::new(),
+        choice_groups: Vec::new(),
+    };
+    let batch_a = cache.batch_key_digest(&make_key(digest_a.clone()));
+    let batch_b = cache.batch_key_digest(&make_key(digest_b.clone()));
+
+    assert_ne!(digest_a, digest_b);
+    assert_ne!(batch_a, batch_b);
+    Ok(())
+}
+
+#[test]
+fn m02_m03_m09_retire_topic_reset_and_verified_host_turn_key() -> TestResult {
+    let handler = Arc::new(|seq: usize, _body: &str| {
+        if seq == 0 {
+            HttpReply::ok_json(
+                r#"{"answers":{"s0":{"type":"noul","noul":0.85},"s1":{"type":"noul","noul":0.10}}}"#,
+            )
+        } else {
+            HttpReply::ok_json(
+                r#"{"answers":{"s0":{"type":"noul","noul":0.10},"s1":{"type":"noul","noul":0.85}}}"#,
+            )
+        }
+    });
+    let t0 = SystemClock.now_ms();
+    let t0_i64 = i64::try_from(t0)?;
+    let server = LoopbackServer::start(2, handler)?;
+    let mut env = CompositionEnv::build(
+        t0,
+        &[
+            ("alpha", "alpha database tuning"),
+            ("beta", "beta graphics shaders"),
+        ],
+        server.endpoint.clone(),
+    )?;
+    env.config.cache_ttl_ms = 0;
+
+    let first = env.run_prompt("p1", Some("host/turn+1"), "tune alpha database")?;
+    let duplicate_host = env.run_prompt("p1-conflict", Some("host/turn+1"), "other prompt")?;
+    env.clock.set(t0 + 5_000);
+    let second = env.run_prompt("p2", None, "render beta graphics shaders")?;
+    let posts = server.finish()?;
+
+    let db = Connection::open(env.store.path())?;
+    let turn_keys: Vec<String> = db
+        .prepare("SELECT turn_key FROM verdict_ledger ORDER BY turn_seq")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let snap = env
+        .store
+        .load_session_snapshot(&env.session, t0 + 5_001)?
+        .ok_or("Missing snapshot")?;
+    let alpha_binding = snap
+        .bindings
+        .iter()
+        .find(|b| b.key.skill_id == "alpha")
+        .ok_or("Missing alpha binding")?;
+
+    let early_retire =
+        env.store
+            .apply_lifecycle(&LifecycleTransition::Retire(SessionEventMeta {
+                session: env.session.clone(),
+                source_id: "ret-early".into(),
+                event_ts_ms: t0_i64 + 5_000,
+            }))?;
+    let expire_at = t0_i64 + 5_000 + SESSION_RETIRE_TTL_MS;
+    env.clock.set(u64::try_from(expire_at)?);
+    let valid_retire =
+        env.store
+            .apply_lifecycle(&LifecycleTransition::Retire(SessionEventMeta {
+                session: env.session.clone(),
+                source_id: "ret-ok".into(),
+                event_ts_ms: expire_at,
+            }))?;
+
+    let expected_host = host_turn_key("host/turn+1").ok_or("Expected host turn key")?;
+    assert!(first.stdout.contains("alpha"));
+    assert_eq!(duplicate_host.stdout, "");
+    assert!(second.stdout.contains("beta"));
+    assert_eq!(posts, 2);
+    assert_eq!(turn_keys.len(), 2);
+    assert_eq!(turn_keys[0], expected_host);
+    assert!(turn_keys[1].starts_with("syn:"));
+    assert_eq!(alpha_binding.status, BindingStatus::Fresh);
+    assert_eq!(alpha_binding.last_recommended_turn, None);
+    assert!(!alpha_binding.reentry_armed);
+    assert_eq!(early_retire, LifecycleCommitOutcome::Rejected);
+    assert_eq!(valid_retire, LifecycleCommitOutcome::Applied);
+    Ok(())
+}
+
+fn app_paths(dir: &Path, data: &Path, cache: &Path, backups: &Path) -> AppPaths {
+    AppPaths {
+        config_file: dir.join("config.toml"),
+        state_db: data.join("state.db"),
+        data_dir: data.to_path_buf(),
+        backups_dir: backups.to_path_buf(),
+        cache_dir: cache.to_path_buf(),
+        global_skill_root: dir.join(".agents"),
+    }
+}
+
+#[test]
+fn m13_and_m14_storage_separation_and_offline_mcp_status() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let cache = dir.path().join("cache");
+    let nested_backups = cache.join("backups");
+    fs::create_dir_all(&data)?;
+    fs::create_dir_all(&cache)?;
+
+    let bad_equal = app_paths(dir.path(), &cache, &cache, &data.join("backups"));
+    let bad_nested = app_paths(dir.path(), &data, &cache, &nested_backups);
+    let win_sibling = app_paths(
+        dir.path(),
+        &data,
+        &data.join("cache"),
+        &data.join("backups"),
+    );
+    let lfs_inside_cache =
+        ContainedLibraryFs::new(Vec::new(), &nested_backups)?.with_cache_dir(&cache);
+
+    let (server, mut env) = CompositionEnv::build_idle(10_000, &[("sql-opt", "SQL tuning")])?;
+    env.config.scorer_enabled = false;
+    env.config.endpoint = Err(ApplicationError::ScorerConfigInvalid("missing url".into()));
+
+    let offline_status = decode_mcp_text(&env.mcp_call("skill_status", json!({}), true)?)?;
+    env.config.scorer_enabled = true;
+    let bad_hook = env.run_prompt("p-bad-cfg", None, "optimize sql")?;
+    assert_eq!(server.finish()?, 0);
+
+    assert!(bad_equal.validate_storage_separation().is_err());
+    assert!(bad_nested.validate_storage_separation().is_err());
+    assert!(win_sibling.validate_storage_separation().is_ok());
+    assert!(lfs_inside_cache.is_err());
+    assert_eq!(offline_status["scorer"]["configured"], false);
+    assert_eq!(offline_status["scorer"]["endpoint_host"], Value::Null);
+    assert_eq!(offline_status["scorer"]["model_pin"], Value::Null);
+    assert_eq!(bad_hook.exit_code, 0);
+    assert_eq!(bad_hook.stdout, "");
+    assert!(bad_hook.stderr.contains("scorer configuration"));
+    Ok(())
+}

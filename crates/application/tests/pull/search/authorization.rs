@@ -100,7 +100,18 @@ fn choice_pull_ranks_on_the_margin_above_each_group_sentinel() -> Result<(), Str
         (0..15).collect(),
         MockScorer::choice_single(0, 9_000, 8_500),
     );
-    scorer.set_choice(1, vec![15], MockScorer::choice_single(15, 7_800, 500));
+    scorer.set_choice(
+        1,
+        vec![15],
+        ScorerWireOutcome::Scores(skill_issue_application::ports::ScorerChunkResult {
+            observations: vec![skill_issue_domain::governor::CachedObservation {
+                handle: 15,
+                score_bps: 7_800,
+                group_id: 1,
+                none_bps: Some(500),
+            }],
+        }),
+    );
     let deps = SearchDeps {
         store: &store,
         cache: &cache,

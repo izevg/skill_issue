@@ -6,19 +6,16 @@ use skill_issue_domain::governor::{
     ProjectInvocationOverride, SkipReason, worst_case_posts,
 };
 
-fn finite(n: u32) -> PostLimit {
-    match NonZeroU32::new(n) {
-        Some(nz) => PostLimit::AtMost(nz),
-        None => PostLimit::Unlimited,
-    }
+fn limit(n: u32) -> PostLimit {
+    PostLimit::AtMost(NonZeroU32::MIN.saturating_add(n.saturating_sub(1)))
 }
 
 fn default_cfg() -> InvocationConfig {
     InvocationConfig {
         profile: InvocationProfile::Adaptive,
-        max_posts_per_turn: finite(6),
-        max_posts_per_minute: finite(12),
-        max_posts_per_session: finite(60),
+        max_posts_per_turn: limit(6),
+        max_posts_per_minute: limit(12),
+        max_posts_per_session: limit(60),
         debounce_ms: 1_500,
         cache_ttl_ms: 300_000,
     }
@@ -53,29 +50,38 @@ fn embargo_denies_one_ms_before_retry_until() {
 }
 
 #[test]
-fn embargo_admits_at_exact_retry_until_boundary() {
+fn inclusive_embargo_and_deadline_boundaries_charge_exact_permits() -> Result<(), SkipReason> {
     // Arrange
     let ledger = DebitLedger::empty();
-    let req = base_req(10_000, 10_000, 20_000);
+    let at_retry = base_req(10_000, 10_000, 20_000);
+    let at_deadline = base_req(20_000, 0, 20_000);
 
     // Act
-    let result = ledger.grant_permit(&req);
+    let (ledger_retry, permit_retry) = ledger.grant_permit(&at_retry)?;
+    let (ledger_deadline, permit_deadline) = ledger.grant_permit(&at_deadline)?;
 
     // Assert
-    assert!(result.is_ok());
-}
-
-#[test]
-fn deadline_admits_at_exact_deadline_boundary() {
-    // Arrange
-    let ledger = DebitLedger::empty();
-    let req = base_req(20_000, 0, 20_000);
-
-    // Act
-    let result = ledger.grant_permit(&req);
-
-    // Assert
-    assert!(result.is_ok());
+    assert_eq!(
+        (
+            permit_retry.id,
+            permit_retry.scope,
+            permit_retry.charged_ms,
+            permit_retry.consumed,
+            ledger_retry.usage_at(&at_retry.scope, 10_000).minute,
+        ),
+        (1, at_retry.scope, 10_000, false, 1)
+    );
+    assert_eq!(
+        (
+            permit_deadline.id,
+            permit_deadline.scope,
+            permit_deadline.charged_ms,
+            permit_deadline.consumed,
+            ledger_deadline.usage_at(&at_deadline.scope, 20_000).minute,
+        ),
+        (1, at_deadline.scope, 20_000, false, 1)
+    );
+    Ok(())
 }
 
 #[test]
@@ -117,7 +123,7 @@ fn consume_permit_rejects_double_spend() -> Result<(), &'static str> {
 fn online_eval_run_cap_is_shared_across_cases() -> Result<(), SkipReason> {
     // Arrange
     let mut req = base_req(10_000, 0, 20_000);
-    req.config.max_posts_per_session = finite(1);
+    req.config.max_posts_per_session = limit(1);
     req.scope = OperationScope::OnlineEval {
         run_id: "run".into(),
         case_id: "first".into(),

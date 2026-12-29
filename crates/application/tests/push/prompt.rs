@@ -137,16 +137,18 @@ fn unscored_failed_first_turn_cannot_establish_stable_anchor() -> Result<(), Str
 fn stable_ack_skips_after_complete_anchor_and_ignores_covered_reread() -> Result<(), String> {
     let h = PushHarness::new("s2", 1_000)?;
     let first = h.seed_scored_first_turn();
-    h.store
-        .covered_bits
-        .borrow_mut()
-        .insert(h.sref.key.clone(), 0b100);
+    if let Some(state) = h.store.registry.borrow_mut().sessions.get_mut(&h.sref.key) {
+        let mut focus = state.touch_focus();
+        focus.covered = 0b100;
+        state.restore_touch_focus(focus);
+    }
     h.store.registry.borrow_mut().record_touch(
         &h.sref,
         TouchSet {
             strong: 0b100,
             weak: 0,
         },
+        2_000,
         2_000,
     );
     h.clock.set(5_000);
@@ -159,12 +161,6 @@ fn stable_ack_skips_after_complete_anchor_and_ignores_covered_reread() -> Result
     Ok(())
 }
 
-fn assert_both_recommended(pair: (PushOutcome, PushOutcome), posts: usize) {
-    assert!(matches!(pair.0, PushOutcome::Recommended(_)));
-    assert!(matches!(pair.1, PushOutcome::Recommended(_)));
-    assert_eq!(posts, 2);
-}
-
 #[test]
 fn explicit_reask_overrides_stable_ack() -> Result<(), String> {
     let h = PushHarness::new("s-reask", 1_000)?;
@@ -173,7 +169,9 @@ fn explicit_reask_overrides_stable_ack() -> Result<(), String> {
 
     let second = h.send_reask("p2", "ok", 5_000);
 
-    assert_both_recommended((first, second), h.scorer.total_posts());
+    assert!(matches!(first, PushOutcome::Recommended(_)));
+    assert!(matches!(second, PushOutcome::Recommended(_)));
+    assert_eq!(h.scorer.total_posts(), 2);
     Ok(())
 }
 
@@ -185,7 +183,9 @@ fn distinct_prompts_with_same_candidates_do_not_debounce() -> Result<(), String>
 
     let second = h.send("p2", "completely different query", 1_200);
 
-    assert_both_recommended((first, second), h.scorer.total_posts());
+    assert!(matches!(first, PushOutcome::Recommended(_)));
+    assert!(matches!(second, PushOutcome::Recommended(_)));
+    assert_eq!(h.scorer.total_posts(), 2);
     Ok(())
 }
 

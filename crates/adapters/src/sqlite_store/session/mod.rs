@@ -8,28 +8,94 @@ use skill_issue_application::{
     ApplicationError,
     ports::{BindingSnapshot, LifecycleCommitOutcome, LifecycleTransition, SessionSnapshot},
 };
-use skill_issue_domain::session::{SessionKey, SessionRef, SessionRegistry, TransitionOutcome};
+use skill_issue_domain::session::{
+    PRUNE_HORIZON_MS, SESSION_RETIRE_TTL_MS, SessionKey, SessionRef, SessionRegistry,
+    TransitionOutcome,
+};
 
 use super::{catalog, decode, encode, feed, rows, sql_error};
 use crate::digest::sha256_hex;
 
-pub(super) use delivery::{native_read, stage_load, terminal};
-pub(super) use state::{registry, save_bindings};
+pub(super) use delivery::{
+    expire_overdue_loads, has_overdue_load, native_read, stage_load, terminal,
+};
+pub(super) use state::{registry, save_bindings, save_native_origins};
 pub(super) use topic::{load_debounce, mark_debounce, save_debounce, touch};
-pub(super) use turn::{finish, reserve, score, skip};
+pub(super) use turn::{claim_owner, finish, reserve, score, skip};
 
-pub(super) fn opaque_pk(scope_id: &str) -> String {
-    sha256_hex(scope_id.as_bytes())
-}
-
-fn pk(key: &SessionKey) -> String {
-    opaque_pk(&format!("{:?}:{:?}", key.harness, key.host))
+pub(super) fn pk(key: &SessionKey) -> String {
+    sha256_hex(&key.canonical_session_key_bytes())
 }
 
 fn live(reg: &SessionRegistry, target: &SessionRef) -> bool {
     reg.sessions
         .get(&target.key)
         .is_some_and(|state| state.session_ref() == target)
+}
+
+pub(super) fn recover(db: &Connection, now_ms: i64) -> Result<(), ApplicationError> {
+    turn::reap_expired_owners(db, None, now_ms)?;
+    delivery::expire_overdue_loads(db, None, now_ms)
+}
+
+fn pending_pk_updates(db: &Connection) -> Result<Vec<(String, String)>, ApplicationError> {
+    let existing = rows(
+        db,
+        "SELECT session_pk, harness_id, host_session_id FROM sessions",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    let mut updates = Vec::new();
+    for (old_pk, harness, host) in existing {
+        let new_pk = pk(&state::decode_key(&harness, &host)?);
+        if old_pk != new_pk {
+            updates.push((old_pk, new_pk));
+        }
+    }
+    Ok(updates)
+}
+
+pub(super) fn migrate_session_pks_v3(db: &Connection) -> Result<(), ApplicationError> {
+    let updates = pending_pk_updates(db)?;
+    if updates.is_empty() {
+        return Ok(());
+    }
+    db.execute_batch("PRAGMA defer_foreign_keys = ON;")
+        .map_err(sql_error)?;
+    for (old_pk, new_pk) in &updates {
+        rekey_session_tables(db, old_pk, new_pk)?;
+    }
+    Ok(())
+}
+
+fn rekey_session_tables(
+    db: &Connection,
+    old_pk: &str,
+    new_pk: &str,
+) -> Result<(), ApplicationError> {
+    const STATEMENTS: &[&str] = &[
+        "UPDATE sessions SET session_pk = ?2 WHERE session_pk = ?1",
+        "UPDATE sessions SET parent_session_pk = ?2 WHERE parent_session_pk = ?1",
+        "UPDATE session_skill_states SET session_pk = ?2 WHERE session_pk = ?1",
+        "UPDATE verdict_ledger SET session_pk = ?2 WHERE session_pk = ?1",
+        "UPDATE turn_reservations SET session_pk = ?2 WHERE session_pk = ?1",
+        "UPDATE processed_events SET session_pk = ?2 WHERE session_pk = ?1",
+        "UPDATE native_origins SET session_pk = ?2 WHERE session_pk = ?1",
+        "UPDATE touch_history SET session_pk = ?2 WHERE session_pk = ?1",
+        "UPDATE state_events SET session_pk = ?2 WHERE session_pk = ?1",
+        "UPDATE telemetry_events SET session_pk = ?2 WHERE session_pk = ?1",
+    ];
+    for sql in STATEMENTS {
+        db.execute(sql, params![old_pk, new_pk])
+            .map_err(sql_error)?;
+    }
+    Ok(())
 }
 
 pub(super) fn snapshot(
@@ -120,8 +186,9 @@ fn lifecycle_identity(
 pub(super) fn lifecycle(
     db: &Connection,
     event: &LifecycleTransition,
+    now_ms: i64,
 ) -> Result<LifecycleCommitOutcome, ApplicationError> {
-    let (key, occurrence, target, at) = lifecycle_identity(event)?;
+    let (key, occurrence, target, _at) = lifecycle_identity(event)?;
     let already = db
         .query_row(
             "SELECT occurrence FROM lifecycle_receipts WHERE event_key = ?1",
@@ -138,10 +205,10 @@ pub(super) fn lifecycle(
         });
     }
     let mut registry = state::registry(db)?;
-    if event.apply_to(&mut registry)? != TransitionOutcome::Applied {
+    if event.apply_to(&mut registry, now_ms)? != TransitionOutcome::Applied {
         return Ok(LifecycleCommitOutcome::Rejected);
     }
-    save_lifecycle(db, &registry, event, target, at)?;
+    save_lifecycle(db, &registry, event, target, now_ms)?;
     db.execute(
         "INSERT INTO lifecycle_receipts VALUES (?1, ?2)",
         params![key, occurrence],
@@ -151,7 +218,7 @@ pub(super) fn lifecycle(
         .sessions
         .get(&target.key)
         .map_or(target, |state| state.session_ref());
-    self::event(db, current, "session_changed", at).map(|()| LifecycleCommitOutcome::Applied)
+    self::event(db, current, "session_changed", now_ms).map(|()| LifecycleCommitOutcome::Applied)
 }
 
 fn save_lifecycle(
@@ -201,7 +268,8 @@ fn event(
 }
 
 pub(super) fn prune(db: &Connection, now_ms: i64) -> Result<usize, ApplicationError> {
-    let cut = now_ms.saturating_sub(skill_issue_domain::session::PRUNE_HORIZON_MS);
+    recover(db, now_ms)?;
+    let cut = now_ms.saturating_sub(PRUNE_HORIZON_MS);
     db.execute(
         "UPDATE sessions SET watermark_ms = MAX(watermark_ms, ?1)",
         [cut],
@@ -227,7 +295,7 @@ pub(super) fn prune(db: &Connection, now_ms: i64) -> Result<usize, ApplicationEr
 }
 
 fn prune_idle(db: &Connection, now_ms: i64) -> Result<usize, ApplicationError> {
-    let idle_cutoff = now_ms.saturating_sub(30 * 86_400_000);
+    let idle_cutoff = now_ms.saturating_sub(SESSION_RETIRE_TTL_MS);
     let retired = rows(
         db,
         "DELETE FROM sessions WHERE is_pinned = 0 AND updated_at_ms <= ?1
@@ -239,7 +307,7 @@ fn prune_idle(db: &Connection, now_ms: i64) -> Result<usize, ApplicationError> {
     )?;
     for (harness, host) in &retired {
         db.execute(
-            "INSERT INTO retired_sessions VALUES (?1, ?2)",
+            "INSERT OR IGNORE INTO retired_sessions VALUES (?1, ?2)",
             params![harness, host],
         )
         .map_err(sql_error)?;

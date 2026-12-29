@@ -40,6 +40,10 @@ fn cache_error(error: impl std::fmt::Display) -> CacheLookupError {
 }
 
 impl ScorerCachePort for SqliteScorerCache {
+    fn batch_key_digest(&self, key: &AbstractCacheKey) -> String {
+        batch_key_digest(key)
+    }
+
     fn get_cached_batch(
         &self,
         key: &AbstractCacheKey,
@@ -170,6 +174,10 @@ fn body_hash(key: &AbstractCacheKey) -> [u8; 32] {
         }
     }
     bodies.finalize().into()
+}
+
+pub(crate) fn batch_key_digest(key: &AbstractCacheKey) -> String {
+    format!("v2:{}", crate::digest::hex(&key_hash(key)))
 }
 
 pub(crate) fn key_hash(key: &AbstractCacheKey) -> [u8; 32] {

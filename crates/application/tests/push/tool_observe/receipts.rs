@@ -73,6 +73,47 @@ fn workspace_touch_replay_is_deduplicated_by_tool_id() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn empty_tool_id_and_configured_extra_skill_root_are_excluded_from_touch() -> Result<(), String> {
+    let session = root_session("touch-exclude")?;
+    let store = started_store(Vec::new(), &session)?;
+    store
+        .roots
+        .borrow_mut()
+        .push(skill_issue_application::ports::ScopedSkillRoot {
+            scope_root_id: "extra:team".into(),
+            scope_kind: skill_issue_application::ports::RootKind::Extra,
+            project_key: None,
+            root_path: "/repo/db".into(),
+            priority: 50,
+        });
+    let (fs, clock) = (MemoryFs::default(), FixedClock::at(2_000));
+    let deps = ToolObserveDeps {
+        store: &store,
+        fs: &fs,
+        clock: &clock,
+    };
+    let empty_id_req = ToolObserveRequest {
+        tool_id: String::new(),
+        ..workspace_read(session.clone())
+    };
+    let inside_extra = workspace_read(session.clone());
+
+    let empty_out = handle_tool_observed(&deps, &empty_id_req);
+    let extra_out = handle_tool_observed(&deps, &inside_extra);
+
+    assert_eq!(empty_out, ToolObserveOutcome::NoOp);
+    assert_eq!(extra_out, ToolObserveOutcome::NoOp);
+    assert!(
+        store
+            .registry
+            .borrow()
+            .snapshot_focus(&session, 2_000)
+            .is_none()
+    );
+    Ok(())
+}
+
 fn native_slot(
     session: &SessionRef,
     record: &skill_issue_application::ports::IndexedSkillRecord,
@@ -107,6 +148,7 @@ fn late_pending_origin_cannot_replay_as_unsolicited_delivery() -> Result<(), Str
         &record.key,
         native_slot(&session, &record),
         1_000,
+        1_000,
     );
     let timeout = store.registry.borrow_mut().apply_load_terminal(
         TerminalReport {
@@ -117,6 +159,7 @@ fn late_pending_origin_cannot_replay_as_unsolicited_delivery() -> Result<(), Str
             payload: TerminalPayload::TimedOut { sampled_ms: 2_100 },
             native_witness: None,
         },
+        2_100,
         2_100,
     );
     let request = ToolObserveRequest {

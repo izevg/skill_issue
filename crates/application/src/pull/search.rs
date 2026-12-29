@@ -1,18 +1,20 @@
 //! Unified pull-mode semantic search (MCP `search_skills` and CLI `skills lookup`).
 
-use std::collections::BTreeMap;
+mod fallback;
 
+use fallback::{lexical_fallback, map_search_error};
 use skill_issue_domain::activation::Tier;
-use skill_issue_domain::governor::{OperationScope, SkipReason};
-use skill_issue_domain::retrieval::{ShortlistOutcome, Stage1Mode, select_shortlist};
+use skill_issue_domain::governor::OperationScope;
 use skill_issue_domain::session::{BindingStatus, SessionRef};
 
 use crate::ApplicationError;
-use crate::ports::{GlobalConfig, IndexedSkillRecord, SessionSnapshot};
+use crate::ports::{
+    DebitSessionFence, GlobalConfig, IndexedSkillRecord, SessionSnapshot, SystemOneEndpointConfig,
+};
 use crate::scoring::{
-    BatchRequest, BatchRunError, BatchRunOutput, ScoringDeps, load_scoped_config,
-    pack_approved_state, redact_and_build_candidates, run_scored_batch, scope_digest_for_bound,
-    scope_digest_unbound, score_lexical_candidates,
+    BatchRequest, BatchRunOutput, ScoringDeps, load_scoped_config, pack_approved_state,
+    redact_and_build_candidates, resolve_scored_handles, run_scored_batch, scope_digest_for_bound,
+    scope_digest_unbound, validate_startup_config,
 };
 
 pub use crate::scoring::ScorerRuntimeDeps as SearchDeps;
@@ -113,63 +115,44 @@ fn tier_for_bps(cfg: &GlobalConfig, score_bps: u16) -> Tier {
     }
 }
 
-fn build_operation_scope(req: &SearchRequest) -> OperationScope {
+fn build_operation_scope(req: &SearchRequest) -> (OperationScope, DebitSessionFence) {
     match &req.session {
-        Some(sref) => OperationScope::BoundSearch {
-            session_id: format!("{:?}:{:?}", sref.key.harness, sref.key.host),
-            operation_id: req.operation_id.clone(),
-            turn_seq: req.turn_seq,
-        },
-        None => OperationScope::UnboundSearch {
-            operation_id: req.operation_id.clone(),
-        },
+        Some(sref) => (
+            OperationScope::BoundSearch {
+                session_id: sref.key.canonical_session_id(),
+                operation_id: req.operation_id.clone(),
+                turn_seq: req.turn_seq,
+            },
+            DebitSessionFence::BoundSearch {
+                session: sref.clone(),
+                turn_seq: req.turn_seq,
+            },
+        ),
+        None => (
+            OperationScope::UnboundSearch {
+                operation_id: req.operation_id.clone(),
+            },
+            DebitSessionFence::Unbound,
+        ),
     }
 }
 
-fn lexical_fallback(
-    deps: &SearchDeps<'_>,
+pub(super) fn hit_from_record(
+    rec: &IndexedSkillRecord,
+    score_bps: u16,
+    tier: Tier,
     snapshot: Option<&SessionSnapshot>,
-    req: &SearchRequest,
-    eligible: &[IndexedSkillRecord],
-    reason: &'static str,
-) -> Result<SearchResponse, ApplicationError> {
-    let scored = score_lexical_candidates(deps.store, &req.project_root, &req.query, eligible)?;
-    let rec_map: BTreeMap<_, _> = eligible.iter().map(|r| (r.key.slot_id(), r)).collect();
-    let selected = match select_shortlist(
-        &req.query,
-        &scored,
-        req.limit,
-        Stage1Mode::LexicalPull { limit: req.limit },
-    ) {
-        ShortlistOutcome::LexicalHits(v)
-        | ShortlistOutcome::FullPassThrough(v)
-        | ShortlistOutcome::Shortlisted(v) => v,
-        ShortlistOutcome::EmptyLexical => Vec::new(),
-    };
-    let results = selected
-        .into_iter()
-        .filter_map(|item| {
-            let rec = rec_map.get(&(item.scope_root_id, item.skill_id))?;
-            Some(SearchHit {
-                scope_root_id: rec.key.scope_root_id.clone(),
-                skill_id: rec.key.skill_id.clone(),
-                name: rec.name.clone(),
-                description: rec.description.clone(),
-                score_bps: item.lex_score_bps,
-                tier: Tier::None,
-                content_fingerprint: rec.key.version_hash.clone(),
-                delivery_state: binding_state_for(snapshot, rec),
-            })
-        })
-        .collect();
-    Ok(SearchResponse {
-        query: req.query.clone(),
-        ranker: "fts5",
-        method: "fts5",
-        degraded_reason: Some(reason),
-        bound: snapshot.is_some(),
-        results,
-    })
+) -> SearchHit {
+    SearchHit {
+        scope_root_id: rec.key.scope_root_id.clone(),
+        skill_id: rec.key.skill_id.clone(),
+        name: rec.name.clone(),
+        description: rec.description.clone(),
+        score_bps,
+        tier,
+        content_fingerprint: rec.key.version_hash.clone(),
+        delivery_state: binding_state_for(snapshot, rec),
+    }
 }
 
 fn filter_eligible(
@@ -193,29 +176,22 @@ fn filter_eligible(
         .collect()
 }
 
-fn build_search_results(
+fn collect_ranked_hits(
     cfg: &GlobalConfig,
     snapshot: Option<&SessionSnapshot>,
-    req: &SearchRequest,
     selected: &[IndexedSkillRecord],
-    out: BatchRunOutput,
-) -> SearchResponse {
-    let mut results: Vec<SearchHit> = out
-        .observations
+    pairs: Vec<(u32, u16)>,
+) -> Vec<SearchHit> {
+    let mut results: Vec<SearchHit> = pairs
         .into_iter()
-        .filter_map(|obs| {
-            let rec = selected.get(usize::try_from(obs.handle).unwrap_or(usize::MAX))?;
-            let score_bps = obs.score_bps.saturating_sub(obs.none_bps.unwrap_or(0));
-            Some(SearchHit {
-                scope_root_id: rec.key.scope_root_id.clone(),
-                skill_id: rec.key.skill_id.clone(),
-                name: rec.name.clone(),
-                description: rec.description.clone(),
+        .filter_map(|(handle, score_bps)| {
+            let rec = selected.get(usize::try_from(handle).unwrap_or(usize::MAX))?;
+            Some(hit_from_record(
+                rec,
                 score_bps,
-                tier: tier_for_bps(cfg, score_bps),
-                content_fingerprint: rec.key.version_hash.clone(),
-                delivery_state: binding_state_for(snapshot, rec),
-            })
+                tier_for_bps(cfg, score_bps),
+                snapshot,
+            ))
         })
         .collect();
     results.sort_by(|a, b| {
@@ -224,114 +200,78 @@ fn build_search_results(
             .then_with(|| a.scope_root_id.cmp(&b.scope_root_id))
             .then_with(|| a.skill_id.cmp(&b.skill_id))
     });
+    results
+}
+
+fn build_search_results(
+    cfg: &GlobalConfig,
+    snapshot: Option<&SessionSnapshot>,
+    req: &SearchRequest,
+    selected: &[IndexedSkillRecord],
+    out: BatchRunOutput,
+) -> Result<SearchResponse, ApplicationError> {
+    let pairs = resolve_scored_handles(out.mode, &out.observations)?;
+    let mut results = collect_ranked_hits(cfg, snapshot, selected, pairs);
     results.truncate(req.limit);
-    SearchResponse {
+    Ok(SearchResponse {
         query: req.query.clone(),
         ranker: "systemone",
         method: out.mode,
         degraded_reason: out.partial_batch.then_some("partial_batch"),
         bound: snapshot.is_some(),
         results,
-    }
+    })
 }
 
-fn map_skipped_search_error(
-    deps: &SearchDeps<'_>,
-    snapshot: Option<&SessionSnapshot>,
-    req: &SearchRequest,
-    eligible: &[IndexedSkillRecord],
-    reason: SkipReason,
-) -> Result<SearchResponse, ApplicationError> {
-    match reason {
-        SkipReason::Budget => Err(ApplicationError::ScorerUnavailable {
-            reason: "invocation_budget".into(),
-            detail: "invocation governor budget denied search".into(),
-        }),
-        SkipReason::BreakerDenied | SkipReason::RetryAfter => {
-            lexical_fallback(deps, snapshot, req, eligible, "breaker_open")
-        }
-        SkipReason::PreflightDenied => Err(ApplicationError::PrivacyPolicyBlocked(
-            "privacy_policy_blocked".into(),
-        )),
-        SkipReason::DeadlineExpired => Err(ApplicationError::ScorerUnavailable {
-            reason: "deadline_expired".into(),
-            detail: "search deadline expired".into(),
-        }),
-        other => Err(ApplicationError::ScorerUnavailable {
-            reason: format!("{other:?}"),
-            detail: "search skipped by governor".into(),
-        }),
-    }
-}
-
-fn map_search_error(
-    deps: &SearchDeps<'_>,
-    snapshot: Option<&SessionSnapshot>,
-    req: &SearchRequest,
-    eligible: &[IndexedSkillRecord],
-    err: BatchRunError,
-) -> Result<SearchResponse, ApplicationError> {
-    match err {
-        BatchRunError::Skipped(reason) => {
-            map_skipped_search_error(deps, snapshot, req, eligible, reason)
-        }
-        BatchRunError::Transport(_) => lexical_fallback(deps, snapshot, req, eligible, "transport"),
-        BatchRunError::AuthFailed(detail) => Err(ApplicationError::ScorerAuthFailed(detail)),
-        BatchRunError::TransportPolicyDenied(detail) => {
-            Err(ApplicationError::ScorerTransportPolicyDenied(detail))
-        }
-        BatchRunError::BadResponse(detail) => Err(ApplicationError::ScorerUnavailable {
-            reason: "bad_response".into(),
-            detail,
-        }),
-        BatchRunError::StaleFence => Err(ApplicationError::ScorerUnavailable {
-            reason: "stale_fence".into(),
-            detail: "breaker fence invalidated during search".into(),
-        }),
-        BatchRunError::StoreError(e) => Err(e),
-    }
+struct SemanticSearchInput<'a> {
+    cfg: &'a GlobalConfig,
+    endpoint: &'a SystemOneEndpointConfig,
+    snapshot: Option<&'a SessionSnapshot>,
+    catalog_rev: u64,
+    req: &'a SearchRequest,
+    eligible: Vec<IndexedSkillRecord>,
 }
 
 fn execute_semantic_search(
     deps: &SearchDeps<'_>,
-    cfg: &GlobalConfig,
-    snapshot: Option<&SessionSnapshot>,
-    req: &SearchRequest,
-    eligible: Vec<IndexedSkillRecord>,
+    input: SemanticSearchInput<'_>,
 ) -> Result<SearchResponse, ApplicationError> {
-    let endpoint = deps.config.load_endpoint_config()?;
     let privacy = deps
         .config
-        .load_endpoint_privacy(endpoint.canonical_identity())?;
+        .load_endpoint_privacy(input.endpoint.canonical_identity())?;
     let selected = crate::scoring::key_builder::select_semantic_shortlist(
         deps.store,
-        &req.project_root,
-        &req.query,
-        cfg.shortlist_max,
-        eligible.clone(),
+        &input.req.project_root,
+        &input.req.query,
+        input.cfg.shortlist_max,
+        input.eligible.clone(),
     )?;
     if selected.is_empty() {
         return Ok(SearchResponse {
-            query: req.query.clone(),
+            query: input.req.query.clone(),
             ranker: "systemone",
             method: "none",
             degraded_reason: None,
-            bound: snapshot.is_some(),
+            bound: input.snapshot.is_some(),
             results: Vec::new(),
         });
     }
     let candidates = redact_and_build_candidates(&selected, &privacy)?;
-    let state = pack_approved_state(&req.query, None, &[], 0, &privacy, cfg.state_max_chars)
-        .map_err(|_| ApplicationError::PrivacyPolicyBlocked("privacy_policy_blocked".into()))?;
-    let scope_digest = snapshot.map_or_else(
+    let state = pack_approved_state(
+        &input.req.query,
+        None,
+        &[],
+        0,
+        &privacy,
+        input.cfg.state_max_chars,
+    )
+    .map_err(|_| ApplicationError::PrivacyPolicyBlocked("privacy_policy_blocked".into()))?;
+    let scope_digest = input.snapshot.map_or_else(
         || scope_digest_unbound().to_string(),
         |s| scope_digest_for_bound(&s.session),
     );
-    let rev = snapshot.map_or_else(
-        || deps.store.health_check().map_or(0, |h| h.catalog_revision),
-        |s| s.catalog_revision,
-    );
-    let catalog_fp = format!("rev:{rev}");
+    let catalog_fp = format!("rev:{}", input.catalog_rev);
+    let (scope, session_fence) = build_operation_scope(input.req);
     let sdeps = ScoringDeps {
         store: deps.store,
         cache: deps.cache,
@@ -342,22 +282,26 @@ fn execute_semantic_search(
     let outcome = run_scored_batch(
         &sdeps,
         &BatchRequest {
-            endpoint: &endpoint,
+            endpoint: input.endpoint,
             privacy: &privacy,
-            invocation: &cfg.invocation,
-            breaker_params: cfg.breaker,
-            scope: build_operation_scope(req),
+            invocation: &input.cfg.invocation,
+            breaker_params: input.cfg.breaker,
+            scope,
+            session_fence,
             scope_digest: &scope_digest,
             catalog_fingerprint: &catalog_fp,
             rendered_state: &state,
             candidates: &candidates,
-            deadline_ms: deps.clock.now_ms().saturating_add(cfg.timeout_pull_ms),
+            deadline_ms: deps
+                .clock
+                .now_ms()
+                .saturating_add(input.cfg.timeout_pull_ms),
             debounce_session: None,
         },
     );
     match outcome {
-        Ok(out) => Ok(build_search_results(cfg, snapshot, req, &selected, out)),
-        Err(err) => map_search_error(deps, snapshot, req, &eligible, err),
+        Ok(out) => build_search_results(input.cfg, input.snapshot, input.req, &selected, out),
+        Err(err) => map_search_error(deps, input.snapshot, input.req, &input.eligible, err),
     }
 }
 
@@ -387,19 +331,32 @@ pub fn search_skills(
         &req.project_root,
         deps.clock.now_ms(),
     )?;
+    let (_, endpoint) = validate_startup_config(deps.config, req.offline)?;
     let project = snapshot.as_ref().map_or(req.project_root.as_str(), |snap| {
         snap.session.scope.project_root.as_str()
     });
     let cfg = load_scoped_config(deps.config, project)?;
-    let visible = match snapshot.as_ref() {
-        Some(snapshot) => deps
-            .store
-            .list_eligible_skills_at_revision(project, snapshot.catalog_revision)?,
-        None => deps.store.list_eligible_skills(project)?,
+    let (catalog_rev, visible) = match snapshot.as_ref() {
+        Some(snapshot) => (
+            snapshot.catalog_revision,
+            deps.store
+                .list_eligible_skills_at_revision(project, snapshot.catalog_revision)?,
+        ),
+        None => deps.store.list_eligible_skills_with_revision(project)?,
     };
     let eligible = filter_eligible(snapshot.as_ref(), req, visible);
-    if req.offline || !cfg.scorer_enabled {
+    let Some(endpoint) = endpoint.filter(|_| !req.offline && cfg.scorer_enabled) else {
         return lexical_fallback(deps, snapshot.as_ref(), req, &eligible, "scorer_disabled");
-    }
-    execute_semantic_search(deps, &cfg, snapshot.as_ref(), req, eligible)
+    };
+    execute_semantic_search(
+        deps,
+        SemanticSearchInput {
+            cfg: &cfg,
+            endpoint: &endpoint,
+            snapshot: snapshot.as_ref(),
+            catalog_rev,
+            req,
+            eligible,
+        },
+    )
 }

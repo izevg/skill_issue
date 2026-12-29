@@ -31,11 +31,6 @@ impl EvalFixture {
             clock: &self.clock,
         }
     }
-
-    fn assert_invalid(&self, outcome: Result<ParityComparisonSummary, ApplicationError>) {
-        assert!(matches!(outcome, Err(ApplicationError::InvalidArgs(_))));
-        assert_eq!(self.scorer.total_posts(), 0);
-    }
 }
 
 fn online_run(cases: Vec<ParityCaseRequest>) -> OnlineEvalRequest {
@@ -54,7 +49,8 @@ fn rejects_case_with_a_different_run_id() -> Result<(), String> {
 
     let result = run_online_eval(&f.deps(), &req);
 
-    f.assert_invalid(result);
+    assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
+    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -66,7 +62,8 @@ fn rejects_case_in_a_different_project() -> Result<(), String> {
 
     let result = run_online_eval(&f.deps(), &req);
 
-    f.assert_invalid(result);
+    assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
+    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -78,7 +75,8 @@ fn rejects_duplicate_case_id_inside_a_run() -> Result<(), String> {
 
     let result = run_online_eval(&f.deps(), &req);
 
-    f.assert_invalid(result);
+    assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
+    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 

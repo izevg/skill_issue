@@ -246,7 +246,7 @@ fn retire_tombstones_session_and_preserves_rolling_debits() -> Result<(), String
         LifecycleEvent::RetireSession {
             session: s1.clone(),
             source_id: "bye".into(),
-            event_ts_ms: 200,
+            event_ts_ms: 100 + skill_issue_domain::session::SESSION_RETIRE_TTL_MS,
         },
     )
     .map_err(|e| e.to_string())?;

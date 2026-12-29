@@ -9,7 +9,6 @@ use skill_issue_domain::governor::ProjectInvocationOverride;
 use crate::fixtures::mock_scorer::NoulCallback;
 
 mod privacy;
-mod races;
 
 struct LivePolicy<'a> {
     base: &'a StaticConfig,

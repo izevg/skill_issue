@@ -7,13 +7,14 @@ pub mod tool_observe;
 use skill_issue_domain::activation::{
     Candidate, ScoreProvenance, Tier, classify_with_hysteresis, ema_update_bps,
 };
-use skill_issue_domain::governor::{CachedObservation, SkipReason};
-use skill_issue_domain::session::{BindingStatus, ScoreObservation, SessionRef};
+use skill_issue_domain::governor::SkipReason;
+use skill_issue_domain::session::{
+    BindingStatus, ScoreObservation, ScoredCandidateInput, SessionRef,
+};
 
 use crate::ports::{
-    BindingSnapshot, EndpointPrivacyPolicy, FenceResult, GlobalConfig, IndexedSkillRecord,
-    ScoredCandidateItem, SessionSnapshot, SkippedTurnCommit, StateStorePort,
-    SystemOneEndpointConfig,
+    EndpointPrivacyPolicy, FenceResult, GlobalConfig, IndexedSkillRecord, SessionSnapshot,
+    SkippedTurnCommit, StateStorePort, SystemOneEndpointConfig,
 };
 
 pub use crate::scoring::ScorerRuntimeDeps as PushDeps;
@@ -31,6 +32,8 @@ pub struct PromptRequest {
     pub session: SessionRef,
     /// Immutable prompt event identifier (dedup key).
     pub prompt_id: String,
+    /// Optional independently verified host turn identifier (`M09`).
+    pub host_turn_id: Option<String>,
     /// Digest of the prompt payload.
     pub request_digest: String,
     /// Authenticated immutable event timestamp in milliseconds.
@@ -85,7 +88,7 @@ pub enum PushOutcome {
 }
 
 pub(super) struct TurnEnv {
-    pub endpoint: SystemOneEndpointConfig,
+    pub endpoint: Option<SystemOneEndpointConfig>,
     pub cfg: GlobalConfig,
     pub privacy: EndpointPrivacyPolicy,
     pub snapshot: SessionSnapshot,
@@ -98,10 +101,12 @@ pub(super) struct TurnEnv {
 
 pub(super) struct PreparedTurn {
     pub env: TurnEnv,
+    pub endpoint: SystemOneEndpointConfig,
     pub now_ms: u64,
     pub selected: Vec<IndexedSkillRecord>,
+    pub used_weak_mask: u64,
     pub state: crate::scoring::ApprovedJudgeState,
-    pub candidates: Vec<ScoredCandidateItem>,
+    pub candidates: Vec<crate::ports::ScoredCandidateItem>,
 }
 
 pub(super) fn skip_ctx(
@@ -109,12 +114,13 @@ pub(super) fn skip_ctx(
     req: &PromptRequest,
     reason: SkipReason,
     invalidate: bool,
+    owned: bool,
 ) -> SkippedTurnCommit {
     SkippedTurnCommit {
         session: req.session.clone(),
         prompt_id: req.prompt_id.clone(),
         turn_seq: env.turn_seq,
-        owner_token: env.owner_token.clone(),
+        owner_token: owned.then(|| env.owner_token.clone()),
         event_ts_ms: req.event_ts_ms,
         reason,
         invalidate_anchor: invalidate,
@@ -147,7 +153,7 @@ fn topic_terms(req: &PromptRequest, privacy: &EndpointPrivacyPolicy) -> Vec<Stri
         .collect()
 }
 
-fn goal_change(req: &PromptRequest) -> bool {
+pub(super) fn goal_change(req: &PromptRequest) -> bool {
     let text = req.prompt.trim_start().to_lowercase();
     req.reset_covered
         || ["new task:", "new goal:", "switch topics", "change of plan:"]
@@ -177,16 +183,17 @@ pub(super) fn load_and_reserve(
     deps: &PushDeps<'_>,
     req: &PromptRequest,
 ) -> Result<(TurnEnv, u64), PushOutcome> {
-    let endpoint = deps
-        .config
-        .load_endpoint_config()
+    let (_, endpoint) = crate::scoring::validate_startup_config(deps.config, false)
         .map_err(|e| degraded("config_invalid", e.to_string()))?;
     let cfg = crate::scoring::load_scoped_config(deps.config, &req.session.scope.project_root)
         .map_err(|e| degraded("config_invalid", e.to_string()))?;
-    let privacy = deps
-        .config
-        .load_endpoint_privacy(endpoint.canonical_identity())
-        .map_err(|e| degraded("config_invalid", e.to_string()))?;
+    let privacy = match endpoint.as_ref() {
+        Some(ep) => deps
+            .config
+            .load_endpoint_privacy(ep.canonical_identity())
+            .map_err(|e| degraded("config_invalid", e.to_string()))?,
+        None => cfg.privacy.clone(),
+    };
     let now_ms = deps.clock.now_ms();
     let snapshot = deps
         .store
@@ -204,6 +211,7 @@ pub(super) fn load_and_reserve(
         .reserve_and_claim_prompt(&crate::ports::ReservePromptRequest {
             session: req.session.clone(),
             prompt_id: req.prompt_id.clone(),
+            host_turn_id: req.host_turn_id.clone(),
             request_digest: req.request_digest.clone(),
             event_ts_ms: req.event_ts_ms,
             owner_token: owner_token.clone(),
@@ -259,49 +267,33 @@ pub(super) fn is_delivered_binding(snapshot: &SessionSnapshot, rec: &IndexedSkil
         .any(|b| b.key == rec.key && b.status == BindingStatus::Delivered)
 }
 
-fn push_allowed_for_binding(
-    binding: Option<&BindingSnapshot>,
-    turn_seq: u64,
-    explicit_reask: bool,
-) -> bool {
-    let Some(b) = binding else {
-        return true;
-    };
-    match b.status {
-        BindingStatus::Delivered | BindingStatus::LoadPending(_) => false,
-        BindingStatus::Recommended => {
-            let cooled = b
-                .last_recommended_turn
-                .is_none_or(|last| turn_seq.saturating_sub(last) >= 2);
-            explicit_reask || (b.reentry_armed && cooled)
-        }
-        BindingStatus::Fresh
-        | BindingStatus::Eligible
-        | BindingStatus::LoadUnknown
-        | BindingStatus::Deactivated => true,
-    }
-}
-
 pub(super) fn build_candidate(
     env: &TurnEnv,
-    req: &PromptRequest,
     rec: &IndexedSkillRecord,
-    obs: &CachedObservation,
-) -> (Candidate, ScoreObservation) {
+    raw_bps: u16,
+    prov: ScoreProvenance,
+) -> ScoredCandidateInput {
     let cfg = &env.cfg;
     let binding = env.snapshot.bindings.iter().find(|b| b.key == rec.key);
     let prior = binding.and_then(|b| b.score).filter(|_| !env.reset_topic);
     let prev_tier = prior.map_or(Tier::None, |score| score.tier);
-    let observed_bps = obs.score_bps.saturating_sub(obs.none_bps.unwrap_or(0));
-    let ema_bps = prior.map_or(observed_bps, |score| {
-        ema_update_bps(score.ema_bps, observed_bps, cfg.ema_alpha_bps)
-    });
-    let prov = obs
-        .none_bps
-        .map_or(ScoreProvenance::Noul, |none_bps| ScoreProvenance::Choice {
-            none_bps,
-        });
-    let push_ok = push_allowed_for_binding(binding, env.turn_seq, req.explicit_reask);
+    let (passes_sentinel, observed_bps) = match prov {
+        ScoreProvenance::Noul => (true, raw_bps),
+        ScoreProvenance::Choice { none_bps } => {
+            if raw_bps > none_bps {
+                (true, raw_bps - none_bps)
+            } else {
+                (false, 0)
+            }
+        }
+    };
+    let ema_bps = if passes_sentinel {
+        prior.map_or(observed_bps, |score| {
+            ema_update_bps(score.ema_bps, observed_bps, cfg.ema_alpha_bps)
+        })
+    } else {
+        0
+    };
     let cand = Candidate {
         scope_root_id: rec.key.scope_root_id.clone(),
         skill_id: rec.key.skill_id.clone(),
@@ -309,27 +301,31 @@ pub(super) fn build_candidate(
         scope_priority: rec.scope_priority,
         name: rec.name.clone(),
         ema_bps,
-        raw_bps: obs.score_bps,
+        raw_bps,
         score_prov: Some(prov),
         prev_tier,
         eligible_base: rec.available,
         workflow_only: rec.workflow_only,
-        push_emission_eligible: push_ok,
+        push_emission_eligible: true,
         pinned: rec.pinned,
         muted: rec.muted,
         requires: rec.requires.clone(),
         conflicts_with: rec.conflicts_with.clone(),
     };
-    let tier =
-        classify_with_hysteresis(cfg.policy, prev_tier, ema_bps, env.reset_topic, rec.pinned);
-    let eligible = cand.push_eligible();
-    (
-        cand,
-        ScoreObservation {
-            score_bps: obs.score_bps,
+    let tier = if cand.hard_eligible() {
+        classify_with_hysteresis(cfg.policy, prev_tier, ema_bps, env.reset_topic, rec.pinned)
+    } else {
+        Tier::None
+    };
+    let eligible = cand.hard_eligible();
+    ScoredCandidateInput {
+        key: rec.key.clone(),
+        observation: ScoreObservation {
+            score_bps: observed_bps,
             ema_bps,
             tier,
             eligible,
         },
-    )
+        candidate: cand,
+    }
 }

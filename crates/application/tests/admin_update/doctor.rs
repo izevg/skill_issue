@@ -346,6 +346,7 @@ fn cap_one_admits_single_post_and_endpoints_partition_minutes() -> Result<(), St
         endpoint_key: ep_a.canonical_identity().to_string(),
         grant: grant.clone(),
         fence: skill_issue_application::ports::BreakerFence::capture(&BreakerState::closed()),
+        session_fence: skill_issue_application::ports::DebitSessionFence::Unbound,
         required_posts: 1,
         debounce: None,
     };
@@ -353,6 +354,7 @@ fn cap_one_admits_single_post_and_endpoints_partition_minutes() -> Result<(), St
         endpoint_key: ep_b.canonical_identity().to_string(),
         grant,
         fence: skill_issue_application::ports::BreakerFence::capture(&BreakerState::closed()),
+        session_fence: skill_issue_application::ports::DebitSessionFence::Unbound,
         required_posts: 1,
         debounce: None,
     };

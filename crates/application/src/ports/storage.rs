@@ -8,8 +8,9 @@ use skill_issue_domain::governor::{
 use skill_issue_domain::retrieval::LexicalEvidence;
 use skill_issue_domain::safety::{SkillIssueCode, SkillIssueSeverity};
 use skill_issue_domain::session::{
-    ActiveCatalog, BindingStatus, DeliveryChannel, FocusSnapshot, ScoreObservation, SessionRef,
-    SessionRegistry, SkillKey, TerminalPayload, TransitionOutcome,
+    ActiveCatalog, BindingStatus, CommittedTurnDecision, DeliveryChannel, FocusSnapshot,
+    ScoreObservation, ScoredCandidateInput, SessionRef, SessionRegistry, SkillKey, TerminalPayload,
+    TransitionOutcome,
 };
 
 use super::system::ScopedSkillRoot;
@@ -20,8 +21,8 @@ mod lifecycle;
 mod load;
 
 pub use admission::{
-    BreakerFence, BreakerFinalizeRequest, ClaimProbeRequest, ClaimedProbe, PermitAdmission,
-    PostDebitRequest,
+    BreakerFence, BreakerFinalizeRequest, ClaimProbeRequest, ClaimedProbe, DebitSessionFence,
+    PermitAdmission, PostDebitRequest,
 };
 pub use load::{LoadStageCommit, LoadStageOutcome};
 
@@ -197,13 +198,13 @@ pub struct SemanticAnchor {
     pub unresolved_substantive: bool,
 }
 
-/// Persisted push debounce mark scoped to generation and exact authorized batch identity.
+/// Persisted push debounce mark storing ONLY the irreversible versioned batch digest (`B02`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebounceMark {
     /// Session context generation.
     pub generation: u64,
-    /// Exact authorized batch identity digest/body signature.
-    pub batch_identity: AbstractCacheKey,
+    /// Irreversible versioned digest of the authorized batch identity (zero prompt text).
+    pub batch_digest: String,
     /// Timestamp when the batch was admitted.
     pub admitted_ms: u64,
 }
@@ -248,13 +249,15 @@ pub struct SessionSnapshot {
     pub bindings: Vec<BindingSnapshot>,
 }
 
-/// Request to atomically reserve a turn and acquire single-flight ownership.
+/// Request to atomically reserve an immutable prompt turn identity and snapshot (`M04`, `M09`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservePromptRequest {
     /// Verified session reference and generation.
     pub session: SessionRef,
     /// Immutable prompt event ID.
     pub prompt_id: String,
+    /// Optional independently verified host turn identifier (`M09`).
+    pub host_turn_id: Option<String>,
     /// Prompt payload digest.
     pub request_digest: String,
     /// Authenticated immutable event timestamp in milliseconds.
@@ -263,29 +266,63 @@ pub struct ReservePromptRequest {
     pub substantive: bool,
     /// Unscored drift requires a later reset.
     pub reset_pending: bool,
-    /// Single-flight owner token claiming this turn.
+    /// Single-flight owner token (used only when live-send ownership is claimed).
     pub owner_token: String,
 }
 
-/// Outcome of conditional single-flight prompt reservation.
+/// Outcome of immutable prompt turn reservation (preceding local skips & cache hits).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptReservationOutcome {
-    /// Turn reserved and single-flight claim acquired.
+    /// Turn reserved cleanly with consistent catalog revision and session snapshot.
     Reserved {
         /// Allocated turn sequence.
         turn_seq: u64,
-        /// Granted owner token.
+        /// Reserved owner token.
         owner_token: String,
         /// Catalog revision frozen at reservation time.
         catalog_revision: u64,
     },
-    /// Duplicate, stale, tombstoned, or invalid session reference.
+    /// Duplicate, conflicting turn/digest, stale, tombstoned, or invalid session reference.
     Duplicate,
-    /// Another active owner holds the turn single-flight slot.
+    /// Another active unexpired owner holds the turn single-flight slot.
     InFlight,
 }
 
-/// Conditional atomic commit for a scored push turn.
+/// Request to claim exclusive live-send ownership at the final live-scoring gate (`B03`, `M04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimPromptOwnerRequest {
+    /// Verified session reference and generation.
+    pub session: SessionRef,
+    /// Immutable prompt event ID.
+    pub prompt_id: String,
+    /// Reserved turn sequence.
+    pub turn_seq: u64,
+    /// Catalog revision frozen at reservation time.
+    pub catalog_revision: u64,
+    /// Single-flight owner token claiming live-send execution.
+    pub owner_token: String,
+    /// Durable fenced owner lease duration in milliseconds (`B03`).
+    pub owner_lease_ms: u64,
+    /// Whether this prompt is substantive (invalidates anchor on `InFlight` skip).
+    pub substantive: bool,
+    /// Whether unscored drift must remain pending on `InFlight` skip.
+    pub reset_pending: bool,
+    /// Authenticated immutable prompt event timestamp in milliseconds.
+    pub event_ts_ms: i64,
+}
+
+/// Outcome of acquiring exclusive live-send ownership for a reserved turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptOwnerOutcome {
+    /// Exclusive live-send lease acquired with durable expiry.
+    Claimed,
+    /// Another active unexpired owner holds the slot; this reservation was finalized `InFlight`.
+    InFlight,
+    /// Reservation, catalog revision, generation, or sequence floor became stale.
+    StaleFence,
+}
+
+/// Conditional atomic commit for a scored push turn (`B09`, `M03`, `M05`, `M12`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScoredTurnCommit {
     /// Target session reference.
@@ -294,29 +331,33 @@ pub struct ScoredTurnCommit {
     pub prompt_id: String,
     /// Reserved turn sequence.
     pub turn_seq: u64,
-    /// Single-flight owner token acquired at reservation.
-    pub owner_token: String,
+    /// Optional single-flight owner token (`Some` for live sends, `None` for authorized cache hits).
+    pub owner_token: Option<String>,
     /// Catalog revision frozen for scoring.
     pub catalog_revision: u64,
     /// Privacy policy revision frozen for scoring.
     pub policy_revision: u32,
     /// Canonical endpoint identity used for scoring.
     pub endpoint_key: String,
-    /// Verified observations keyed by active catalog binding.
-    pub observations: Vec<(SkillKey, ScoreObservation)>,
-    /// Final packed recommendation keys with explicit re-ask flag.
-    pub final_list: Vec<(SkillKey, bool)>,
+    /// Non-empty verified candidate observations evaluated authoritatively inside the transaction.
+    pub candidates: Vec<ScoredCandidateInput>,
+    /// Activation policy parameters used for authoritative in-transaction packing.
+    pub policy: PolicyParams,
+    /// True when the user explicitly requested re-recommendation this turn.
+    pub explicit_reask: bool,
     /// Snapshot of workspace focus used for scoring.
     pub focus: Option<FocusSnapshot>,
+    /// Exact strong domain bits actually consumed in `READ DOMAINS` or retrieval.
+    pub used_strong_mask: u64,
+    /// Exact weak domain bits actually consumed in Stage 1 lexical retrieval.
+    pub used_weak_mask: u64,
     /// True only for complete accepted batches; false preserves focus on partial batches.
     pub consume_focus: bool,
-    /// True on substantive topic/goal reset.
-    pub reset_covered: bool,
-    /// Policy required-exit threshold in basis points.
-    pub required_exit_bps: u16,
+    /// True on substantive topic/goal reset (expires prior recommendations & replaces covered).
+    pub topic_reset: bool,
     /// Authenticated prompt timestamp in milliseconds.
     pub event_ts_ms: i64,
-    /// Updated complete-semantic anchor (`None` on partial batches).
+    /// Updated complete-semantic anchor (`None` on incomplete/partial batches).
     pub new_anchor: Option<SemanticAnchor>,
     /// Whether an unresolved substantive turn invalidates a previous complete anchor.
     pub invalidate_anchor: bool,
@@ -333,8 +374,8 @@ pub struct SkippedTurnCommit {
     pub prompt_id: String,
     /// Reserved turn sequence.
     pub turn_seq: u64,
-    /// Single-flight owner token acquired at reservation.
-    pub owner_token: String,
+    /// Optional single-flight owner token (`Some` when owned, `None` for pre-claim local skips).
+    pub owner_token: Option<String>,
     /// Authenticated event timestamp in milliseconds.
     pub event_ts_ms: i64,
     /// Machine-readable skip/no-output reason.
@@ -485,21 +526,26 @@ pub trait StateStorePort {
         session: &SessionRef,
         now_ms: u64,
     ) -> Result<Option<SessionSnapshot>, ApplicationError>;
-    /// Atomically records the prompt receipt/reservation, then checks the separate owner
-    /// slot keyed solely by session and generation. Fresh in-flight prompts commit the skipped
-    /// floor and anchor effects in this transaction. Exact replays do not advance the floor.
+    /// Atomically reserves the immutable prompt identity (and reaps expired owners)
+    /// without blocking local skips or authorized cache hits (`M04`, `B03`).
     fn reserve_and_claim_prompt(
         &self,
         req: &ReservePromptRequest,
     ) -> Result<PromptReservationOutcome, ApplicationError>;
+    /// Claims exclusive live-send ownership with a durable expiry at the final live-send gate,
+    /// reaping expired owners and finalizing `InFlight` if another unexpired owner is active.
+    fn claim_prompt_owner(
+        &self,
+        req: &ClaimPromptOwnerRequest,
+    ) -> Result<PromptOwnerOutcome, ApplicationError>;
     /// Releases only the matching owner and finalizes any still-unresolved reservation as skipped.
     /// A completed or superseded owner is harmless. This cleanup is safe to retry.
     fn finish_prompt(&self, commit: &SkippedTurnCommit) -> Result<(), ApplicationError>;
-    /// Conditionally commits a scored turn preserving concurrent newer touches.
+    /// Conditionally commits a scored turn, returning the authoritative committed decision (`B09`).
     fn commit_scored_turn(
         &self,
         commit: &ScoredTurnCommit,
-    ) -> Result<FenceResult<()>, ApplicationError>;
+    ) -> Result<FenceResult<CommittedTurnDecision>, ApplicationError>;
     /// Conditionally commits a skipped/degraded turn with typed reason.
     fn commit_skipped_turn(
         &self,
@@ -513,7 +559,7 @@ pub trait StateStorePort {
         touch: TouchSet,
         event_ms: u64,
     ) -> Result<bool, ApplicationError>;
-    /// Loads the persisted debounce mark for the addressed session generation.
+    /// Loads the persisted irreversible debounce mark for the addressed session generation.
     fn load_debounce_mark(
         &self,
         session: &SessionRef,
@@ -544,6 +590,19 @@ pub trait StateStorePort {
         &self,
         project_root: &str,
     ) -> Result<Vec<IndexedSkillRecord>, ApplicationError>;
+    /// Atomically reads the current catalog revision together with eligible skills (`M11`).
+    fn list_eligible_skills_with_revision(
+        &self,
+        project_root: &str,
+    ) -> Result<(u64, Vec<IndexedSkillRecord>), ApplicationError> {
+        let rev = self.health_check()?.catalog_revision;
+        let records = self.list_eligible_skills(project_root)?;
+        Ok((rev, records))
+    }
+    /// Lists all registered skill roots (global, project, and configured extra roots) (`M05`).
+    fn list_skill_roots(&self) -> Result<Vec<ScopedSkillRoot>, ApplicationError> {
+        Ok(Vec::new())
+    }
     /// Queries FTS5 lexical candidates and BM25 evidence for `query`.
     fn query_lexical_candidates(
         &self,
@@ -578,6 +637,8 @@ pub trait StateStorePort {
 
 /// Disposable `scores.sqlite3` cache port storing validated numeric observations only.
 pub trait ScorerCachePort {
+    /// Computes the irreversible versioned hex digest of `key` for debounce/cache identity (`B02`).
+    fn batch_key_digest(&self, key: &AbstractCacheKey) -> String;
     /// Looks up a cached batch by exact `AbstractCacheKey`.
     fn get_cached_batch(
         &self,

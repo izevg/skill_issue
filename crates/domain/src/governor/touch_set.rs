@@ -213,25 +213,73 @@ pub fn consume_snapshot(
     now_ms: u64,
     reset_covered: bool,
 ) -> TouchFocus {
-    if focus.revision != expected_revision
-        || focus.expires_ms != expected_expires_ms
-        || focus.is_expired_at(now_ms)
-    {
-        return focus;
+    consume_used_focus(
+        focus,
+        FocusConsumption {
+            used_strong: snapshot_strong,
+            used_weak: 0,
+            expected_revision,
+            expected_expires_ms,
+            now_ms,
+            reset_covered,
+        },
+    )
+}
+
+/// Parameters for fenced partial consumption of used strong/weak focus bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusConsumption {
+    /// Strong bits actually consumed in retrieval or `READ DOMAINS`.
+    pub used_strong: u64,
+    /// Weak bits actually consumed in Stage 1 lexical enrichment.
+    pub used_weak: u64,
+    /// Expected focus window revision.
+    pub expected_revision: u64,
+    /// Expected focus window expiry timestamp.
+    pub expected_expires_ms: u64,
+    /// Trusted commit timestamp in milliseconds.
+    pub now_ms: u64,
+    /// Whether a substantive topic reset replaces `covered`.
+    pub reset_covered: bool,
+}
+
+/// Consumes only the actually used strong/weak bits within an unexpired fenced window,
+/// replacing `covered` on topic reset while preserving concurrent additions outside `used`.
+pub fn consume_used_focus(focus: TouchFocus, req: FocusConsumption) -> TouchFocus {
+    let window_matches = focus.revision == req.expected_revision
+        && focus.expires_ms == req.expected_expires_ms
+        && !focus.is_expired_at(req.now_ms);
+    if !window_matches {
+        return if req.reset_covered {
+            TouchFocus {
+                covered: 0,
+                ..focus
+            }
+        } else {
+            focus
+        };
     }
-    let covered = if reset_covered {
-        snapshot_strong
+    let covered = if req.reset_covered {
+        req.used_strong
     } else {
-        focus.covered | snapshot_strong
+        focus.covered | req.used_strong
     };
     TouchFocus {
         pending: TouchSet {
-            strong: focus.pending.strong & !snapshot_strong,
-            weak: focus.pending.weak,
+            strong: focus.pending.strong & !req.used_strong,
+            weak: focus.pending.weak & !req.used_weak,
         },
         covered,
         revision: focus.revision,
         expires_ms: focus.expires_ms,
+    }
+}
+
+/// Replaces `covered` with `0` on an empty topic reset without dropping concurrent pending bits.
+pub fn reset_covered_focus(focus: TouchFocus) -> TouchFocus {
+    TouchFocus {
+        covered: 0,
+        ..focus
     }
 }
 

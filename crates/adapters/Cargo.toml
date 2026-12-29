@@ -28,5 +28,8 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 same-file = "1"
 
+[dev-dependencies]
+skill-issue-harness.workspace = true
+
 [lints]
 workspace = true

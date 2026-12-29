@@ -257,6 +257,7 @@ impl Fixture {
                 binding,
                 parent,
                 event_id: "start-9".into(),
+                host_turn_id: None,
                 event_ts_ms: 1000,
             })
         })

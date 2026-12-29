@@ -20,6 +20,7 @@ fn compact(registry: &mut SessionRegistry, target: &SessionRef) -> Result<Sessio
             source_id: "compact".into(),
         },
         1_800,
+        1_800,
     )?;
     require_applied(outcome, "fixture compaction")?;
     Ok(target.with_generation(2))

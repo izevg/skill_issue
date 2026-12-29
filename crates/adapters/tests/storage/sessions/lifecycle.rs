@@ -16,7 +16,7 @@ fn events(replay: FeedReplay) -> TestResult<Vec<StateEvent>> {
 #[test]
 fn compact_emits_the_new_generation_and_invalidates_the_old_session() -> TestResult {
     // Arrange
-    let (_dir, store) = database()?;
+    let (_dir, store, _clock) = database()?;
     let target = session()?;
     start(&store, &target)?;
     let before = store.read_ui_snapshot()?;
@@ -50,7 +50,7 @@ fn compact_emits_the_new_generation_and_invalidates_the_old_session() -> TestRes
 #[test]
 fn fork_preserves_parent_focus_without_inheriting_it() -> TestResult {
     // Arrange
-    let (_dir, store) = database()?;
+    let (_dir, store, _clock) = database()?;
     let parent = session()?;
     start(&store, &parent)?;
     store.record_workspace_touch(&parent, "read", TouchSet { strong: 1, weak: 2 }, 2)?;
@@ -79,11 +79,12 @@ fn fork_preserves_parent_focus_without_inheriting_it() -> TestResult {
 #[test]
 fn focus_history_replaces_expired_windows_and_prunes_an_idle_window() -> TestResult {
     // Arrange
-    let (_dir, store) = database()?;
+    let (_dir, store, clock) = database()?;
     let target = session()?;
     start(&store, &target)?;
     store.record_workspace_touch(&target, "previous", TouchSet { strong: 1, weak: 0 }, 10)?;
     let boundary = 300_010;
+    clock.set(boundary);
     let db = rusqlite::Connection::open(store.path())?;
     let count = || {
         db.query_row("SELECT COUNT(*) FROM touch_history", [], |row| {
@@ -97,6 +98,7 @@ fn focus_history_replaces_expired_windows_and_prunes_an_idle_window() -> TestRes
         TouchSet { strong: 2, weak: 0 },
         boundary,
     )?;
+    clock.set(boundary + 1);
     store.record_workspace_touch(
         &target,
         "same-bits",

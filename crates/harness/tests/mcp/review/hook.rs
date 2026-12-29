@@ -24,9 +24,21 @@ fn prompt_reaches_application_and_renders_a_real_recommendation() -> Result<(), 
     let response = fixture.run_start(PROMPT, binding);
 
     // Assert
-    assert_eq!(fixture.prompt_ids(), ["p-1"]);
-    assert!(response.stdout.contains("sql-opt"));
+    let frame: serde_json::Value = serde_json::from_str(&response.stdout)?;
+    assert_eq!(response.exit_code, 0);
     assert_eq!(response.stderr, "");
+    assert_eq!(fixture.prompt_ids(), ["p-1"]);
+    assert_eq!(
+        frame["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    let context = frame["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .ok_or("missing additionalContext string")?;
+    assert_eq!(
+        context,
+        "Relevant skills:\n- Required: sql-opt \u{2014} SQL optimization\nLoad with load_skill(skill_id).\n"
+    );
     Ok(())
 }
 

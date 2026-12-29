@@ -103,6 +103,13 @@ impl ConfigPort for Runtime {
 }
 
 impl ScorerCachePort for Runtime {
+    fn batch_key_digest(&self, key: &AbstractCacheKey) -> String {
+        format!(
+            "v2:{}:{}:{}",
+            key.endpoint_key, key.scope_digest, key.rendered_state
+        )
+    }
+
     fn get_cached_batch(
         &self,
         _key: &AbstractCacheKey,

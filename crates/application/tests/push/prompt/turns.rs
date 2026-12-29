@@ -112,13 +112,15 @@ fn audit_partial_substantive_turn_invalidates_previous_anchor() -> Result<(), St
 
 #[test]
 fn complete_score_consumes_only_the_snapshotted_focus_bits() -> Result<(), String> {
-    let h = PushHarness::new("focus-complete", 1_000)?;
+    let mut h = PushHarness::new("focus-complete", 1_000)?;
+    h.cfg.privacy.allow_read_signals = true;
     h.store.registry.borrow_mut().record_touch(
         &h.sref,
         TouchSet {
             strong: 0b1000,
             weak: 0,
         },
+        900,
         900,
     );
     *h.store.on_reserve_hook.borrow_mut() = Some(TouchSet {
