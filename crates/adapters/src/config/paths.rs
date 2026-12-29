@@ -150,6 +150,12 @@ fn same_existing_dir(a: &Path, b: &Path) -> Result<bool, ApplicationError> {
     {
         same_file::is_same_file(a, b).map_err(|e| ApplicationError::IoError(e.to_string()))
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(ApplicationError::IoError(
+            "Storage identity verification requires Unix or Windows".into(),
+        ))
+    }
 }
 
 fn absolute_env(key: &str) -> Option<PathBuf> {

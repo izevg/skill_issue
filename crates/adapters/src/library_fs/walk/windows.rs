@@ -10,6 +10,7 @@ use skill_issue_application::ApplicationError;
 use skill_issue_domain::safety::{ObjId, WalkOutcome};
 
 use super::{Node, contain_io, containment::child_path, denied};
+use crate::digest::sha256_hex;
 
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -30,22 +31,16 @@ impl Node {
         Ok(dir)
     }
 
-    pub(in crate::library_fs) fn write_lock(&self, shared: bool) -> Result<File, ApplicationError> {
+    pub(in crate::library_fs) fn write_lock(
+        &self,
+        backup_root: &Path,
+        shared: bool,
+    ) -> Result<File, ApplicationError> {
         let _guard = pin_directory(self)?;
-        let path = child_path(&self.path, ".skill-issue.lock")?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(SHARE_READ_WRITE)
-            .custom_flags(OPEN_REPARSE_POINT)
-            .open(&path)
-            .map_err(contain_io)?;
-        let metadata = lock.metadata().map_err(contain_io)?;
-        if metadata.is_dir() || is_reparse(&metadata) {
-            return Err(denied(WalkOutcome::EscapeDenied));
-        }
+        let directory = lock_directory(backup_root)?;
+        let _lock_guard = pin_directory(&directory)?;
+        let key = sha256_hex(self.path.as_os_str().as_encoded_bytes());
+        let lock = open_lock(&directory, &key)?;
         if shared {
             lock.lock_shared().map_err(contain_io)?;
         } else {
@@ -53,6 +48,34 @@ impl Node {
         }
         Ok(lock)
     }
+}
+
+fn lock_directory(root: &Path) -> Result<Node, ApplicationError> {
+    let root = Node::anchor(root)?;
+    const LOCKS: &str = ".repair-locks";
+    create_directory(&root, LOCKS)?;
+    match lookup(&root, LOCKS)? {
+        Entry::Node(directory) if directory.is_dir => Ok(directory),
+        _ => Err(denied(WalkOutcome::EscapeDenied)),
+    }
+}
+
+fn open_lock(directory: &Node, key: &str) -> Result<File, ApplicationError> {
+    let path = child_path(&directory.path, key)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(SHARE_READ_WRITE)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(contain_io)?;
+    let metadata = lock.metadata().map_err(contain_io)?;
+    if !metadata.is_file() || is_reparse(&metadata) {
+        return Err(denied(WalkOutcome::EscapeDenied));
+    }
+    Ok(lock)
 }
 
 fn identity(file: &File) -> Result<ObjId, ApplicationError> {
@@ -167,19 +190,8 @@ fn pin_directory(dir: &Node) -> Result<Vec<File>, ApplicationError> {
     Ok(pins)
 }
 
-pub(in crate::library_fs) fn sync_directory(dir: &Node) -> Result<(), ApplicationError> {
-    let _guard = pin_directory(dir)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
-        .open(&dir.path)
-        .map_err(contain_io)?;
-    require_directory(&file)?;
-    if identity(&file)? != dir.id {
-        return Err(denied(WalkOutcome::EscapeDenied));
-    }
-    file.sync_all().map_err(contain_io)
+pub(in crate::library_fs) fn verify_directory(dir: &Node) -> Result<(), ApplicationError> {
+    pin_directory(dir).map(drop)
 }
 
 pub(in crate::library_fs) fn create_directory(
@@ -188,7 +200,7 @@ pub(in crate::library_fs) fn create_directory(
 ) -> Result<(), ApplicationError> {
     let _guard = pin_directory(parent)?;
     match fs::create_dir(child_path(&parent.path, name)?) {
-        Ok(()) => sync_directory(parent),
+        Ok(()) => ensure_current(parent),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(contain_io(error)),
     }
@@ -204,7 +216,6 @@ pub(in crate::library_fs) fn replace(
     recheck: impl FnOnce() -> Result<bool, ApplicationError>,
 ) -> Result<Option<ObjId>, ApplicationError> {
     let _guard = pin_directory(parent)?;
-    sync_directory(parent)?;
     let target = child_path(&parent.path, name)?;
     let (stage, id) = stage_replacement(parent, source, bytes)?;
     if !recheck()? {
@@ -214,7 +225,7 @@ pub(in crate::library_fs) fn replace(
         .persist(target)
         .map_err(|error| contain_io(error.error))?;
     persisted.sync_all().map_err(contain_io)?;
-    sync_directory(parent)?;
+    ensure_current(parent)?;
     Ok(Some(id))
 }
 
@@ -248,17 +259,16 @@ pub(in crate::library_fs) fn publish(
         .persist_noclobber(target)
         .map_err(|error| contain_io(error.error))?;
     persisted.sync_all().map_err(contain_io)?;
-    sync_directory(parent)
+    ensure_current(parent)
 }
 
 pub(in crate::library_fs) fn remove_pair(parent: &Node, id: &str) -> Result<(), ApplicationError> {
     let _guard = pin_directory(parent)?;
-    sync_directory(parent)?;
     let manifest = checked_regular(parent, &format!("{id}.meta.json"))?;
     let bytes = checked_regular(parent, &format!("{id}.bak"))?;
     fs::remove_file(manifest).map_err(contain_io)?;
     fs::remove_file(bytes).map_err(contain_io)?;
-    sync_directory(parent)
+    ensure_current(parent)
 }
 
 fn checked_regular(parent: &Node, name: &str) -> Result<std::path::PathBuf, ApplicationError> {

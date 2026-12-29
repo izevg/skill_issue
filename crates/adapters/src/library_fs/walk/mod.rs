@@ -16,13 +16,21 @@ use super::{contain_io, denied};
 #[cfg(any(windows, test))]
 mod containment;
 
-#[cfg_attr(unix, path = "unix.rs")]
-#[cfg_attr(not(unix), path = "portable.rs")]
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod platform;
+
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+
+#[cfg(not(any(unix, windows)))]
+#[path = "unsupported/mod.rs"]
 mod platform;
 
 pub(super) use platform::{Entry, REPLACEMENT_AVAILABLE, list, lookup, replace};
-#[cfg(windows)]
-pub(super) use platform::{create_directory, publish, remove_pair, sync_directory};
+#[cfg(not(unix))]
+pub(super) use platform::{create_directory, publish, remove_pair, verify_directory};
 
 const MAX_DEPTH: usize = 32;
 
@@ -44,7 +52,11 @@ impl Node {
     }
 
     #[cfg(unix)]
-    pub(super) fn write_lock(&self, shared: bool) -> Result<File, ApplicationError> {
+    pub(super) fn write_lock(
+        &self,
+        _backup_root: &Path,
+        shared: bool,
+    ) -> Result<File, ApplicationError> {
         let file = self.file.try_clone().map_err(contain_io)?;
         if shared {
             file.lock_shared().map_err(contain_io)?;

@@ -32,31 +32,38 @@ pub enum SkillIssueCode {
     MixedLineEndings,
 }
 
-impl SkillIssueCode {
-    const WIRE_CODES: [(Self, &'static str); Self::MixedLineEndings as usize + 1] = [
-        (Self::InvalidFrontmatter, "INVALID_FRONTMATTER"),
-        (Self::DuplicateKey, "DUPLICATE_KEY"),
-        (Self::DuplicateSkillId, "DUPLICATE_SKILL_ID"),
-        (Self::MissingName, "MISSING_NAME"),
-        (Self::MissingDescription, "MISSING_DESCRIPTION"),
-        (Self::DescriptionTooLong, "DESCRIPTION_TOO_LONG"),
-        (Self::InvalidSkillId, "INVALID_SKILL_ID"),
-        (Self::MissingKeywords, "MISSING_KEYWORDS"),
-        (Self::OversizedBody, "OVERSIZED_BODY"),
-        (Self::MixedLineEndings, "MIXED_LINE_ENDINGS"),
-    ];
+macro_rules! wire_codes {
+    ($($variant:ident => $code:literal),+ $(,)?) => {
+        impl SkillIssueCode {
+            /// Returns the stable uppercase code used by the library diagnostics protocol.
+            pub const fn wire_code(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code),+
+                }
+            }
 
-    /// Returns the stable uppercase code used by the library diagnostics protocol.
-    pub const fn wire_code(&self) -> &'static str {
-        Self::WIRE_CODES[*self as usize].1
-    }
+            /// Parses a stable uppercase library diagnostic code.
+            pub fn parse_wire_code(wire: &str) -> Option<Self> {
+                match wire {
+                    $($code => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
 
-    /// Parses a stable uppercase library diagnostic code.
-    pub fn parse_wire_code(wire: &str) -> Option<Self> {
-        Self::WIRE_CODES
-            .iter()
-            .find_map(|&(code, name)| (name == wire).then_some(code))
-    }
+wire_codes! {
+    InvalidFrontmatter => "INVALID_FRONTMATTER",
+    DuplicateKey => "DUPLICATE_KEY",
+    DuplicateSkillId => "DUPLICATE_SKILL_ID",
+    MissingName => "MISSING_NAME",
+    MissingDescription => "MISSING_DESCRIPTION",
+    DescriptionTooLong => "DESCRIPTION_TOO_LONG",
+    InvalidSkillId => "INVALID_SKILL_ID",
+    MissingKeywords => "MISSING_KEYWORDS",
+    OversizedBody => "OVERSIZED_BODY",
+    MixedLineEndings => "MIXED_LINE_ENDINGS",
 }
 
 /// Single structured validation diagnostic.

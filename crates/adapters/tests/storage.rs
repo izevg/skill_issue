@@ -6,6 +6,8 @@ mod observability;
 mod permits;
 #[path = "storage/prompts.rs"]
 mod prompts;
+#[path = "support/scored_turn.rs"]
+mod scored_turn;
 #[path = "storage/sessions.rs"]
 mod sessions;
 

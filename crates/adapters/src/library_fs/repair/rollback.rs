@@ -66,7 +66,7 @@ fn verified_backup(
         return Ok(None);
     }
     let destination = backups::Destination::open(dirs.0, folder, dirs.1)?;
-    let _lock = destination.node.write_lock(true)?;
+    let _lock = destination.lock(true)?;
     let Some(selected) = select(&destination, skill, path, sha256, backup_id)? else {
         return Ok(None);
     };

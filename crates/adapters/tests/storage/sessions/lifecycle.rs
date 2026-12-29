@@ -1,10 +1,87 @@
-use skill_issue_adapters::sqlite_store::{FeedReplay, StateEvent};
+use skill_issue_adapters::sqlite_store::{FeedReplay, StateEvent, session_primary_key};
 use skill_issue_application::ports::{
     LifecycleCommitOutcome, LifecycleTransition, SessionEventMeta, StateStorePort,
 };
 use skill_issue_domain::{governor::TouchSet, session::SessionRef};
 
 use super::{TestResult, database, session, start};
+use crate::scored_turn;
+
+#[test]
+fn session_dashboard_projects_live_scoring_and_savings_without_crossing_fork_scope() -> TestResult {
+    // Arrange
+    let (dir, store, clock) = database()?;
+    let (_root, parent, row) = super::indexed_session(&store, dir.path())?;
+    let child = SessionRef::try_child(parent.key.harness.clone(), parent.scope.clone(), "child")?;
+    let parent_pk = session_primary_key(&parent.key);
+    let child_pk = session_primary_key(&child.key);
+    store.apply_lifecycle(&LifecycleTransition::Fork {
+        parent: parent.clone(),
+        child: child.clone(),
+        event_ts_ms: 10_001,
+    })?;
+    let turn = scored_turn::request(&parent, &row, 1, 10_010, true);
+    let baseline = ("format".len() + "global spreadsheet formatting".len()).div_ceil(4) as i64;
+
+    // Act
+    clock.set(10_010);
+    scored_turn::claim(&store, &turn)?;
+    let in_flight = store.read_ui_snapshot()?;
+    clock.set(10_024);
+    let decision = scored_turn::accepted(&store, &turn)?;
+    let after = store.read_ui_snapshot()?;
+    let only_parent = store.read_ui_dashboard("/project", Some(&parent_pk))?;
+    let only_child = store.read_ui_dashboard("/project", Some(&child_pk))?;
+    let parent_keys = only_parent
+        .snapshot
+        .session_summaries
+        .keys()
+        .collect::<Vec<_>>();
+    let child_keys = only_child
+        .snapshot
+        .session_summaries
+        .keys()
+        .collect::<Vec<_>>();
+    let child_sessions = only_child
+        .snapshot
+        .sessions
+        .iter()
+        .map(|state| state.session_ref())
+        .collect::<Vec<_>>();
+    let spent = decision.frame.len().div_ceil(4) as i64;
+
+    // Assert
+    assert_eq!(
+        in_flight.session_summaries[&parent_pk].active_phase,
+        "scoring"
+    );
+    assert_eq!(
+        in_flight.session_summaries[&parent_pk].net_tokens_saved_est,
+        Some(baseline)
+    );
+    assert_eq!(in_flight.session_summaries[&child_pk].active_phase, "idle");
+    assert_eq!(after.session_summaries[&parent_pk].recommended_count, 1);
+    assert_eq!(
+        after.session_summaries[&parent_pk].net_tokens_saved_est,
+        Some(baseline - spent)
+    );
+    assert_eq!(
+        after.session_summaries[&child_pk].net_tokens_saved_est,
+        None
+    );
+    assert_eq!(child_sessions, [&child]);
+    assert_eq!(parent_keys, [&parent_pk]);
+    assert_eq!(child_keys, [&child_pk]);
+    assert_eq!(
+        only_parent.snapshot.session_summaries[&parent_pk],
+        after.session_summaries[&parent_pk]
+    );
+    assert_eq!(
+        only_child.snapshot.session_summaries[&child_pk],
+        after.session_summaries[&child_pk]
+    );
+    Ok(())
+}
 
 fn events(replay: FeedReplay) -> TestResult<Vec<StateEvent>> {
     match replay {

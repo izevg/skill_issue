@@ -104,7 +104,7 @@ pub(super) fn replace(
     let target = target(root.duplicate()?, &req.target.target_rel_path)?;
     let parent = &target.parent;
     drop(target.file);
-    let _lock = parent.write_lock(false)?;
+    let _lock = parent.write_lock(directory, false)?;
     replace_locked(root, parent, (directory, cache_dir), req)
 }
 

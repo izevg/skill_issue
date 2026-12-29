@@ -29,6 +29,34 @@ fn central(dir: &Path, text: &str) -> TestResult<CentralConfig> {
 }
 
 #[test]
+fn global_skill_root_readiness_requires_an_agents_directory() -> TestResult {
+    // Arrange
+    let home = tempfile::tempdir()?;
+    let missing = home.path().join("missing");
+    let file = home.path().join("file");
+    let directory = home.path().join("directory");
+    fs::create_dir(&missing)?;
+    fs::create_dir(&file)?;
+    fs::write(file.join(".agents"), b"not a directory")?;
+    fs::create_dir_all(directory.join(".agents"))?;
+    let config = central(home.path(), "")?;
+    let homes = [missing, file, directory];
+
+    // Act
+    let [missing, file, directory] = homes.map(|path| {
+        config
+            .clone()
+            .with_operator_home(path)
+            .global_skill_root_present()
+    });
+    let readiness = [missing?, file?, directory?];
+
+    // Assert
+    assert_eq!(readiness, [false, false, true]);
+    Ok(())
+}
+
+#[test]
 fn canonical_project_table_tightens_a_global_limit() -> TestResult {
     // Arrange
     let root = tempfile::tempdir()?;

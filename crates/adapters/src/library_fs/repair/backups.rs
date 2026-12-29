@@ -129,6 +129,10 @@ impl Destination {
         Ok(())
     }
 
+    pub(super) fn lock(&self, shared: bool) -> Result<fs::File, ApplicationError> {
+        self.node.write_lock(&self.root, shared)
+    }
+
     fn sync(&self, root: &Path) -> Result<(), ApplicationError> {
         sync_directory(&self.node)?;
         let root = Node::anchor(root)?;
@@ -219,8 +223,8 @@ fn sync_directory(dir: &Node) -> Result<(), ApplicationError> {
     dir.file.sync_all().map_err(io)
 }
 
-#[cfg(windows)]
-use walk::{create_directory, publish, sync_directory};
+#[cfg(not(unix))]
+use walk::{create_directory, publish, verify_directory as sync_directory};
 
 fn changed_directory() -> ApplicationError {
     ApplicationError::PreImageMismatch("Durable backup directory identity changed".into())
@@ -268,7 +272,7 @@ pub(super) fn create(
 ) -> Result<String, ApplicationError> {
     let folder = folder(root, &req.backup_dir_label, &req.target)?;
     let verified = Destination::prepare(root, folder, cache_dir)?;
-    let _lock = verified.node.write_lock(false)?;
+    let _lock = verified.lock(false)?;
     let nonce = RandomState::new().hash_one(now);
     let backup_id = format!(
         "{now}-{}-{nonce:x}{}",
@@ -311,7 +315,7 @@ pub(super) fn verify(
     verify_plan(req)?;
     let folder = folder(root, "repair", &req.target)?;
     let verified = Destination::open(root, folder, cache_dir)?;
-    let lock = verified.node.write_lock(true)?;
+    let lock = verified.lock(true)?;
     let manifest = verified.manifest(&req.backup_id)?;
     let original = verified.read(&format!("{}.bak", req.backup_id), SKILL_LIMIT)?;
     verify_image(path, req, post_hash, &manifest, &original)?;

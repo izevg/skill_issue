@@ -63,7 +63,7 @@ fn prune_skill(
     destination: &backups::Destination,
     cache: &Path,
 ) -> Result<usize, ApplicationError> {
-    let _lock = destination.node.write_lock(false)?;
+    let _lock = destination.lock(false)?;
     let mut revisions = walk::list(&destination.node)?
         .into_iter()
         .filter_map(|name| name.strip_suffix(".meta.json").map(str::to_owned))
@@ -97,5 +97,5 @@ fn remove_pair(parent: &Node, id: &str) -> Result<(), ApplicationError> {
     parent.file.sync_all().map_err(backups::io)
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 use walk::remove_pair;

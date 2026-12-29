@@ -26,11 +26,21 @@ use skill_issue_application::ports::ScopedSkillRoot;
 #[derive(Debug, Clone)]
 pub struct CentralConfig {
     path: PathBuf,
+    operator_home: Option<PathBuf>,
 }
 
 impl CentralConfig {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            operator_home: None,
+        }
+    }
+
+    /// Binds global library readiness to the composition root's resolved operator home.
+    pub fn with_operator_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.operator_home = Some(home.into());
+        self
     }
 
     fn read(&self) -> Result<Loaded, ApplicationError> {
@@ -161,7 +171,7 @@ fn project_overrides(
 
 impl ConfigPort for CentralConfig {
     fn global_skill_root_present(&self) -> Result<bool, ApplicationError> {
-        let Some(home) = env::home_dir() else {
+        let Some(home) = self.operator_home.clone().or_else(env::home_dir) else {
             return Ok(false);
         };
         match fs::metadata(home.join(".agents")) {

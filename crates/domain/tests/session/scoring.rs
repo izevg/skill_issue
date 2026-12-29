@@ -80,6 +80,32 @@ fn score_first_turn(
 }
 
 #[test]
+fn scored_turn_counts_an_eligible_observation_suppressed_by_live_delivery_state()
+-> Result<(), DomainError> {
+    // Arrange
+    let (mut registry, target, key) = setup_scoring()?;
+    score_first_turn(&mut registry, &target, &key, 1_600)?;
+    let sequence = registry
+        .reserve_turn(&target, "p2", "d2", 1_700, 1_700)
+        .ok_or(DomainError::EmptyField("second turn reservation"))?;
+    let inputs = [candidate_input(&key, eligible())];
+
+    // Act
+    let (outcome, suppressed) = registry.apply_turn_scored_with_suppressions(
+        &target,
+        "p2",
+        sequence,
+        scored(&inputs, 1_800),
+    );
+
+    // Assert
+    assert_eq!(suppressed, 1);
+    assert!(matches!(outcome, ScoredTurnOutcome::Applied(decision)
+        if decision.required.is_empty() && decision.optional.is_empty()));
+    Ok(())
+}
+
+#[test]
 fn turn_skipped_fences_older_turn_score_completion() -> Result<(), DomainError> {
     let (mut reg, target, key) = setup_scoring()?;
     let seq1 = reserve_first(&mut reg, &target)?;

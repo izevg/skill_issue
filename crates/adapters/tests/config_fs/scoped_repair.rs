@@ -91,22 +91,33 @@ fn scoped_repair_round_trip_restores_the_original_file_from_its_backup() -> Test
     let path = custom_skill(&lib)?;
     let plan = proposed(&lib)?;
     let backup_dir = lib.home.path().join("data/backups/repair/global/public-id");
+    let unresolved = skill_issue_application::ports::SkillFileTarget {
+        target_rel_path: "public-id/SKILL.md".into(),
+        ..plan.target.clone()
+    };
+    let skill_dir = path.parent().ok_or("Missing skill directory")?;
 
     // Act
     let backup = apply(&lib, &plan)?;
     let repaired = fs::read_to_string(&path)?;
+    let after_apply = fs::read_dir(skill_dir)?
+        .collect::<Result<Vec<_>, _>>()?
+        .len();
     let backup_bytes = fs::read_to_string(backup_dir.join(format!("{backup}.bak")))?;
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(backup_dir.join(format!("{backup}.meta.json")))?)?;
     let preview = lib
         .adapter
-        .rollback_repair(&plan.target, None, false)?
+        .rollback_repair(&unresolved, None, false)?
         .ok_or("Missing rollback preview")?;
     let rollback = lib
         .adapter
-        .rollback_repair(&plan.target, Some(&preview.backup_id), true)?
+        .rollback_repair(&unresolved, Some(&preview.backup_id), true)?
         .ok_or("Missing guarded rollback")?;
-    let restored = fs::read_to_string(path)?;
+    let restored = fs::read_to_string(&path)?;
+    let after_rollback = fs::read_dir(skill_dir)?
+        .collect::<Result<Vec<_>, _>>()?
+        .len();
 
     // Assert
     assert_eq!(repaired, plan.proposed_content);
@@ -118,6 +129,7 @@ fn scoped_repair_round_trip_restores_the_original_file_from_its_backup() -> Test
     assert!(!preview.applied);
     assert!(rollback.applied);
     assert_eq!(restored, ORIGINAL);
+    assert_eq!((after_apply, after_rollback), (1, 1));
     Ok(())
 }
 
