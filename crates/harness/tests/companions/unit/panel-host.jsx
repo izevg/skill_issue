@@ -29,7 +29,7 @@ export const Row = Stack;
 export const Grid = Stack;
 export const Text = ({ children }) => <p>{children}</p>;
 export const Heading = ({ level, children }) => <div role="heading" aria-level={level}>{children}</div>;
-export const Badge = ({ children }) => <span>{children}</span>;
+export const Badge = ({ children, tone }) => <span data-tone={tone}>{children}</span>;
 export const Callout = ({ title, children }) => <section role="alert">{title} {children}</section>;
 export const Card = ({ title, children }) => <section aria-label={title}>{title && <h3>{title}</h3>}{children}</section>;
 export const Toolbar = ({ label, children }) => <div role="toolbar" aria-label={label}>{children}</div>;

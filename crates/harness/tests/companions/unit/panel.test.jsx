@@ -89,12 +89,58 @@ test('Orca explains how to start tracking sessions and shows only known accounti
 
   const title = screen.getByRole('heading', { name: 'No sessions in this worktree' });
   const guidance = screen.getByText(/Run a prompt in Codex, Claude, Antigravity, or Cursor/);
+  const emptyRefreshCount = screen.getAllByRole('button', { name: 'Refresh' }).length;
   await user.click(screen.getByRole('tab', { name: 'Health' }));
 
   expect(title.textContent).toBe('No sessions in this worktree');
   expect(guidance.textContent).toContain('Tracked skills and token savings appear here automatically.');
+  expect(emptyRefreshCount).toBe(1);
+  expect(screen.getAllByRole('button', { name: 'Run doctor' })).toHaveLength(1);
   expect(screen.getByText('No completed session accounting yet')).toBeTruthy();
   expect(screen.queryByText(/unknown saved/)).toBeNull();
+});
+
+test.each([
+  ['open', 'Circuit open', 'Open', 'danger'],
+  ['half_open', 'Scorer degraded', 'Half-open', 'warning'],
+  ['unknown', 'Scorer unavailable', 'Unavailable', 'neutral'],
+  ['constructor', 'Scorer unavailable', 'Unavailable', 'neutral'],
+])('Orca presents the %s circuit consistently in the header and Health tab', async (circuit, header, health, tone) => {
+  const dashboard = sampleDashboard([], { healthInfo: healthInfo({ ...fixture.health, circuit_breaker: circuit }) });
+  const user = await mountPanel({ 'skill-issue.dashboard': () => dashboard });
+
+  await user.click(screen.getByRole('tab', { name: 'Health' }));
+  const tab = within(screen.getByRole('tabpanel', { name: 'Health' }));
+
+  expect(screen.getByText(header).dataset.tone).toBe(tone);
+  expect(tab.getByText(health).dataset.tone).toBe(tone);
+});
+
+test('Orca shows available delivery counts when delivered is missing', async () => {
+  const [session] = parseSessions(fixture.sessions);
+  session.counts = { delivered: null, recommended: 3, load_requested: 0, unknown: null, stale: 1 };
+
+  await mountPanel({
+    'skill-issue.dashboard': () => sampleDashboard([session]),
+    'skill-issue.session': () => [],
+  });
+
+  expect(screen.getByText('Delivered - · Recommended 3 · Load requested 0 · Unknown - · Stale 1')).toBeTruthy();
+});
+
+test('Orca keeps the recovery actions in the toolbar when the dashboard goes offline', async () => {
+  const user = await mountPanel({
+    'skill-issue.dashboard': () => { throw new Error('Dashboard disconnected'); },
+    'skill-issue.doctor': () => 'SQLite: healthy.',
+  });
+  const toolbar = within(screen.getByRole('toolbar', { name: 'Panel actions' }));
+
+  await user.click(toolbar.getByRole('button', { name: 'Run doctor' }));
+
+  expect(screen.getByText('Dashboard offline')).toBeTruthy();
+  expect(screen.getByText('SQLite: healthy.')).toBeTruthy();
+  expect(screen.getAllByRole('button', { name: 'Refresh' })).toHaveLength(1);
+  expect(screen.getAllByRole('button', { name: 'Run doctor' })).toHaveLength(1);
 });
 
 test('Orca tabs show structured details and a dismissible read-only skill preview', async () => {
@@ -109,7 +155,9 @@ test('Orca tabs show structured details and a dismissible read-only skill previe
 
   await user.click(screen.getByRole('button', { name: 'Preview' }));
   const preview = screen.getByText('# Skill instructions');
-  await user.click(screen.getByRole('button', { name: 'Close' }));
+  const close = screen.getByRole('button', { name: 'Close' });
+  const closePosition = close.compareDocumentPosition(preview);
+  await user.click(close);
   const closed = screen.queryByText('# Skill instructions');
   await user.click(screen.getByRole('tab', { name: 'Health' }));
   const health = within(screen.getByRole('tabpanel', { name: 'Health' }));
@@ -123,6 +171,7 @@ test('Orca tabs show structured details and a dismissible read-only skill previe
 
   expect(preview.textContent).toBe('# Skill instructions');
   expect(preview.dataset.language).toBe('markdown');
+  expect(closePosition & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   expect(closed).toBeNull();
   expect(control).toHaveBeenCalledWith(expect.objectContaining({ action: 'preview', key: session.key }));
   expect(stats).toEqual(['Indexed skills', 'Circuit breaker', 'Scorer tokens', 'fixture@1.0.0']);

@@ -203,36 +203,24 @@ async function openWebUi(url: string) {
   }
 }
 
-function RefreshButton({ primary = false }: { primary?: boolean }) {
-  return <Button icon="refresh" size="sm" variant={primary ? 'solid' : 'outline'} tone={primary ? 'accent' : 'neutral'}
-    disabled={read(refreshing)} onPress={() => refresh()}>Refresh</Button>
-}
-
-function DoctorButton() {
-  return <Button icon="activity" size="sm" variant="outline" disabled={read(doctorBusy)} onPress={runDoctor}>Run doctor</Button>
-}
-
-function QuickActions({ primary = false }: { primary?: boolean }) {
-  return <Row gap="xs" wrap><RefreshButton primary={primary} /><DoctorButton /></Row>
-}
-
 function Header({ data }: { data: Dashboard | null }) {
   const at = read(refreshedAt)
   const url = data?.uiUrl
+  const webError = read(webFailure)
   return <Stack gap="sm">
     <Row justify="between" align="center" gap="xs" wrap>
       <Heading level={2}>{data?.name ?? 'skill-issue'}</Heading>
       {data && <ScorerBadge circuit={data.healthInfo.circuitBreaker} />}
     </Row>
     <Toolbar label="Panel actions" gap="xs">
-      <RefreshButton />
-      <DoctorButton />
+      <Button icon="refresh" size="sm" variant="outline" disabled={read(refreshing)} onPress={() => refresh()}>Refresh</Button>
+      <Button icon="activity" size="sm" variant="outline" disabled={read(doctorBusy)} onPress={runDoctor}>Run doctor</Button>
       <Button icon="open-external" size="sm" variant="outline" disabled={!url}
         tooltip={url ? 'Open the dashboard in your browser' : 'Connect the dashboard to open the Web UI'}
         onPress={url ? () => openWebUi(url) : undefined}>Web UI</Button>
     </Toolbar>
     <RefreshStatus at={at} />
-    {read(webFailure) && <Callout title="Web UI could not open" tone="warning"><Text>{read(webFailure)}</Text></Callout>}
+    {webError ? <Callout title="Web UI could not open" tone="warning"><Text>{webError}</Text></Callout> : null}
   </Stack>
 }
 
@@ -248,7 +236,7 @@ function DashboardTabs({ data }: { data: Dashboard }) {
       <SessionsView view={{
         data, selected: selectedSession(data.sessions, read(selection)), skills: read(skills), loading: read(sessionLoading),
         refreshing: read(refreshing), busy: read(skillBusy), preview: read(preview), feedback: read(skillFeedback),
-        actions: <QuickActions />, onPick: pick, onAction: control, onClose: () => set(preview, null)
+        onPick: pick, onAction: control, onClose: () => set(preview, null)
       }} />
     </Tab>
     <Tab value="health" label="Health" icon="gauge">
@@ -270,7 +258,7 @@ function PluginSettings() {
 }
 
 function DoctorDiagnostics() {
-  return <Diagnostics button={<DoctorButton />} busy={read(doctorBusy)} report={read(doctorReport)} />
+  return <Diagnostics busy={read(doctorBusy)} report={read(doctorReport)} />
 }
 
 function RecoveryDiagnostics() {
@@ -282,7 +270,6 @@ function Offline({ error }: { error: string }) {
     <Stack gap="sm">
       <Text>Run skill-issue ui in a terminal, then press Refresh.</Text>
       <Text muted size="sm">{error}</Text>
-      <QuickActions primary />
     </Stack>
   </Callout>
 }
@@ -292,7 +279,7 @@ export default function Panel() {
   const error = read(failure)
   return <Stack gap="md">
     <Header data={data} />
-    {error && <Offline error={error} />}
+    {error ? <Offline error={error} /> : null}
     {data && <DashboardTabs data={data} />}
     {!data && !error && !read(refreshing) && <Text muted>Focus a local worktree.</Text>}
     {!data && <RecoveryDiagnostics />}

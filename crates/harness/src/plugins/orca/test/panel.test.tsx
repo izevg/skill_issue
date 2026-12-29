@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { assert, mockHost, mount } from 'orca/testing'
 import Panel, { setup } from '../plugin/src/panel'
-import { parseSession, parseSkills, type Control, type Dashboard } from '../plugin/src/protocol'
+import { healthInfo, parseSession, parseSkills, tokenStats, type Control, type Dashboard } from '../plugin/src/protocol'
 
 const base = { harness_id: 'codex', host_session_id: 'host', worktree_path: '/worktree', context_generation: 7 }
 const sessions = [
@@ -10,12 +10,15 @@ const sessions = [
 ]
 const skill = { scope_root_id: `project:${'a'.repeat(64)}`, skill_id: 'sql-opt' }
 const selector = { type: 'Select', label: 'Session' }
-const controls = { type: 'Button', text: /^(Load preview|Pin|Mute)$/ }
+const controls = { type: 'Button', text: /^(Preview|Pin|Mute)$/ }
 
 function panelFixture() {
   const reads: string[] = []
   const mutations: Control[] = []
-  const data: Dashboard = { workspaceId: 'w1', name: 'Local', sessions, worktrees: [], health: '', metrics: '' }
+  const data: Dashboard = {
+    workspaceId: 'w1', name: 'Local', sessions, worktrees: [], health: '', metrics: '',
+    uiUrl: 'http://127.0.0.1:45123', healthInfo: healthInfo({}), tokenStats: tokenStats({})
+  }
   const host = mockHost({
     requests: {
       'skill-issue.dashboard': data,

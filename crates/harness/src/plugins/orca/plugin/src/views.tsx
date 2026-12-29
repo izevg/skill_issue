@@ -16,15 +16,21 @@ const deliveryLabels: Record<string, { label: string; tone: Tone }> = {
   stale: { label: 'Stale', tone: 'warning' }
 }
 
-const circuitLabels: Record<string, string> = { closed: 'Closed', open: 'Open', half_open: 'Half-open' }
+type CircuitStatus = { tone: Tone; header: string; health: string }
+
+const circuitStatus = new Map<string, CircuitStatus>([
+  ['closed', { tone: 'success', header: 'Scorer OK', health: 'Closed' }],
+  ['open', { tone: 'danger', header: 'Circuit open', health: 'Open' }],
+  ['half_open', { tone: 'warning', header: 'Scorer degraded', health: 'Half-open' }]
+])
+const unavailableCircuit: CircuitStatus = { tone: 'neutral', header: 'Scorer unavailable', health: 'Unavailable' }
 const harnessOptions = ['antigravity', 'claude', 'codex', 'cursor', 'hermes', 'kimi', 'openclaw',
   'opencode', 'pi', 'qoder', 'zcode'].map(value => ({ value, label: value }))
 const setupOptions = [{ value: 'suggest', label: 'Suggest hook setup' }, { value: 'off', label: 'Off' }]
 
 export function ScorerBadge({ circuit }: { circuit: string }) {
-  if (circuit === 'open') return <Badge tone="danger">Circuit open</Badge>
-  if (circuit === 'closed') return <Badge tone="success">Scorer OK</Badge>
-  return <Badge tone="warning">Scorer degraded</Badge>
+  const status = circuitStatus.get(circuit) ?? unavailableCircuit
+  return <Badge tone={status.tone}>{status.header}</Badge>
 }
 
 function describeSession(session: Session): string {
@@ -43,7 +49,7 @@ function SkillCard({ skill, disabled, onAction }: { skill: Skill; disabled: bool
         <Badge tone={status.tone}>{status.label}</Badge>
       </Row>
       {relevance !== null && <Progress label={`Relevance ${relevance}%`} value={relevance} />}
-      {skill.reason && <Text muted size="sm">{skill.reason}</Text>}
+      {skill.reason ? <Text muted size="sm">{skill.reason}</Text> : null}
       <Row gap="xs" wrap>
         <Button size="sm" icon="book" disabled={disabled} onPress={() => onAction(skill, 'preview', false)}>Preview</Button>
         <Button size="sm" variant="outline" disabled={disabled} onPress={() => onAction(skill, 'pin', !skill.pinned)}>
@@ -76,8 +82,8 @@ function SessionSummary({ session }: { session: Session }) {
         <Text size="sm" muted>Phase</Text>
         <Badge tone="accent">{standing}</Badge>
       </Row>
-      {counts.delivered !== null && <Text size="sm">
-        {`Delivered ${counts.delivered} · Recommended ${counts.recommended ?? '—'} · Load requested ${counts.load_requested ?? '—'} · Unknown ${counts.unknown ?? '—'} · Stale ${counts.stale ?? '—'}`}
+      {Object.values(counts).some(count => count !== null) && <Text size="sm">
+        {`Delivered ${counts.delivered ?? '-'} · Recommended ${counts.recommended ?? '-'} · Load requested ${counts.load_requested ?? '-'} · Unknown ${counts.unknown ?? '-'} · Stale ${counts.stale ?? '-'}`}
       </Text>}
       {saved !== null && <Text weight="medium">Session tokens saved: {saved}</Text>}
     </Stack>
@@ -87,13 +93,14 @@ function SessionSummary({ session }: { session: Session }) {
 function PreviewCard({ preview, close }: { preview: Preview; close: Press }) {
   const label = `Preview: ${preview.id}`
   const previewLimit = 16_384
-  return <Card title={label}>
+  return <Card>
     <Stack gap="sm">
-      <CodeView code={preview.content.slice(0, previewLimit)} label={label} language="markdown" maxHeight="md" wrap />
-      {preview.content.length > previewLimit && <Text size="sm" muted>Preview shortened. Open the Web UI to read the rest.</Text>}
-      <Row justify="end">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Heading level={3}>{label}</Heading>
         <IconButton icon="close" label="Close" tooltip="Close preview" onPress={close} />
       </Row>
+      <CodeView code={preview.content.slice(0, previewLimit)} label={label} language="markdown" maxHeight="md" wrap />
+      {preview.content.length > previewLimit && <Text size="sm" muted>Preview shortened. Open the Web UI to read the rest.</Text>}
     </Stack>
   </Card>
 }
@@ -107,7 +114,6 @@ type SessionView = {
   busy: boolean
   preview: Preview | null
   feedback: Feedback | null
-  actions: OrcaNode
   onPick: (key: string) => Promise<void>
   onAction: SkillAction
   onClose: Press
@@ -135,13 +141,11 @@ function SelectedSession({ view }: { view: SessionView }) {
 }
 
 export function SessionsView({ view }: { view: SessionView }) {
-  const { data, selected, refreshing, busy, actions, onPick } = view
+  const { data, selected, refreshing, busy, onPick } = view
   return <Stack gap="md">
     {data.sessions.length === 0
       ? <EmptyState icon="activity" title="No sessions in this worktree"
-          description="Run a prompt in Codex, Claude, Antigravity, or Cursor in this worktree. Tracked skills and token savings appear here automatically.">
-          {actions}
-        </EmptyState>
+          description="Run a prompt in Codex, Claude, Antigravity, or Cursor in this worktree. Tracked skills and token savings appear here automatically." />
       : <Stack gap="sm">
           <SessionPicker sessions={data.sessions} session={selected} disabled={refreshing || busy} onPick={onPick} />
           <SelectedSession view={view} />
@@ -163,25 +167,26 @@ function Stat({ label, children }: { label: string; children: OrcaNode }) {
 
 function IndexStats({ info }: { info: Dashboard['healthInfo'] }) {
   const { indexedSkills, issueCount, circuitBreaker, modelPin, p50Ms, p95Ms } = info
+  const status = circuitStatus.get(circuitBreaker) ?? unavailableCircuit
   return <Grid columns={2} minItemWidth="xs" gap="sm">
-    <Stat label="Indexed skills"><Text weight="medium">{indexedSkills ?? '—'}</Text></Stat>
+    <Stat label="Indexed skills"><Text weight="medium">{indexedSkills ?? '-'}</Text></Stat>
     <Stat label="Library issues"><IssueCount count={issueCount} /></Stat>
     <Stat label="Circuit breaker">
-      <Badge tone={circuitBreaker === 'closed' ? 'success' : 'warning'}>{circuitLabels[circuitBreaker] ?? 'Unavailable'}</Badge>
+      <Badge tone={status.tone}>{status.health}</Badge>
     </Stat>
-    <Stat label="Model pin">{modelPin ? <Code>{modelPin}</Code> : <Text>—</Text>}</Stat>
+    <Stat label="Model pin">{modelPin ? <Code>{modelPin}</Code> : <Text>Unavailable</Text>}</Stat>
     <LatencyStat p50={p50Ms} p95={p95Ms} />
   </Grid>
 }
 
 function IssueCount({ count }: { count: number | null }) {
   if (count !== null && count > 0) return <Badge tone="warning">{count}</Badge>
-  return <Text>{count ?? '—'}</Text>
+  return <Text>{count ?? '-'}</Text>
 }
 
 function LatencyStat({ p50, p95 }: { p50: number | null; p95: number | null }) {
   if (p50 === null && p95 === null) return null
-  return <Stat label="Latency (p50 / p95)"><Text>{p50 ?? '—'} / {p95 ?? '—'} ms</Text></Stat>
+  return <Stat label="Latency (p50 / p95)"><Text>{p50 ?? '-'} / {p95 ?? '-'} ms</Text></Stat>
 }
 
 function TokenTotals({ stats }: { stats: Dashboard['tokenStats'] }) {
@@ -213,10 +218,10 @@ export function HealthView({ data, diagnostics }: { data: Dashboard; diagnostics
   </Stack>
 }
 
-export function Diagnostics({ button, busy, report }: { button: OrcaNode; busy: boolean; report: Feedback | null }) {
+export function Diagnostics({ busy, report }: { busy: boolean; report: Feedback | null }) {
   return <Card title="Diagnostics">
     <Stack gap="sm">
-      {button}
+      {!busy && !report && <Text muted size="sm">Run doctor to check the local setup.</Text>}
       {busy && <Spinner label="Running doctor…" />}
       {report?.error && <FeedbackCallout feedback={report} title="Doctor failed" />}
       {report && !report.error && <CodeView code={report.text} label="Doctor report" maxHeight="md" wrap />}
