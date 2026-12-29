@@ -1,6 +1,5 @@
 use serde_json::{Value, json};
 use skill_issue_harness::{ORCA_PLUGIN_FILES, VSCODE_EXTENSION_FILES};
-use std::{path::Path, process::Command};
 
 type Error = Box<dyn std::error::Error>;
 type File = (&'static str, &'static [u8]);
@@ -120,26 +119,59 @@ fn editor_bundle_preserves_the_project_icon_bytes() -> Result<(), Error> {
 }
 
 #[test]
-fn companion_node_contracts_pass() -> Result<(), Error> {
+fn companion_fixture_preserves_the_same_session_summaries_across_projections() -> Result<(), Error>
+{
     // Arrange
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut runner = Command::new("node");
-    runner.current_dir(root).args([
-        "--experimental-vm-modules",
-        "--test",
-        "tests/companions/companion.test.mjs",
-        "tests/companions/orca.test.mjs",
-    ]);
+    let fixture: Value = serde_json::from_slice(include_bytes!("fixtures/producer-v1.json"))?;
 
     // Act
-    let output = runner.output()?;
+    let http = &fixture["http"];
+    let list = by_session_pk(&http["sessions"]["sessions"])?;
+    let snapshot = by_session_pk(&http["snapshot"]["sessions"])?;
 
     // Assert
-    assert!(
-        output.status.success(),
-        "Node stdout:\n{}\nNode stderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    assert_eq!(fixture["fixture_version"], 1);
+    assert_eq!(http["sessions"]["schema_version"], "1");
+    assert_eq!(http["snapshot"]["schema_version"], "1");
+    assert_eq!(list.len(), 2);
+    assert_eq!(list, snapshot);
+    Ok(())
+}
+
+fn by_session_pk(value: &Value) -> Result<Vec<&Value>, Error> {
+    let mut sessions: Vec<_> = value
+        .as_array()
+        .ok_or("Expected session summaries")?
+        .iter()
+        .collect();
+    sessions.sort_by(|left, right| {
+        left["session_pk"]
+            .as_str()
+            .cmp(&right["session_pk"].as_str())
+    });
+    Ok(sessions)
+}
+
+#[test]
+fn companion_fixture_preserves_doctor_contract_for_cli_http_and_completion() -> Result<(), Error> {
+    // Arrange
+    let fixture: Value = serde_json::from_slice(include_bytes!("fixtures/producer-v1.json"))?;
+
+    // Act
+    let http = &fixture["http"];
+    let cli = &fixture["cli"];
+    let mut report = http["doctor"].clone();
+    report
+        .as_object_mut()
+        .ok_or("Expected HTTP Doctor report")?
+        .remove("generated_at_ms");
+
+    // Assert
+    assert_eq!(report, cli["doctor"]);
+    assert_eq!(http["operation"]["result"], cli["ok"]);
+    assert_eq!(
+        http["operation"]["operation_id"],
+        http["accepted"]["operation_id"]
     );
     Ok(())
 }

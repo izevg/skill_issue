@@ -3,3 +3,5 @@
 /formal/lean/.lake
 /mutants.out
 /mutants.out.old
+
+node_modules/
