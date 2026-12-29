@@ -179,12 +179,13 @@ fn spawn_client(
 }
 
 fn handle(server: &Server, mut stream: TcpStream) -> io::Result<()> {
-    let timeout = Some(Duration::from_secs(3));
+    let read_timeout = Some(Duration::from_secs(3));
+    let write_timeout = Some(Duration::from_secs(8));
     // A browser can establish a connection before sending its first request.
     // On BSD sockets the connection can inherit the listener's nonblocking mode.
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)?;
+    stream.set_read_timeout(read_timeout)?;
+    stream.set_write_timeout(write_timeout)?;
     let request = match Request::read(&mut stream) {
         Ok(value) => value,
         Err(failure) => return Response::error(400, failure).send(&mut stream),

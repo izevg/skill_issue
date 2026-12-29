@@ -249,3 +249,46 @@ fn bootstrap_requires_origin_and_preserves_an_unconsumed_handoff() -> TestResult
     assert_eq!(correct_origin.status, 200);
     Ok(())
 }
+
+#[test]
+fn ipc_handoff_mints_browser_capability_and_ui_lookup_scores_offline() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    sandbox.skill()?;
+    sandbox.run(&["index", "refresh"])?;
+    let mut command = sandbox.command();
+    command.arg("ui");
+    let (dashboard, _, capability) = interactive(&sandbox, command)?;
+    let origin = format!("http://{}", dashboard.host);
+    let browser = dashboard.bootstrap(&capability, &origin)?.json()?["token"]
+        .as_str()
+        .ok_or("expected browser token")?
+        .to_owned();
+
+    // Act
+    let ipc_handoff = dashboard.post("/api/v1/auth/browser-handoff", 1, serde_json::json!({}))?;
+    let browser_denied = dashboard.complete(&format!(
+        "POST /api/v1/auth/browser-handoff HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {browser}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+        dashboard.host
+    ))?;
+    let lookup = dashboard.post(
+        "/api/v1/skills/lookup",
+        2,
+        serde_json::json!({"query": "PDF tables", "offline": true, "limit": 5}),
+    )?;
+
+    // Assert
+    let handoff_json = ipc_handoff.json()?;
+    let lookup_json = lookup.json()?;
+    assert_eq!(ipc_handoff.status, 200);
+    assert!(
+        handoff_json["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with(&format!("{origin}/#bootstrap=")))
+    );
+    assert_eq!(browser_denied.status, 403);
+    assert_eq!(lookup.status, 200);
+    assert_eq!(lookup_json["count"], 1);
+    assert_eq!(lookup_json["results"][0]["skill_id"], "pdf-extract");
+    Ok(())
+}

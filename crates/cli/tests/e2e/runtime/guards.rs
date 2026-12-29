@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::support::{Sandbox, TestResult, json_response, loopback_response};
+use crate::support::{Sandbox, TestResult, json_response, loopback_response, run_input};
 
 #[test]
 fn unsupported_mcp_flag_and_unknown_hook_harness_are_usage_errors() -> TestResult {
@@ -201,5 +201,67 @@ fn lookup_defaults_to_ten_matching_skills() -> TestResult {
     assert_eq!(result.status.code(), Some(0));
     assert_eq!(report["count"], 10);
     assert_eq!(report["results"].as_array().map(Vec::len), Some(10));
+    Ok(())
+}
+
+#[test]
+fn live_codex_hook_creates_session_scores_prompt_and_emits_recommendation() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    sandbox.skill()?;
+    sandbox.run(&["index", "refresh"])?;
+    let (url, server) = loopback_response(
+        "200 OK",
+        br#"{"answers":{"s0":{"type":"noul","noul":0.95}}}"#,
+    )?;
+    let cwd = sandbox.project().to_string_lossy().into_owned();
+    let start_payload = json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "codex-live-1",
+        "cwd": cwd,
+        "source": "startup"
+    })
+    .to_string();
+    let prompt_payload = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "codex-live-1",
+        "cwd": sandbox.project().to_string_lossy(),
+        "prompt": "Extract PDF tables into CSV format",
+        "turn_id": "turn-1"
+    })
+    .to_string();
+
+    // Act
+    let mut start_cmd = sandbox.command();
+    start_cmd
+        .env("SYSTEMONE_MODEL_URL", &url)
+        .args(["hook", "codex"]);
+    let start_out = run_input(start_cmd, start_payload.as_bytes())?;
+
+    let mut prompt_cmd = sandbox.command();
+    prompt_cmd
+        .env("SYSTEMONE_MODEL_URL", &url)
+        .args(["hook", "codex"]);
+    let prompt_out = run_input(prompt_cmd, prompt_payload.as_bytes())?;
+    let request = server.join().map_err(|_| "scorer fixture failed")??;
+    let status_out = sandbox.run(&["session", "status", "--json"])?;
+    let hook_reply = json_response(&prompt_out)?;
+    let status_json = json_response(&status_out)?;
+
+    // Assert
+    assert_eq!(start_out.status.code(), Some(0));
+    assert_eq!(prompt_out.status.code(), Some(0));
+    assert_eq!(request, "POST /api/v1/decisions HTTP/1.1\r\n");
+    assert!(
+        hook_reply["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .is_some_and(|text| text.contains("pdf-extract"))
+    );
+    assert_eq!(status_json["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(status_json["sessions"][0]["harness_id"], "codex");
+    assert_eq!(
+        status_json["sessions"][0]["host_session_id"],
+        "codex-live-1"
+    );
     Ok(())
 }

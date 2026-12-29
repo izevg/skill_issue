@@ -66,12 +66,51 @@ impl Scanner<'_> {
             skills.push(self.skill(dir, rel, root_id)?);
             return Ok(true);
         }
-        let (found_skill, has_resource_dir) =
-            self.scan_children(rel, &names, root_id, skills, issues)?;
+        let scoped = self.scoped_global_names(rel, root_id, &names);
+        let (found_skill, has_resource_dir) = self.scan_children(
+            rel,
+            scoped.as_deref().unwrap_or(&names),
+            root_id,
+            skills,
+            issues,
+        )?;
         if !rel.is_empty() && !found_skill && has_resource_dir {
             issues.push(missing_skill_issue(root_id, rel));
         }
         Ok(found_skill)
+    }
+
+    fn scoped_global_names(
+        &self,
+        rel: &str,
+        root_id: &str,
+        names: &[String],
+    ) -> Option<Vec<String>> {
+        if !rel.is_empty() || root_id != "global" || !names.iter().any(|name| name == "skills") {
+            return None;
+        }
+        let skills_dir = walk::resolve(self.anchor.duplicate().ok()?, "skills").ok()?;
+        if !skills_dir.node.is_dir {
+            return None;
+        }
+        let kept = names
+            .iter()
+            .filter(|name| name.as_str() == "skills" || self.is_direct_skill_dir(name))
+            .cloned()
+            .collect();
+        Some(kept)
+    }
+
+    fn is_direct_skill_dir(&self, name: &str) -> bool {
+        let Ok(dup) = self.anchor.duplicate() else {
+            return false;
+        };
+        let Ok(entry) = walk::resolve(dup, name) else {
+            return false;
+        };
+        entry.node.is_dir
+            && walk::list(&entry.node)
+                .is_ok_and(|items| items.iter().any(|item| item == "SKILL.md"))
     }
 
     fn scan_children(

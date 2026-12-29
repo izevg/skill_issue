@@ -1,5 +1,6 @@
 mod controls;
 mod feed;
+mod probe;
 mod reads;
 
 use std::{io, net::TcpStream};
@@ -19,7 +20,9 @@ pub(super) fn handle(server: &Server, request: Request, mut stream: TcpStream) -
     }
     let result = match request.method.as_str() {
         "GET" => reads::read(server, &request),
-        "POST" => controls::submit(server, &request),
+        "POST" => {
+            probe::handle(server, &request).unwrap_or_else(|| controls::submit(server, &request))
+        }
         _ => Ok(Response::problem(
             405,
             "METHOD_NOT_ALLOWED",

@@ -80,6 +80,29 @@ impl Credentials {
         .into()
     }
 
+    pub fn authorizes_ipc(&self, authorization: Option<&str>) -> bool {
+        let Some(value) = authorization.and_then(|header| header.strip_prefix("Bearer ")) else {
+            return false;
+        };
+        value.as_bytes().ct_eq(self.ipc.as_bytes()).into()
+    }
+
+    pub fn mint_handoff(&self, origin: &str) -> Result<Handoff, Failure> {
+        let capability = token()?;
+        let mut state = self
+            .bootstrap
+            .lock()
+            .map_err(|_| Failure::unavailable("Bootstrap unavailable"))?;
+        *state = Some(Bootstrap {
+            value: capability.clone(),
+            expires: Instant::now() + Duration::from_secs(60),
+        });
+        Ok(Handoff {
+            url: format!("{origin}/#bootstrap={capability}"),
+            capability,
+        })
+    }
+
     pub fn exchange(&self, request: &Request) -> Response {
         if request.method != "POST" {
             return Response::problem(405, "METHOD_NOT_ALLOWED", "Bootstrap requires POST");

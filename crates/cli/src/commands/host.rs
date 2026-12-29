@@ -1,21 +1,25 @@
 use std::{
-    env,
+    env, fs,
     io::{self, Read},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::json;
 use skill_issue_application::{
-    ports::ConfigPort,
-    push::{LifecycleDeps, ToolObserveDeps},
+    ports::{ClockPort, ConfigPort, LibraryFsPort},
+    push::{LifecycleDeps, LifecycleEvent, ToolObserveDeps, handle_lifecycle_event},
     update::{UpdateDeps, run_update},
 };
-use skill_issue_domain::update::UpdateInvocationMode;
+use skill_issue_domain::{
+    session::{HostIdentity, ScopeKey, SessionKey, SessionRef},
+    update::UpdateInvocationMode,
+};
 use skill_issue_harness::{
-    HarnessAdapter, HarnessId, SkillEvent, adapter_for,
+    HarnessAdapter, HarnessId, SessionHint, SkillEvent, adapter_for,
     mcp::{McpContext, McpDeps, McpOptions, McpServeError, serve},
-    protocol::{HookDeps, run_hook},
+    protocol::{HookBinding, HookDeps, HookEventEvidence, run_hook},
 };
 
 use crate::{
@@ -113,7 +117,10 @@ pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
             update: None,
         },
     };
-    let response = run_hook(adapter.as_ref(), &payload, &deps, |_| None);
+    let parsed_event = adapter.parse_event(&payload).ok();
+    let response = run_hook(adapter.as_ref(), &payload, &deps, |hint| {
+        resolve_hook_evidence(&runtime, &deps.lifecycle, parsed_event.as_ref(), hint)
+    });
     if write(io::stdout().lock(), &response.stdout).is_err() {
         diagnostic("skill-issue: could not write hook response");
     }
@@ -121,6 +128,203 @@ pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
         diagnostic("skill-issue: could not write hook diagnostic");
     }
     Ok(())
+}
+
+fn resolve_hook_evidence(
+    runtime: &Runtime,
+    lifecycle: &LifecycleDeps<'_>,
+    event: Option<&SkillEvent>,
+    hint: &SessionHint,
+) -> Option<HookEventEvidence> {
+    let (host_id, key, scope) = build_hook_scope(hint)?;
+    let sessions = runtime.store.list_sessions().ok()?;
+    let existing = sessions
+        .iter()
+        .find(|item| item.key == key && item.scope == scope)
+        .cloned();
+    let parent = resolve_parent(
+        &sessions,
+        &key,
+        &scope,
+        host_id,
+        hint.child_id_opt.as_deref(),
+    );
+    let now_ms = i64::try_from(runtime.clock.now_ms()).ok()?;
+    let (event_id, host_turn_id) = hook_event_identity(runtime, event, now_ms);
+    let session = existing.unwrap_or_else(|| {
+        let fresh = SessionRef {
+            key,
+            scope,
+            generation: 1,
+        };
+        if should_autostart(event) {
+            autostart_session(lifecycle, &fresh, parent.as_ref(), &event_id, now_ms);
+        }
+        fresh
+    });
+    let binding = HookBinding::from_verified_launcher(
+        session,
+        host_id.to_owned(),
+        hint.child_id_opt.clone(),
+    )?;
+    Some(HookEventEvidence {
+        binding,
+        parent,
+        event_id,
+        host_turn_id,
+        event_ts_ms: now_ms,
+    })
+}
+
+fn build_hook_scope(hint: &SessionHint) -> Option<(&str, SessionKey, ScopeKey)> {
+    let host_id = hint.host_session_id.as_deref()?.trim();
+    if host_id.is_empty() {
+        return None;
+    }
+    let workspace = hint
+        .cwd
+        .as_deref()
+        .or_else(|| hint.roots.first().map(String::as_str))?;
+    let (project_root, worktree_id) = resolve_git_scope(Path::new(workspace))?;
+    let host = match hint.child_id_opt.as_deref() {
+        Some(child) if !child.trim().is_empty() => HookBinding::child_identity(host_id, child),
+        _ => HostIdentity::Root(host_id.to_owned()),
+    };
+    let key = SessionKey {
+        harness: hint.harness_id.into(),
+        host,
+    };
+    Some((host_id, key, ScopeKey::new(project_root, worktree_id)))
+}
+
+fn should_autostart(event: Option<&SkillEvent>) -> bool {
+    matches!(
+        event,
+        Some(
+            SkillEvent::PromptSubmit { .. }
+                | SkillEvent::ToolObserved { .. }
+                | SkillEvent::Compact { .. }
+        )
+    )
+}
+
+fn autostart_session(
+    lifecycle: &LifecycleDeps<'_>,
+    session: &SessionRef,
+    parent: Option<&SessionRef>,
+    event_id: &str,
+    now_ms: i64,
+) {
+    let start_ts = now_ms.saturating_sub(1);
+    let lifecycle_event = match parent {
+        Some(parent_ref) => LifecycleEvent::ForkSession {
+            parent: parent_ref.clone(),
+            child: session.clone(),
+            event_ts_ms: start_ts,
+        },
+        None => LifecycleEvent::SessionStart {
+            session: session.clone(),
+            source_id: format!("autostart:{event_id}"),
+            event_ts_ms: start_ts,
+        },
+    };
+    if let Err(error) = handle_lifecycle_event(lifecycle, lifecycle_event) {
+        diagnostic(&format!("skill-issue: hook session init failed: {error}"));
+    }
+}
+
+fn resolve_parent(
+    sessions: &[SessionRef],
+    child_key: &SessionKey,
+    scope: &ScopeKey,
+    host_id: &str,
+    child_id: Option<&str>,
+) -> Option<SessionRef> {
+    child_id?;
+    let parent_key = SessionKey {
+        harness: child_key.harness.clone(),
+        host: HostIdentity::Root(host_id.to_owned()),
+    };
+    sessions
+        .iter()
+        .find(|item| item.key == parent_key && &item.scope == scope)
+        .cloned()
+}
+
+fn hook_event_identity(
+    runtime: &Runtime,
+    event: Option<&SkillEvent>,
+    now_ms: i64,
+) -> (String, Option<String>) {
+    match event {
+        Some(SkillEvent::PromptSubmit {
+            prompt,
+            prompt_id,
+            turn_id,
+            ..
+        }) => {
+            let id = prompt_id.clone().unwrap_or_else(|| {
+                let digest = runtime.fs.sha256_hex(prompt.as_bytes());
+                let short = &digest[..digest.len().min(12)];
+                format!(
+                    "prompt:{}:{short}:{now_ms}",
+                    turn_id.as_deref().unwrap_or("0")
+                )
+            });
+            (id, turn_id.clone())
+        }
+        Some(SkillEvent::ToolObserved {
+            tool_id, tool_name, ..
+        }) => (
+            tool_id
+                .clone()
+                .unwrap_or_else(|| format!("tool:{tool_name}:{now_ms}")),
+            None,
+        ),
+        _ => (format!("lifecycle:{now_ms}"), None),
+    }
+}
+
+fn resolve_git_scope(path: &Path) -> Option<(String, String)> {
+    let canonical = dunce::canonicalize(path).ok()?;
+    for ancestor in canonical.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        let worktree = ancestor.to_str()?.to_owned();
+        if meta.is_dir() {
+            return Some((worktree.clone(), worktree));
+        }
+        if meta.is_file() {
+            let project =
+                resolve_worktree_project(&dot_git, ancestor).unwrap_or_else(|| worktree.clone());
+            return Some((project, worktree));
+        }
+    }
+    let dir = canonical.to_str()?.to_owned();
+    Some((dir.clone(), dir))
+}
+
+fn resolve_worktree_project(dot_git: &Path, worktree_root: &Path) -> Option<String> {
+    let text = fs::read_to_string(dot_git).ok()?;
+    let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let gitdir = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        worktree_root.join(raw)
+    };
+    let gitdir = dunce::canonicalize(gitdir).ok()?;
+    let common_git = fs::read_to_string(gitdir.join("commondir"))
+        .ok()
+        .and_then(|rel| dunce::canonicalize(gitdir.join(rel.trim())).ok())
+        .or_else(|| {
+            gitdir
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        })?;
+    common_git.parent()?.to_str().map(str::to_owned)
 }
 
 pub(crate) fn mcp() -> Result<(), Failure> {
