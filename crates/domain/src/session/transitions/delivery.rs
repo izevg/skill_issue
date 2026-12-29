@@ -52,18 +52,17 @@ fn payload_matches_slot(slot: &PendingSlot, payload: &TerminalPayload) -> bool {
     }
 }
 
-fn native_witness_matches_slot(
-    slot: &PendingSlot,
-    key: &SkillKey,
-    witness: Option<&VerifiedNativeReadWitness>,
-) -> bool {
+fn native_witness_matches_slot(slot: &PendingSlot, report: &TerminalReport<'_>) -> bool {
     if slot.channel != DeliveryChannel::Native {
         return true;
     }
-    witness.is_some_and(|w| {
+    let TerminalPayload::FullSuccess { receipt_ts_ms, .. } = &report.payload else {
+        return false;
+    };
+    report.native_witness.is_some_and(|w| {
         w.origin() == NativeOrigin::PendingLoad
             && slot.tool_id.as_deref() == Some(w.tool_id())
-            && w.catalog_version() == key.version_hash
+            && w.matches_receipt(report.target, report.key, *receipt_ts_ms)
             && w.utf8_bytes() == slot.expected_bytes
             && w.digest() == slot.expected_digest
     })
@@ -144,8 +143,8 @@ fn terminal_checks_pass(
     term_class: TerminalClass,
     origin_open: bool,
 ) -> bool {
-    let witness_ok = term_class != TerminalClass::FullSuccess
-        || native_witness_matches_slot(slot, rep.key, rep.native_witness);
+    let witness_ok =
+        term_class != TerminalClass::FullSuccess || native_witness_matches_slot(slot, rep);
     entry.generation == rep.target.generation
         && entry.key == *rep.key
         && slot_matches_report(slot, rep)
@@ -200,6 +199,10 @@ impl SessionRegistry {
         }
         let inv = slot.invocation_id;
         let mut record = BindingRecord::fresh(key.clone(), target.generation);
+        if let Some(previous) = session.bindings.get(&key.slot_id()) {
+            record.applied_seq_floor = previous.applied_seq_floor;
+            record.score = previous.score;
+        }
         record.status = BindingStatus::LoadPending(slot);
         session.bindings.insert(key.slot_id(), record);
         if let Some(nk) = native_key {
@@ -229,6 +232,7 @@ impl SessionRegistry {
         };
         if !self.can_admit(rep.target, &receipt, event_ts_ms)
             || !catalog_available_for(&self.catalog, rep.key)
+            || !self.native_terminal_evidence_current(&rep, event_ts_ms)
         {
             return TransitionOutcome::NoOp;
         }
@@ -246,7 +250,7 @@ impl SessionRegistry {
         let origin_open = native_key.as_ref().is_none_or(|nk| {
             self.pending_native_origins
                 .get(nk)
-                .is_some_and(|o| o.terminal.is_none())
+                .is_some_and(|o| o.terminal.is_none() && o.invocation_id == rep.invocation_id)
         });
         if !terminal_checks_pass(entry, slot, &rep, term_class, origin_open) {
             return TransitionOutcome::NoOp;
@@ -259,6 +263,33 @@ impl SessionRegistry {
         }
         self.record_receipt(&rep.target.key, receipt, event_ts_ms);
         TransitionOutcome::Applied
+    }
+
+    fn native_terminal_evidence_current(&self, rep: &TerminalReport<'_>, event_ts_ms: i64) -> bool {
+        let TerminalPayload::FullSuccess { receipt_ts_ms, .. } = rep.payload else {
+            return true;
+        };
+        rep.channel != DeliveryChannel::Native
+            || rep.native_witness.is_some_and(|w| {
+                self.native_receipt_current(rep.target, rep.key, w, receipt_ts_ms, event_ts_ms)
+            })
+    }
+
+    fn native_receipt_current(
+        &self,
+        target: &SessionRef,
+        key: &SkillKey,
+        witness: &VerifiedNativeReadWitness,
+        receipt_ts_ms: i64,
+        event_ts_ms: i64,
+    ) -> bool {
+        witness.matches_receipt(target, key, receipt_ts_ms)
+            && receipt_ts_ms <= event_ts_ms
+            && self
+                .sessions
+                .get(&target.key)
+                .is_some_and(|s| receipt_ts_ms > s.watermark_ms)
+            && catalog_matches_witness(&self.catalog, key, witness)
     }
 
     /// Commits an unsolicited native full read gated by a proof-carrying witness (`THM-RG-02`).
@@ -280,10 +311,9 @@ impl SessionRegistry {
             tool_id: witness.tool_id().to_string(),
         };
         let eligible = witness.origin() == NativeOrigin::Unsolicited
-            && receipt_ts_ms >= 0
             && !self.pending_native_origins.contains_key(&origin_key)
             && self.can_admit(target, &receipt, event_ts_ms)
-            && catalog_matches_witness(&self.catalog, key, witness);
+            && self.native_receipt_current(target, key, witness, receipt_ts_ms, event_ts_ms);
         if !eligible {
             return TransitionOutcome::NoOp;
         }
@@ -299,11 +329,13 @@ impl SessionRegistry {
         if already {
             return TransitionOutcome::NoOp;
         }
-        let mut entry = BindingRecord::fresh(key.clone(), target.generation);
+        let entry = session
+            .bindings
+            .entry(key.slot_id())
+            .or_insert_with(|| BindingRecord::fresh(key.clone(), target.generation));
         entry.status = BindingStatus::Delivered;
         entry.delivered_via = Some(DeliveryChannel::Native);
         entry.delivered_at_ms = Some(receipt_ts_ms);
-        session.bindings.insert(key.slot_id(), entry);
         self.record_receipt(&target.key, receipt, event_ts_ms);
         TransitionOutcome::Applied
     }

@@ -1,6 +1,26 @@
 //! Strict `SKILL.md` YAML frontmatter parser, validator, and surgical span repair.
 
-use std::collections::BTreeSet;
+mod yaml;
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+pub use yaml::YamlValue;
+
+/// Typed top-level mapping from a YAML parser.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedFrontmatter {
+    /// Metadata entries with unique string keys.
+    pub fields: BTreeMap<String, YamlValue>,
+}
+
+type ParseError = (SkillIssueCode, &'static str);
+
+const INVALID_YAML: ParseError = (
+    SkillIssueCode::InvalidFrontmatter,
+    "invalid or unsupported YAML frontmatter",
+);
+const DUPLICATE_KEY: ParseError = (SkillIssueCode::DuplicateKey, "duplicate frontmatter key");
 
 /// Recommended maximum description length in Unicode scalar values.
 pub const MAX_DESCRIPTION_CHARS: usize = 600;
@@ -114,39 +134,43 @@ pub fn is_valid_skill_id(id: &str) -> bool {
         })
 }
 
-fn parse_scalar(value: &str) -> Result<String, &'static str> {
-    let t = value.trim();
-    if t.starts_with('[') || t.starts_with('{') {
-        return Err("expected string scalar, found collection");
+fn string_field(value: &YamlValue) -> Result<String, SkillIssueCode> {
+    match value {
+        YamlValue::Str(text) => Ok(text.clone()),
+        _ => Err(SkillIssueCode::InvalidFrontmatter),
     }
-    if let Some(rest) = t.strip_prefix('"') {
-        return rest
-            .strip_suffix('"')
-            .map(str::to_string)
-            .ok_or("unclosed double quote in frontmatter");
-    }
-    if let Some(rest) = t.strip_prefix('\'') {
-        return rest
-            .strip_suffix('\'')
-            .map(str::to_string)
-            .ok_or("unclosed single quote in frontmatter");
-    }
-    Ok(t.to_string())
 }
 
-fn parse_inline_list(value: &str) -> Result<Vec<String>, &'static str> {
-    let t = value.trim();
-    let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Err("expected sequence for list field");
+fn string_list(value: &YamlValue) -> Result<Vec<String>, SkillIssueCode> {
+    let YamlValue::Seq(items) = value else {
+        return Err(SkillIssueCode::InvalidFrontmatter);
     };
-    let mut out = Vec::new();
-    for raw in inner.split(',') {
-        let item = raw.trim();
-        if !item.is_empty() {
-            out.push(parse_scalar(item)?);
-        }
-    }
-    Ok(out)
+    items.iter().map(string_field).collect()
+}
+
+/// Validates known metadata fields from the domain subset or a full YAML parser.
+pub fn validate_parsed_frontmatter(
+    parsed: &ParsedFrontmatter,
+) -> Result<SkillFrontmatter, SkillIssueCode> {
+    let field = |key| parsed.fields.get(key).map(string_field).transpose();
+    let list = |key| {
+        parsed
+            .fields
+            .get(key)
+            .map_or_else(|| Ok(Vec::new()), string_list)
+    };
+    let mut conflicts_with = list("conflicts_with")?;
+    conflicts_with.extend(list("conflicts")?);
+    Ok(SkillFrontmatter {
+        id: field("id")?,
+        name: field("name")?,
+        description: field("description")?,
+        version: field("version")?,
+        keywords: list("keywords")?,
+        tags: list("tags")?,
+        requires: list("requires")?,
+        conflicts_with,
+    })
 }
 
 struct FrontmatterSpan<'a> {
@@ -161,14 +185,19 @@ fn split_frontmatter(raw: &str) -> Option<FrontmatterSpan<'_>> {
         .strip_prefix("---\r\n")
         .map(|rest| (rest, "\r\n"))
         .or_else(|| raw.strip_prefix("---\n").map(|rest| (rest, "\n")))?;
-    let mut offset = 0_usize;
+    let mut offset = 0;
+    let mut mixed_nl = false;
     for chunk in after_open.split_inclusive('\n') {
-        let stripped = chunk.trim_end_matches(['\r', '\n']);
-        if stripped == "---" || stripped == "..." {
-            let fm_text = &after_open[..offset];
-            let mixed_nl = fm_text.contains("\r\n") && fm_text.replace("\r\n", "").contains('\n');
+        if chunk.ends_with('\n') {
+            mixed_nl |= chunk.ends_with("\r\n") != (nl == "\r\n");
+        }
+        let line = chunk
+            .strip_suffix("\r\n")
+            .or_else(|| chunk.strip_suffix('\n'))
+            .unwrap_or(chunk);
+        if line == "---" || line == "..." {
             return Some(FrontmatterSpan {
-                fm_text,
+                fm_text: &after_open[..offset],
                 close_and_body: &after_open[offset..],
                 nl,
                 mixed_nl,
@@ -176,120 +205,73 @@ fn split_frontmatter(raw: &str) -> Option<FrontmatterSpan<'_>> {
         }
         offset += chunk.len();
     }
-    let tail = &after_open[offset..];
-    (tail == "---" || tail == "...").then_some(FrontmatterSpan {
-        fm_text: &after_open[..offset],
-        close_and_body: tail,
-        nl,
-        mixed_nl: false,
-    })
-}
-
-fn apply_list_field(fm: &mut SkillFrontmatter, key: &str, items: Vec<String>) {
-    match key {
-        "keywords" => fm.keywords = items,
-        "tags" => fm.tags = items,
-        "requires" => fm.requires = items,
-        "conflicts_with" => fm.conflicts_with = items,
-        _ => {}
-    }
-}
-
-fn apply_scalar_field(fm: &mut SkillFrontmatter, key: &str, val: &str) -> Result<(), &'static str> {
-    let scalar = parse_scalar(val)?;
-    let opt = (!scalar.is_empty()).then_some(scalar);
-    match key {
-        "id" => fm.id = opt,
-        "name" => fm.name = opt,
-        "description" => fm.description = opt,
-        "version" => fm.version = opt,
-        _ => {}
-    }
-    Ok(())
-}
-
-fn push_list_item(fm: &mut SkillFrontmatter, active: Option<&str>, item: String) {
-    match active {
-        Some("keywords") => fm.keywords.push(item),
-        Some("tags") => fm.tags.push(item),
-        Some("requires") => fm.requires.push(item),
-        Some("conflicts_with") => fm.conflicts_with.push(item),
-        _ => {}
-    }
-}
-
-fn parse_kv_line(
-    line: &str,
-    fm: &mut SkillFrontmatter,
-    seen_keys: &mut BTreeSet<String>,
-) -> Result<Option<String>, (SkillIssueCode, &'static str)> {
-    let Some((k, v)) = line.split_once(':') else {
-        return Err((SkillIssueCode::InvalidFrontmatter, "line missing colon"));
-    };
-    let (key, val) = (k.trim(), v.trim());
-    if key.is_empty() || !seen_keys.insert(key.to_string()) {
-        return Err((SkillIssueCode::DuplicateKey, "duplicate or empty key"));
-    }
-    let is_list = matches!(key, "keywords" | "tags" | "requires" | "conflicts_with");
-    if is_list {
-        if val.is_empty() {
-            return Ok(Some(key.to_string()));
-        }
-        let items = parse_inline_list(val).map_err(|m| (SkillIssueCode::InvalidFrontmatter, m))?;
-        apply_list_field(fm, key, items);
-        return Ok(None);
-    }
-    apply_scalar_field(fm, key, val).map_err(|m| (SkillIssueCode::InvalidFrontmatter, m))?;
-    Ok(None)
-}
-
-fn parse_fm_fields(fm_text: &str) -> Result<SkillFrontmatter, (SkillIssueCode, &'static str)> {
-    let mut fm = SkillFrontmatter::default();
-    let mut seen_keys = BTreeSet::new();
-    let mut active_list: Option<String> = None;
-    for raw_line in fm_text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(item) = trimmed.strip_prefix("- ") {
-            if active_list.is_none() {
-                return Err((SkillIssueCode::InvalidFrontmatter, "unexpected list item"));
-            }
-            let val = parse_scalar(item).map_err(|m| (SkillIssueCode::InvalidFrontmatter, m))?;
-            if !val.is_empty() {
-                push_list_item(&mut fm, active_list.as_deref(), val);
-            }
-            continue;
-        }
-        active_list = parse_kv_line(trimmed, &mut fm, &mut seen_keys)?;
-    }
-    Ok(fm)
+    None
 }
 
 fn yaml_quote(value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut escaped = String::new();
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            ch if ch.is_control() => escaped.push_str(&format!("\\U{:08X}", u32::from(ch))),
+            ch => escaped.push(ch),
+        }
+    }
     format!("\"{escaped}\"")
 }
 
-/// Surgically appends only missing `name`/`description` lines before the closing delimiter,
-/// preserving existing `id`, custom fields, comments, body bytes, and line terminators.
-fn surgical_repair(span: &FrontmatterSpan<'_>, fm: &SkillFrontmatter, dir_slug: &str) -> String {
-    let mut additions = String::new();
-    if fm.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
-        additions.push_str(&format!("name: {}{}", yaml_quote(dir_slug), span.nl));
+type ValueSpans = BTreeMap<String, Range<usize>>;
+
+fn surgical_repair(
+    span: &FrontmatterSpan<'_>,
+    fm: &SkillFrontmatter,
+    dir_slug: &str,
+    spans: &ValueSpans,
+) -> String {
+    let mut frontmatter = span.fm_text.to_string();
+    let mut replacements = Vec::new();
+    for (key, old, replacement) in [
+        ("name", fm.name.as_deref(), yaml_quote(dir_slug)),
+        ("description", fm.description.as_deref(), yaml_quote("")),
+    ] {
+        if old.is_none_or(|text| text.trim().is_empty()) {
+            if let Some(range) = spans.get(key) {
+                replacements.push((range.clone(), replacement));
+            } else {
+                frontmatter.push_str(&format!("{key}: {replacement}{}", span.nl));
+            }
+        }
     }
-    if fm
-        .description
-        .as_deref()
-        .is_none_or(|d| d.trim().is_empty())
-    {
-        additions.push_str(&format!("description: \"\"{}", span.nl));
+    replacements.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+    for (range, value) in replacements {
+        frontmatter.replace_range(range, &value);
     }
-    format!(
-        "---{}{}{}{}",
-        span.nl, span.fm_text, additions, span.close_and_body
-    )
+    format!("---{}{frontmatter}{}", span.nl, span.close_and_body)
+}
+
+fn check_repair(repair: &str) -> Result<(), ParseError> {
+    let span = split_frontmatter(repair)
+        .filter(|span| !span.mixed_nl)
+        .ok_or(INVALID_YAML)?;
+    let (parsed, _) = yaml::parse(span.fm_text)?;
+    validate_parsed_frontmatter(&parsed)
+        .map_err(|code| (code, "proposed repair has an invalid field type"))?;
+    Ok(())
+}
+
+fn offer_repair(report: &mut SkillValidationReport, repair: String) {
+    match check_repair(&repair) {
+        Ok(()) => report.proposed_repair = Some(repair),
+        Err((code, message)) => push_diag(
+            &mut report.diagnostics,
+            code,
+            SkillIssueSeverity::Warning,
+            message,
+        ),
+    }
 }
 
 fn validate_fields(
@@ -357,7 +339,6 @@ fn error_report(
     code: SkillIssueCode,
     msg: &str,
     manual: bool,
-    repair: Option<String>,
 ) -> SkillValidationReport {
     SkillValidationReport {
         frontmatter: None,
@@ -367,26 +348,35 @@ fn error_report(
             severity: SkillIssueSeverity::Error,
             message: msg.to_string(),
         }],
-        proposed_repair: repair,
+        proposed_repair: None,
         manual_resolution_required: manual,
         recommendable: false,
     }
 }
 
+fn missing_frontmatter(raw: &str, dir_slug: &str) -> SkillValidationReport {
+    let nl = raw
+        .find('\n')
+        .filter(|&i| raw[..i].ends_with('\r'))
+        .map_or("\n", |_| "\r\n");
+    let repair = format!(
+        "---{nl}name: {}{nl}description: \"\"{nl}---{nl}{raw}",
+        yaml_quote(dir_slug)
+    );
+    let mut report = error_report(
+        dir_slug,
+        SkillIssueCode::InvalidFrontmatter,
+        "missing or unterminated YAML frontmatter delimiters",
+        false,
+    );
+    offer_repair(&mut report, repair);
+    report
+}
+
 /// Strictly parses and validates `SKILL.md` contents without mutating any files.
 pub fn parse_and_validate_skill_md(raw: &str, dir_slug: &str) -> SkillValidationReport {
     let Some(span) = split_frontmatter(raw) else {
-        let repair = format!(
-            "---\nname: {}\ndescription: \"\"\n---\n{raw}",
-            yaml_quote(dir_slug)
-        );
-        return error_report(
-            dir_slug,
-            SkillIssueCode::InvalidFrontmatter,
-            "missing or unterminated YAML frontmatter delimiters",
-            false,
-            Some(repair),
-        );
+        return missing_frontmatter(raw, dir_slug);
     };
     if span.mixed_nl {
         return error_report(
@@ -394,12 +384,17 @@ pub fn parse_and_validate_skill_md(raw: &str, dir_slug: &str) -> SkillValidation
             SkillIssueCode::MixedLineEndings,
             "frontmatter mixes LF and CRLF line endings; manual resolution required",
             true,
-            None,
         );
     }
-    let fm = match parse_fm_fields(span.fm_text) {
+    let (parsed, spans) = match yaml::parse(span.fm_text) {
         Ok(parsed) => parsed,
-        Err((code, msg)) => return error_report(dir_slug, code, msg, false, None),
+        Err((code, msg)) => return error_report(dir_slug, code, msg, false),
+    };
+    let fm = match validate_parsed_frontmatter(&parsed) {
+        Ok(fields) => fields,
+        Err(code) => {
+            return error_report(dir_slug, code, "invalid type for skill field", false);
+        }
     };
     let resolved_id = fm.id.as_deref().unwrap_or(dir_slug).to_string();
     let mut diagnostics = Vec::new();
@@ -408,13 +403,20 @@ pub fn parse_and_validate_skill_md(raw: &str, dir_slug: &str) -> SkillValidation
     let has_error = diagnostics
         .iter()
         .any(|d| d.severity == SkillIssueSeverity::Error);
-    let proposed_repair = needs_repair.then(|| surgical_repair(&span, &fm, dir_slug));
-    SkillValidationReport {
-        frontmatter: Some(fm),
+    let mut report = SkillValidationReport {
+        frontmatter: None,
         resolved_id,
         diagnostics,
-        proposed_repair,
+        proposed_repair: None,
         manual_resolution_required: false,
         recommendable: !has_error && desc_present,
+    };
+    if needs_repair {
+        let repair = surgical_repair(&span, &fm, dir_slug, &spans);
+        if repair != raw {
+            offer_repair(&mut report, repair);
+        }
     }
+    report.frontmatter = Some(fm);
+    report
 }

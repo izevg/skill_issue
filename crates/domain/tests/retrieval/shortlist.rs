@@ -1,6 +1,7 @@
+use skill_issue_domain::DomainError;
 use skill_issue_domain::retrieval::{
-    ShortlistCandidate, ShortlistOutcome, Stage1Mode, baseline_keyword_rank, build_fts_terms,
-    select_shortlist, tokenize_query,
+    LexicalEvidence, ShortlistCandidate, ShortlistOutcome, Stage1Mode, baseline_keyword_rank,
+    build_fts_terms, normalize_lexical_scores, select_shortlist, tokenize_query,
 };
 
 fn item(scope: &str, id: &str, lex_bps: u16) -> ShortlistCandidate {
@@ -11,6 +12,7 @@ fn item(scope: &str, id: &str, lex_bps: u16) -> ShortlistCandidate {
         description: "desc".to_string(),
         keywords: vec!["sql".to_string()],
         lex_score_bps: lex_bps,
+        has_raw_positive_hit: lex_bps > 0,
     }
 }
 
@@ -98,4 +100,73 @@ fn isolated_baseline_keyword_rank_scores_exact_components() {
 
     // Assert: name(8) + id(8) + exact_kw(10) = 26.
     assert_eq!(score, 26);
+}
+
+#[test]
+fn quote_inside_hyphenated_slug_keeps_only_the_split_terms() {
+    // Arrange
+    let query = "rust\"-ops";
+
+    // Act
+    let tokens = tokenize_query(query);
+
+    // Assert
+    assert_eq!(tokens, ["rust", "ops"]);
+}
+
+#[test]
+fn lexical_pull_retains_raw_positive_evidence_rounded_to_zero() -> Result<(), DomainError> {
+    // Arrange
+    let evidence = LexicalEvidence {
+        bm25: -0.00001,
+        ..LexicalEvidence::default()
+    };
+    let candidates =
+        normalize_lexical_scores("query", &[(item("global", "low", 0), evidence)], false)?;
+    let expected = ShortlistCandidate {
+        has_raw_positive_hit: true,
+        ..item("global", "low", 0)
+    };
+
+    // Act
+    let outcome = select_shortlist(
+        "query",
+        &candidates,
+        64,
+        Stage1Mode::LexicalPull { limit: 1 },
+    );
+
+    // Assert
+    assert_eq!(outcome, ShortlistOutcome::LexicalHits(vec![expected]));
+    Ok(())
+}
+
+#[test]
+fn lexical_pull_orders_exact_id_by_normalized_score() -> Result<(), DomainError> {
+    // Arrange
+    let hit = LexicalEvidence {
+        bm25: -2.0,
+        ..LexicalEvidence::default()
+    };
+    let raw = [
+        (item("global", "exact", 0), LexicalEvidence::default()),
+        (item("global", "hit", 0), hit),
+    ];
+    let candidates = normalize_lexical_scores("exact", &raw, false)?;
+    let expected = vec![
+        item("global", "hit", 10_000),
+        item("global", "exact", 5_000),
+    ];
+
+    // Act
+    let outcome = select_shortlist(
+        "exact",
+        &candidates,
+        64,
+        Stage1Mode::LexicalPull { limit: 2 },
+    );
+
+    // Assert
+    assert_eq!(outcome, ShortlistOutcome::LexicalHits(expected));
+    Ok(())
 }

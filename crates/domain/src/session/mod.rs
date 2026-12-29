@@ -7,8 +7,10 @@ pub mod transitions;
 pub use model::{
     ActiveCatalog, BindingRecord, BindingStatus, CatalogEntry, DeliveryChannel, EventReceipt,
     HarnessNamespace, HostIdentity, NativeOriginKey, PRUNE_HORIZON_MS, PendingNativeOrigin,
-    PendingSlot, ScopeKey, SessionKey, SessionRef, SessionState, SkillKey, SuppressionDecision,
-    SuppressionReason, TerminalClass, TerminalPayload, TransitionOutcome, TurnReservation,
+    PendingSlot, ScopeKey, ScoreObservation, SessionKey, SessionRef, SessionState, SkillKey,
+    SuppressionDecision, SuppressionReason, TerminalClass, TerminalPayload, TransitionOutcome,
+    TurnReservation,
 };
 pub use suppression::{is_present, should_suppress, should_suppress_reentry};
+pub use transitions::scoring::{FocusSnapshot, ScoredTurn};
 pub use transitions::{SessionRegistry, TerminalReport};

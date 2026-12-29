@@ -1,5 +1,7 @@
 //! Pure non-recursive `ReadGuard` classifier and proof-carrying native witness (`THM-RG-01`..`02`).
 
+use crate::identity::{SessionRef, SkillKey};
+
 /// Maximum input byte length permitted by the non-recursive scanner (inclusive).
 pub const MAX_SCAN_BYTES: usize = 16_384;
 /// Maximum shell token count permitted by the non-recursive scanner (inclusive).
@@ -218,18 +220,17 @@ fn has_unquoted_expansion(tokens: &[Token<'_>]) -> bool {
 }
 
 fn is_partial_cat(args: &[Token<'_>]) -> bool {
-    args.first().is_some_and(|a| {
-        a.quote == QuoteKind::Unquoted && a.raw != "--" && a.raw != "-" && a.raw.starts_with('-')
-    })
+    args.first()
+        .is_some_and(|a| a.raw != "--" && a.raw != "-" && a.raw.starts_with('-'))
 }
 
 fn cat_literal_target<'a>(args: &[Token<'a>]) -> Option<&'a str> {
     let file = match args {
-        [sep, file] if sep.quote == QuoteKind::Unquoted && sep.raw == "--" => file,
-        [file] => file,
+        [sep, file] if sep.raw == "--" => file,
+        [file] if file.raw != "--" => file,
         _ => return None,
     };
-    (file.quote != QuoteKind::Unquoted || file.raw != "-").then_some(file.raw)
+    (file.raw != "-").then_some(file.raw)
 }
 
 fn classify_cat_target(target: &str, visible: Visibility) -> ReadClass<&str> {
@@ -337,8 +338,12 @@ pub struct NativePromotionInput<'a> {
     pub expected_digest: &'a str,
     /// Host model-visible receipt completeness.
     pub visible: Visibility,
-    /// Session generation matches.
-    pub generation_matches: bool,
+    /// Authenticated receipt session, including harness namespace and generation.
+    pub session: &'a SessionRef,
+    /// Scoped skill identified by the authenticated receipt.
+    pub scoped_skill_key: &'a SkillKey,
+    /// Immutable time of the authenticated model-visible receipt.
+    pub receipt_ts_ms: i64,
     /// Immutable tool ID is non-empty and matches session origin.
     pub tool_id: &'a str,
 }
@@ -359,6 +364,9 @@ pub enum NativePromotionOutcome {
 /// Required by both native delivery branches in `SessionRegistry` (`THM-RG-02`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedNativeReadWitness {
+    session: SessionRef,
+    scoped_skill_key: SkillKey,
+    receipt_ts_ms: i64,
     origin: NativeOrigin,
     tool_id: String,
     catalog_version: String,
@@ -368,6 +376,11 @@ pub struct VerifiedNativeReadWitness {
 }
 
 impl VerifiedNativeReadWitness {
+    /// Checks the immutable receipt identity against the live delivery target.
+    pub fn matches_receipt(&self, target: &SessionRef, key: &SkillKey, ts_ms: i64) -> bool {
+        self.session == *target && self.scoped_skill_key == *key && self.receipt_ts_ms == ts_ms
+    }
+
     /// Verified origin branch (`PendingLoad` vs `Unsolicited`).
     pub fn origin(&self) -> NativeOrigin {
         self.origin
@@ -403,7 +416,6 @@ fn identity_matches(input: &NativePromotionInput<'_>) -> bool {
     let syntax_ok =
         matches!(input.syntax, ReadClass::FullReadCandidate(p) if p == input.expected_path);
     syntax_ok
-        && input.generation_matches
         && !input.tool_id.is_empty()
         && input.canonical_path == input.expected_path
         && input.file_handle == input.expected_handle
@@ -419,9 +431,17 @@ fn content_matches(input: &NativePromotionInput<'_>) -> bool {
         && !input.digest.is_empty()
 }
 
+fn receipt_identity_matches(input: &NativePromotionInput<'_>) -> bool {
+    input.session.validate().is_ok()
+        && input.scoped_skill_key.is_valid()
+        && input.scoped_skill_key.version_hash == input.catalog_version
+        && input.scoped_skill_key.scope_root_id == input.root_id
+        && input.receipt_ts_ms >= 0
+}
+
 /// Evaluates native promotion classification without producing a witness.
 pub fn evaluate_native_promotion(input: &NativePromotionInput<'_>) -> NativePromotionOutcome {
-    if !identity_matches(input) || !content_matches(input) {
+    if !identity_matches(input) || !content_matches(input) || !receipt_identity_matches(input) {
         return NativePromotionOutcome::Reject;
     }
     match input.origin {
@@ -448,6 +468,9 @@ pub fn verify_native_promotion(
         return None;
     }
     Some(VerifiedNativeReadWitness {
+        session: input.session.clone(),
+        scoped_skill_key: input.scoped_skill_key.clone(),
+        receipt_ts_ms: input.receipt_ts_ms,
         origin: input.origin,
         tool_id: input.tool_id.to_string(),
         catalog_version: input.catalog_version.to_string(),

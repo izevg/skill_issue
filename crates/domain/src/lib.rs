@@ -10,6 +10,7 @@ pub mod activation;
 pub mod breaker;
 pub mod error;
 pub mod governor;
+mod identity;
 pub mod retrieval;
 pub mod safety;
 pub mod session;

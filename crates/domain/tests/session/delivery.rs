@@ -1,6 +1,8 @@
+use super::{compact, require_applied};
 use skill_issue_domain::DomainError;
 use skill_issue_domain::governor::{
-    NativeOrigin, NativePromotionInput, ReadClass, Visibility, verify_native_promotion,
+    NativeOrigin, NativePromotionInput, VerifiedNativeReadWitness, Visibility,
+    classify_shell_command, verify_native_promotion,
 };
 use skill_issue_domain::session::{
     ActiveCatalog, CatalogEntry, DeliveryChannel, EventReceipt, HarnessNamespace, PendingSlot,
@@ -29,13 +31,14 @@ fn setup_registry() -> Result<(SessionRegistry, SessionRef, SkillKey), DomainErr
         ScopeKey::new("/repo", "wt-main"),
         "s1",
     )?;
-    reg.start_session(
+    let outcome = reg.start_session(
         target.clone(),
         EventReceipt::Start {
             source_id: "st".to_string(),
         },
         1_000,
     )?;
+    require_applied(outcome, "fixture session start")?;
     Ok((reg, target, key))
 }
 
@@ -53,13 +56,16 @@ fn native_slot(inv: u64, deadline_ms: i64) -> PendingSlot {
     }
 }
 
-fn promo_input(
+fn promo_input<'a>(
+    session: &'a SessionRef,
+    key: &'a SkillKey,
     origin: NativeOrigin,
     retained: bool,
     slot_match: bool,
-) -> NativePromotionInput<'static> {
+    receipt_ts_ms: i64,
+) -> NativePromotionInput<'a> {
     NativePromotionInput {
-        syntax: ReadClass::FullReadCandidate("/root/rust/SKILL.md"),
+        syntax: classify_shell_command("cat /root/rust/SKILL.md", Some(true), Visibility::Complete),
         origin,
         pending_origin_retained: retained,
         pending_slot_matches: slot_match,
@@ -76,7 +82,9 @@ fn promo_input(
         digest: "sha256:ok",
         expected_digest: "sha256:ok",
         visible: Visibility::Complete,
-        generation_matches: true,
+        session,
+        scoped_skill_key: key,
+        receipt_ts_ms,
         tool_id: "tool-1",
     }
 }
@@ -102,13 +110,33 @@ fn request_load_rejects_stale_fingerprint_without_creating_binding() -> Result<(
     Ok(())
 }
 
-#[test]
-fn late_full_native_receipt_after_timeout_is_rejected_on_both_branches() -> Result<(), DomainError>
-{
-    // Arrange
-    let (mut reg, target, key) = setup_registry()?;
-    reg.request_load(&target, &key, native_slot(7, 2_000), 1_500);
-    reg.apply_load_terminal(
+fn full_report<'a>(
+    target: &'a SessionRef,
+    key: &'a SkillKey,
+    invocation_id: u64,
+    witness: Option<&'a VerifiedNativeReadWitness>,
+    receipt_ts_ms: i64,
+) -> TerminalReport<'a> {
+    TerminalReport {
+        target,
+        key,
+        invocation_id,
+        channel: DeliveryChannel::Native,
+        payload: TerminalPayload::FullSuccess {
+            digest: "sha256:ok".into(),
+            bytes: 120,
+            receipt_ts_ms,
+            whole_untransformed: true,
+        },
+        native_witness: witness,
+    }
+}
+
+fn timed_out_registry() -> Result<(SessionRegistry, SessionRef, SkillKey), DomainError> {
+    let (mut registry, target, key) = setup_registry()?;
+    let requested = registry.request_load(&target, &key, native_slot(7, 2_000), 1_500);
+    require_applied(requested, "fixture pending request")?;
+    let timeout = registry.apply_load_terminal(
         TerminalReport {
             target: &target,
             key: &key,
@@ -119,35 +147,118 @@ fn late_full_native_receipt_after_timeout_is_rejected_on_both_branches() -> Resu
         },
         2_001,
     );
-    let pending_witness =
-        verify_native_promotion(&promo_input(NativeOrigin::PendingLoad, true, true));
-    let unsol_witness =
-        verify_native_promotion(&promo_input(NativeOrigin::Unsolicited, false, false));
+    require_applied(timeout, "fixture pending timeout")?;
+    Ok((registry, target, key))
+}
+
+fn pending_witness(
+    target: &SessionRef,
+    key: &SkillKey,
+    receipt_ts_ms: i64,
+) -> Result<VerifiedNativeReadWitness, DomainError> {
+    verify_native_promotion(&promo_input(
+        target,
+        key,
+        NativeOrigin::PendingLoad,
+        true,
+        true,
+        receipt_ts_ms,
+    ))
+    .ok_or(DomainError::EmptyField("pending witness"))
+}
+
+#[test]
+fn late_pending_native_receipt_after_timeout_is_rejected() -> Result<(), DomainError> {
+    // Arrange
+    let (mut reg, target, key) = timed_out_registry()?;
+    let witness = pending_witness(&target, &key, 1_900)?;
+    let report = full_report(&target, &key, 7, Some(&witness), 1_900);
 
     // Act
-    let late_pending = reg.apply_load_terminal(
-        TerminalReport {
-            target: &target,
-            key: &key,
-            invocation_id: 7,
-            channel: DeliveryChannel::Native,
-            payload: TerminalPayload::FullSuccess {
-                digest: "sha256:ok".to_string(),
-                bytes: 120,
-                receipt_ts_ms: 1_900,
-                whole_untransformed: true,
-            },
-            native_witness: pending_witness.as_ref(),
-        },
-        2_500,
-    );
-    let late_unsol = unsol_witness.as_ref().map_or(TransitionOutcome::NoOp, |w| {
-        reg.apply_native_read(&target, &key, w, 1_900, 2_500)
-    });
+    let result = reg.apply_load_terminal(report, 2_500);
 
     // Assert
-    assert_eq!(late_pending, TransitionOutcome::NoOp);
-    assert_eq!(late_unsol, TransitionOutcome::NoOp);
+    assert_eq!(result, TransitionOutcome::NoOp);
+    Ok(())
+}
+
+#[test]
+fn timed_out_pending_origin_cannot_be_reinterpreted_as_unsolicited() -> Result<(), DomainError> {
+    // Arrange
+    let (mut reg, target, key) = timed_out_registry()?;
+    let witness = unsolicited_witness(&target, &key)?;
+
+    // Act
+    let result = reg.apply_native_read(&target, &key, &witness, 2_000, 2_500);
+
+    // Assert
+    assert_eq!(result, TransitionOutcome::NoOp);
+    Ok(())
+}
+
+fn unsolicited_witness(
+    target: &SessionRef,
+    key: &SkillKey,
+) -> Result<VerifiedNativeReadWitness, DomainError> {
+    verify_native_promotion(&promo_input(
+        target,
+        key,
+        NativeOrigin::Unsolicited,
+        false,
+        false,
+        2_000,
+    ))
+    .ok_or(DomainError::EmptyField("unsolicited witness"))
+}
+
+#[test]
+fn current_unsolicited_native_witness_establishes_delivery() -> Result<(), DomainError> {
+    // Arrange
+    let (mut reg, target, key) = setup_registry()?;
+    let witness = unsolicited_witness(&target, &key)?;
+
+    // Act
+    let result = reg.apply_native_read(&target, &key, &witness, 2_000, 2_500);
+
+    // Assert
+    assert_eq!(result, TransitionOutcome::Applied);
+    Ok(())
+}
+
+#[test]
+fn previous_generation_unsolicited_witness_is_rejected() -> Result<(), DomainError> {
+    // Arrange
+    let (mut reg, target, key) = setup_registry()?;
+    let witness = unsolicited_witness(&target, &key)?;
+    let current = compact(&mut reg, &target)?;
+
+    // Act
+    let result = reg.apply_native_read(&current, &key, &witness, 2_000, 2_500);
+
+    // Assert
+    assert_eq!(result, TransitionOutcome::NoOp);
+    Ok(())
+}
+
+#[test]
+fn previous_generation_pending_witness_is_rejected_with_current_slot() -> Result<(), DomainError> {
+    // Arrange
+    let (mut reg, target, key) = setup_registry()?;
+    let witness = pending_witness(&target, &key, 2_000)?;
+    let current = compact(&mut reg, &target)?;
+    let slot = PendingSlot {
+        generation: 2,
+        ..native_slot(9, 5_000)
+    };
+    let requested = reg.request_load(&current, &key, slot, 1_900);
+    require_applied(requested, "fixture pending request in current generation")?;
+    let report = full_report(&current, &key, 9, Some(&witness), 2_000);
+
+    // Act
+    let result = reg.apply_load_terminal(report, 2_100);
+
+    // Assert
+    assert_eq!(result, TransitionOutcome::NoOp);
     Ok(())
 }
 
@@ -156,25 +267,11 @@ fn matched_pending_native_requires_witness_and_delivers_when_valid() -> Result<(
     // Arrange
     let (mut reg, target, key) = setup_registry()?;
     reg.request_load(&target, &key, native_slot(9, 5_000), 1_500);
-    let witness = verify_native_promotion(&promo_input(NativeOrigin::PendingLoad, true, true));
+    let witness = pending_witness(&target, &key, 2_000)?;
+    let report = full_report(&target, &key, 9, Some(&witness), 2_000);
 
     // Act
-    let outcome = reg.apply_load_terminal(
-        TerminalReport {
-            target: &target,
-            key: &key,
-            invocation_id: 9,
-            channel: DeliveryChannel::Native,
-            payload: TerminalPayload::FullSuccess {
-                digest: "sha256:ok".to_string(),
-                bytes: 120,
-                receipt_ts_ms: 2_000,
-                whole_untransformed: true,
-            },
-            native_witness: witness.as_ref(),
-        },
-        2_000,
-    );
+    let outcome = reg.apply_load_terminal(report, 2_000);
 
     // Assert
     assert_eq!(outcome, TransitionOutcome::Applied);
@@ -182,25 +279,43 @@ fn matched_pending_native_requires_witness_and_delivers_when_valid() -> Result<(
 }
 
 #[test]
-fn pending_origin_retained_without_slot_match_is_rejected() {
+fn pending_origin_retained_without_slot_match_is_rejected() -> Result<(), DomainError> {
     // Arrange
-    let input = promo_input(NativeOrigin::PendingLoad, true, false);
+    let (_, target, key) = setup_registry()?;
+    let input = promo_input(&target, &key, NativeOrigin::PendingLoad, true, false, 2_000);
 
     // Act
     let witness = verify_native_promotion(&input);
 
     // Assert
     assert_eq!(witness, None);
+    Ok(())
 }
 
 #[test]
-fn pending_slot_match_without_retained_origin_is_rejected() {
+fn pending_slot_match_without_retained_origin_is_rejected() -> Result<(), DomainError> {
     // Arrange
-    let input = promo_input(NativeOrigin::PendingLoad, false, true);
+    let (_, target, key) = setup_registry()?;
+    let input = promo_input(&target, &key, NativeOrigin::PendingLoad, false, true, 2_000);
 
     // Act
     let witness = verify_native_promotion(&input);
 
     // Assert
     assert_eq!(witness, None);
+    Ok(())
+}
+
+#[test]
+fn unsolicited_read_rejects_a_replaced_receipt_timestamp() -> Result<(), DomainError> {
+    // Arrange
+    let (mut registry, target, key) = setup_registry()?;
+    let witness = unsolicited_witness(&target, &key)?;
+
+    // Act
+    let result = registry.apply_native_read(&target, &key, &witness, 2_001, 2_500);
+
+    // Assert
+    assert_eq!(result, TransitionOutcome::NoOp);
+    Ok(())
 }

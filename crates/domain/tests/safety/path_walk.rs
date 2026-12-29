@@ -1,5 +1,5 @@
 use skill_issue_domain::safety::{
-    ObjId, PinnedFileIdentity, WalkOutcome, WalkStepObservation, is_path_under,
+    ObjId, PinnedFileIdentity, WalkEntry, WalkOutcome, WalkStepObservation, is_path_under,
     validate_relative_path, walk_observations,
 };
 
@@ -34,14 +34,24 @@ fn walk_observations_returns_real_attested_identity_through_symlink() {
             "SKILL.md".to_string(),
         ],
     };
+    let dir = ObjId { dev: 7, ino: 2 };
     let obs = [
-        WalkStepObservation::SymlinkTarget {
-            link_id: ObjId { dev: 7, ino: 50 },
-            target_rel: "real/SKILL.md".to_string(),
-        },
-        WalkStepObservation::ResolvedFile {
-            identity: expected.clone(),
-        },
+        step(
+            root,
+            "link",
+            WalkEntry::SymlinkTarget {
+                link_id: ObjId { dev: 7, ino: 50 },
+                target_rel: "real/SKILL.md".to_string(),
+            },
+        ),
+        step(root, "real", WalkEntry::DirEntry { dir_id: dir }),
+        step(
+            dir,
+            "SKILL.md",
+            WalkEntry::ResolvedFile {
+                identity: expected.clone(),
+            },
+        ),
     ];
 
     // Act
@@ -57,14 +67,22 @@ fn walk_observations_detects_symlink_cycle() {
     let root = ObjId { dev: 7, ino: 1 };
     let link = ObjId { dev: 7, ino: 50 };
     let obs = [
-        WalkStepObservation::SymlinkTarget {
-            link_id: link,
-            target_rel: "a".to_string(),
-        },
-        WalkStepObservation::SymlinkTarget {
-            link_id: link,
-            target_rel: "b".to_string(),
-        },
+        step(
+            root,
+            "a",
+            WalkEntry::SymlinkTarget {
+                link_id: link,
+                target_rel: "a".to_string(),
+            },
+        ),
+        step(
+            root,
+            "a",
+            WalkEntry::SymlinkTarget {
+                link_id: link,
+                target_rel: "b".to_string(),
+            },
+        ),
     ];
 
     // Act
@@ -83,11 +101,129 @@ fn walk_observations_rejects_mismatched_root_identity() {
         file_handle: ObjId { dev: 9, ino: 2 },
         display_path: vec!["root".to_string(), "SKILL.md".to_string()],
     };
-    let obs = [WalkStepObservation::ResolvedFile { identity: rogue }];
+    let obs = [step(
+        root,
+        "SKILL.md",
+        WalkEntry::ResolvedFile { identity: rogue },
+    )];
 
     // Act
     let outcome = walk_observations(root, "root", "SKILL.md", &obs);
 
     // Assert
     assert_eq!(outcome, WalkOutcome::EscapeDenied);
+}
+
+fn step(parent_id: ObjId, component: &str, entry: WalkEntry) -> WalkStepObservation {
+    WalkStepObservation {
+        parent_id,
+        component: component.to_string(),
+        entry,
+    }
+}
+
+fn obj(ino: u64) -> ObjId {
+    ObjId { dev: 7, ino }
+}
+
+fn file(path: &[&str]) -> PinnedFileIdentity {
+    PinnedFileIdentity {
+        root_id: obj(1),
+        file_handle: obj(9),
+        display_path: path.iter().map(|name| name.to_string()).collect(),
+    }
+}
+
+fn link(parent: ObjId, name: &str, target_rel: &str) -> WalkStepObservation {
+    step(
+        parent,
+        name,
+        WalkEntry::SymlinkTarget {
+            link_id: obj(8),
+            target_rel: target_rel.into(),
+        },
+    )
+}
+
+#[test]
+fn walk_rejects_file_observed_at_a_different_path() {
+    // Arrange
+    let identity = file(&["root", "other.md"]);
+    let observations = [step(
+        obj(1),
+        "requested.md",
+        WalkEntry::ResolvedFile { identity },
+    )];
+
+    // Act
+    let result = walk_observations(obj(1), "root", "requested.md", &observations);
+
+    // Assert
+    assert_eq!(result, WalkOutcome::EscapeDenied);
+}
+
+#[test]
+fn walk_expands_parent_target_from_opened_directory() {
+    // Arrange
+    let root = obj(1);
+    let dir = obj(2);
+    let expected = file(&["root", "SKILL.md"]);
+    let observations = [
+        step(root, "child", WalkEntry::DirEntry { dir_id: dir }),
+        link(dir, "link", "../SKILL.md"),
+        step(
+            root,
+            "SKILL.md",
+            WalkEntry::ResolvedFile {
+                identity: expected.clone(),
+            },
+        ),
+    ];
+
+    // Act
+    let result = walk_observations(root, "root", "child/link", &observations);
+
+    // Assert
+    assert_eq!(result, WalkOutcome::Ok { identity: expected });
+}
+
+#[test]
+fn relative_symlink_parent_escape_is_rejected_at_the_root() {
+    // Arrange
+    let root = obj(1);
+    let observations = [link(root, "link", "../SKILL.md")];
+
+    // Act
+    let result = walk_observations(root, "root", "link", &observations);
+
+    // Assert
+    assert_eq!(result, WalkOutcome::EscapeDenied);
+}
+
+#[test]
+fn completed_symlink_expansion_can_be_visited_again() {
+    // Arrange
+    let root = obj(1);
+    let dir = obj(2);
+    let expected = file(&["root", "child", "SKILL.md"]);
+    let enter_child = step(root, "child", WalkEntry::DirEntry { dir_id: dir });
+    let observations = [
+        link(root, "alias", "child"),
+        enter_child.clone(),
+        link(root, "alias", "child"),
+        enter_child,
+        step(
+            dir,
+            "SKILL.md",
+            WalkEntry::ResolvedFile {
+                identity: expected.clone(),
+            },
+        ),
+    ];
+
+    // Act
+    let result = walk_observations(root, "root", "alias/../alias/SKILL.md", &observations);
+
+    // Assert
+    assert_eq!(result, WalkOutcome::Ok { identity: expected });
 }

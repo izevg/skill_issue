@@ -1,5 +1,5 @@
 use skill_issue_domain::retrieval::{
-    ApprovedContext, JudgeContextInput, pack_judge_state, redact_secrets,
+    ApprovedContext, JudgeContextInput, JudgeStateError, pack_judge_state, redact_secrets,
 };
 
 #[test]
@@ -17,28 +17,122 @@ fn redact_secrets_strips_bearer_pair_and_jwt_before_assembly() {
 }
 
 #[test]
-fn pack_judge_state_strictly_respects_1000_char_budget_with_all_sections() {
+fn pack_judge_state_keeps_dialogue_at_exact_budget() {
     // Arrange
-    let req = "r".repeat(600);
-    let role = "p".repeat(500);
-    let turn = "d".repeat(550);
-    let input = JudgeContextInput {
-        approved: ApprovedContext {
-            current_request: Some(&req),
-            project_instructions: Some(&role),
-            dialogue_turns: &[&turn, &turn],
-            read_domain_mask: 0b101,
-            allow_read_signals: true,
-            extra_secrets: &[],
-        },
-        state_max_chars: 1_000,
-    };
+    let (req, role, turn) = boundary_bodies(129);
+    let turns = [turn.as_str()];
+    let input = budget_input(&req, &role, &turns);
+    let (role, req) = fixed_sections();
+    let expected = format!("{role}\n\nRECENT DIALOGUE:\n{turn}\n\n{req}");
 
     // Act
     let packed = pack_judge_state(&input);
 
     // Assert
-    assert!(packed.chars().count() <= 1_000);
+    assert_eq!(packed, Ok(expected));
+}
+
+fn budget_input<'a>(req: &'a str, role: &'a str, turns: &'a [&'a str]) -> JudgeContextInput<'a> {
+    JudgeContextInput {
+        approved: ApprovedContext {
+            current_request: Some(req),
+            project_instructions: Some(role),
+            dialogue_turns: turns,
+            ..ApprovedContext::default()
+        },
+        state_max_chars: 1_000,
+    }
+}
+
+fn fixed_sections() -> (String, String) {
+    (
+        format!(
+            "AGENT ROLE:\n{} \u{2026} {}",
+            "p".repeat(168),
+            "p".repeat(167)
+        ),
+        format!(
+            "CURRENT REQUEST:\n{} \u{2026} {}",
+            "r".repeat(240),
+            "r".repeat(240)
+        ),
+    )
+}
+
+fn boundary_bodies(dialogue_chars: usize) -> (String, String, String) {
+    ("r".repeat(600), "p".repeat(500), "d".repeat(dialogue_chars))
+}
+
+#[test]
+fn pack_judge_state_omits_dialogue_that_exceeds_remaining_budget() {
+    // Arrange
+    let (req, role, turn) = boundary_bodies(131);
+    let turns = [turn.as_str()];
+    let input = budget_input(&req, &role, &turns);
+    let (role, req) = fixed_sections();
+    let expected = format!("{role}\n\n{req}");
+
+    // Act
+    let result = pack_judge_state(&input);
+
+    // Assert
+    assert_eq!(result, Ok(expected));
+}
+
+#[test]
+fn lowercase_bearer_is_redacted() {
+    // Arrange
+    let raw = "Authorization: bearer syntheticABC123";
+
+    // Act
+    let result = redact_secrets(raw, &[]);
+
+    // Assert
+    assert_eq!(result, "Authorization: bearer [REDACTED]");
+}
+
+#[test]
+fn bearer_allows_tab_and_repeated_spaces_before_token() {
+    // Arrange
+    let raw = "Authorization: bEaReR \t  syntheticABC123";
+
+    // Act
+    let result = redact_secrets(raw, &[]);
+
+    // Assert
+    assert_eq!(result, "Authorization: bEaReR [REDACTED]");
+}
+
+#[test]
+fn bearer_redaction_preserves_punctuation_after_token() {
+    // Arrange
+    let raw = "Authorization: Bearer syntheticABC123, safe";
+
+    // Act
+    let result = redact_secrets(raw, &[]);
+
+    // Assert
+    assert_eq!(result, "Authorization: Bearer [REDACTED], safe");
+}
+
+#[test]
+fn assembled_state_rejects_secret_fragments_joined_across_sections() {
+    // Arrange
+    let input = JudgeContextInput {
+        approved: ApprovedContext {
+            current_request: Some("suffix"),
+            project_instructions: Some("prefix"),
+            extra_secrets: &["prefix\n\nCURRENT REQUEST:\nsuffix"],
+            ..ApprovedContext::default()
+        },
+        state_max_chars: 1_000,
+    };
+
+    // Act
+    let result = pack_judge_state(&input);
+
+    // Assert
+    assert_eq!(result, Err(JudgeStateError::ResidualDeniedMaterial));
 }
 
 #[test]
@@ -60,7 +154,7 @@ fn pack_judge_state_omits_read_domains_when_opt_in_disabled() {
     let packed = pack_judge_state(&input);
 
     // Assert
-    assert!(!packed.contains("READ DOMAINS:"));
+    assert_eq!(packed.as_deref(), Ok("CURRENT REQUEST:\nfix bug"));
 }
 
 #[test]
@@ -82,5 +176,8 @@ fn pack_judge_state_derives_read_domains_from_static_mask_only() {
     let packed = pack_judge_state(&input);
 
     // Assert
-    assert!(packed.ends_with("READ DOMAINS: rust, sql"));
+    assert_eq!(
+        packed.as_deref(),
+        Ok("CURRENT REQUEST:\nfix bug\n\nREAD DOMAINS: rust, sql")
+    );
 }

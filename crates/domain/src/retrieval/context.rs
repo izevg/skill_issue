@@ -37,6 +37,17 @@ pub struct JudgeContextInput<'a> {
     pub state_max_chars: usize,
 }
 
+/// Local privacy or state validation failure before scorer use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeStateError {
+    /// A denied token or ambiguous credential remained after assembly.
+    ResidualDeniedMaterial,
+    /// No approved text or verified read signal was available.
+    EmptyState,
+    /// The assembled state exceeds the configured character budget.
+    BudgetExceeded,
+}
+
 fn strip_pem_blocks(text: &str) -> String {
     let mut lines = Vec::new();
     let mut in_key = false;
@@ -55,29 +66,44 @@ fn strip_pem_blocks(text: &str) -> String {
     lines.join("\n")
 }
 
+fn bearer_token_ranges(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let ascii = text.to_ascii_lowercase();
+    ascii
+        .match_indices("bearer")
+        .filter_map(|(start, scheme)| {
+            let boundary = text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+            let after_scheme = start + scheme.len();
+            let rest = &text[after_scheme..];
+            let token = rest.trim_start_matches([' ', '\t']);
+            if !boundary || rest.len() == token.len() {
+                return None;
+            }
+            let token = token.trim_start_matches(['"', '\'']);
+            let start = text.len() - token.len();
+            let end = token
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')'))
+                .unwrap_or(token.len());
+            (end > 0).then_some(start..start + end)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
 fn redact_bearer_pairs(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while let Some(rel) = text[cursor..].find("Bearer ") {
-        let abs = cursor + rel;
-        out.push_str(&text[cursor..abs]);
-        out.push_str("Bearer [REDACTED]");
-        let after = abs + "Bearer ".len();
-        let tok_len = text[after..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')'))
-            .unwrap_or(text.len() - after);
-        cursor = after + tok_len;
+    let mut out = text.to_string();
+    let ranges: Vec<_> = bearer_token_ranges(text).collect();
+    for range in ranges.into_iter().rev() {
+        out.replace_range(range, "[REDACTED]");
     }
-    out.push_str(&text[cursor..]);
     out
 }
 
 fn is_secret_token(word: &str) -> bool {
-    let trimmed = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')'));
+    let trimmed = word.trim_matches(['"', '\'', ',', ';', '(', ')', '[', ']', '{', '}']);
     if SECRET_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
-        return true;
-    }
-    if trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -183,11 +209,42 @@ fn used_with_separators(sections: &[Option<&String>]) -> usize {
     body_len + gaps * 2
 }
 
+fn contains_denied_material(text: &str, extra: &[&str]) -> bool {
+    text.contains("PRIVATE KEY")
+        || text.split_whitespace().any(is_secret_token)
+        || extra
+            .iter()
+            .any(|secret| !secret.is_empty() && text.contains(secret))
+        || bearer_token_ranges(text).any(|range| &text[range] != "[REDACTED]")
+}
+
+fn finish_state(
+    sections: Vec<String>,
+    extra: &[&str],
+    budget: usize,
+) -> Result<String, JudgeStateError> {
+    let rendered = sections.join("\n\n");
+    if rendered.is_empty() {
+        return Err(JudgeStateError::EmptyState);
+    }
+    if sections
+        .iter()
+        .any(|section| contains_denied_material(section, extra))
+        || contains_denied_material(&rendered, extra)
+    {
+        return Err(JudgeStateError::ResidualDeniedMaterial);
+    }
+    if rendered.chars().count() > budget {
+        return Err(JudgeStateError::BudgetExceeded);
+    }
+    Ok(rendered)
+}
+
 /// Deterministically redacts and packs the judge state strictly within `max(state_max_chars, 1000)`.
 ///
 /// Accounts for exact inter-section `"\n\n"` separator lengths before packing dialogue,
 /// and derives `READ DOMAINS` strictly from the static 64-bit domain bitmask table.
-pub fn pack_judge_state(input: &JudgeContextInput<'_>) -> String {
+pub fn pack_judge_state(input: &JudgeContextInput<'_>) -> Result<String, JudgeStateError> {
     let budget = input.state_max_chars.max(MIN_STATE_MAX_CHARS);
     let extra = input.approved.extra_secrets;
     let req = section_with_budget(
@@ -198,7 +255,7 @@ pub fn pack_judge_state(input: &JudgeContextInput<'_>) -> String {
     );
     let req_len = req.as_deref().map_or(0, |s| s.chars().count());
     let unused_req = (budget / 2).saturating_sub(req_len);
-    let role_cap = (budget * 35) / 100 + unused_req;
+    let role_cap = (budget / 100) * 35 + (budget % 100) * 35 / 100 + unused_req;
     let role = section_with_budget(
         "AGENT ROLE:\n",
         input.approved.project_instructions,
@@ -227,6 +284,5 @@ pub fn pack_judge_state(input: &JudgeContextInput<'_>) -> String {
             sections.push(read);
         }
     }
-    let rendered = sections.join("\n\n");
-    clip_middle(&rendered, budget)
+    finish_state(sections, extra, budget)
 }

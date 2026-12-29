@@ -8,7 +8,8 @@ pub const MAX_BPS: u16 = 10_000;
 /// Quantizes a finite IEEE-754 `f64` using its exact binary significand and exponent (`THM-RANK-04`).
 ///
 /// Rejects NaN and infinity, normalizes `-0.0` to `0`, clamps `< 0.0 -> 0` and `> 1.0 -> 10_000`.
-/// For example, `0.64995_f64` (exact binary value `< 0.64995`) yields `6499`.
+/// For example, `0.64995_f64` yields `6500` and `0.35005_f64` yields `3500`.
+/// The exact decimal lexeme `"0.35005"` yields `3501`.
 pub fn quantize_score_bps(score: f64) -> Result<u16, DomainError> {
     if !score.is_finite() {
         return Err(DomainError::NonFiniteScore);
@@ -85,7 +86,7 @@ pub fn quantize_rational_bps(num: i128, den: i128) -> Result<u16, DomainError> {
 struct DecimalParts {
     negative: bool,
     digits: Vec<u8>,
-    exp10: i32,
+    exp10: i128,
 }
 
 fn validate_int_part(int_part: &str) -> bool {
@@ -95,7 +96,7 @@ fn validate_int_part(int_part: &str) -> bool {
     !(int_part.len() > 1 && int_part.starts_with('0'))
 }
 
-fn parse_rfc8259_exponent<'a>(text: &'a str, full: &str) -> Result<(&'a str, i32), DomainError> {
+fn parse_rfc8259_exponent<'a>(text: &'a str, full: &str) -> Result<(&'a str, i128), DomainError> {
     let Some(pos) = text.find(['e', 'E']) else {
         return Ok((text, 0));
     };
@@ -107,13 +108,18 @@ fn parse_rfc8259_exponent<'a>(text: &'a str, full: &str) -> Result<(&'a str, i32
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(DomainError::InvalidDecimal(full.to_string()));
     }
-    let exp = exp_raw
-        .parse::<i32>()
-        .map_err(|_| DomainError::InvalidDecimal(full.to_string()))?;
+    // A magnitude beyond i128 cannot be offset by the length of an addressable mantissa.
+    let exp = exp_raw.parse::<i128>().unwrap_or_else(|_| {
+        if exp_raw.starts_with('-') {
+            i128::MIN
+        } else {
+            i128::MAX
+        }
+    });
     Ok((&text[..pos], exp))
 }
 
-fn parse_rfc8259_mantissa(mantissa: &str, full: &str) -> Result<(Vec<u8>, i32), DomainError> {
+fn parse_rfc8259_mantissa(mantissa: &str, full: &str) -> Result<(Vec<u8>, i128), DomainError> {
     let (int_part, frac_part) = match mantissa.split_once('.') {
         Some((i, f)) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => (i, f),
         Some(_) => return Err(DomainError::InvalidDecimal(full.to_string())),
@@ -127,7 +133,7 @@ fn parse_rfc8259_mantissa(mantissa: &str, full: &str) -> Result<(Vec<u8>, i32), 
         .chain(frac_part.bytes())
         .map(|b| b - b'0')
         .collect();
-    let frac_len = i32::try_from(frac_part.len())
+    let frac_len = i128::try_from(frac_part.len())
         .map_err(|_| DomainError::InvalidDecimal(full.to_string()))?;
     Ok((digits, frac_len))
 }
@@ -142,9 +148,7 @@ fn parse_json_decimal(lexeme: &str) -> Result<DecimalParts, DomainError> {
     };
     let (mantissa, explicit_exp) = parse_rfc8259_exponent(rest, lexeme)?;
     let (digits, frac_len) = parse_rfc8259_mantissa(mantissa, lexeme)?;
-    let exp10 = explicit_exp
-        .checked_sub(frac_len)
-        .ok_or_else(|| DomainError::InvalidDecimal(lexeme.to_string()))?;
+    let exp10 = explicit_exp.saturating_sub(frac_len);
     Ok(DecimalParts {
         negative,
         digits,
@@ -165,8 +169,8 @@ pub fn quantize_json_decimal_bps(lexeme: &str) -> Result<u16, DomainError> {
         return Ok(0);
     }
     let sig = &parts.digits[first_nz..];
-    let len_i32 = i32::try_from(sig.len()).unwrap_or(i32::MAX);
-    let top_pos = parts.exp10.saturating_add(len_i32).saturating_add(3);
+    let sig_len = i128::try_from(sig.len()).unwrap_or(i128::MAX);
+    let top_pos = parts.exp10.saturating_add(sig_len).saturating_add(3);
     if top_pos < -1 {
         return Ok(0);
     }

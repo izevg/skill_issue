@@ -100,10 +100,11 @@ fn choice_group_ids_must_match_ordered_sequence() {
     assert!(!valid);
 }
 
-#[test]
-fn auth_denied_blocks_before_cache_hit() {
-    // Arrange
-    let config = cfg_with_ttl(60_000);
+fn decide_with_fresh_cache(
+    config: InvocationConfig,
+    auth_state: AuthorizationState,
+    preflight_authorized: bool,
+) -> GovernorDecision {
     let key = choice_key([0, 1]);
     let batch = CacheBatch {
         key: key.clone(),
@@ -127,28 +128,78 @@ fn auth_denied_blocks_before_cache_hit() {
     let ledger = DebitLedger::empty();
     let req = base_req(config);
 
-    // Act
-    let decision = decide(&DecisionInputs {
+    decide(&DecisionInputs {
         config: &config,
         is_push: true,
         is_duplicate: false,
         stable_ack: false,
         empty_candidates: false,
         debounced: false,
-        preflight_authorized: true,
-        auth_state: AuthorizationState::AuthDenied,
+        preflight_authorized,
+        auth_state,
         owner_state: OwnerState::Idle,
         request_key: &key,
         cached: Some(&batch),
         ledger: &ledger,
         grant_req: &req,
-    });
+    })
+}
+
+#[test]
+fn auth_denied_blocks_before_cache_hit() {
+    // Arrange
+    let config = cfg_with_ttl(60_000);
+
+    // Act
+    let result = decide_with_fresh_cache(config, AuthorizationState::AuthDenied, true);
+
+    // Assert
+    assert_eq!(result, GovernorDecision::SkipLocal(SkipReason::AuthFailed));
+}
+
+#[test]
+fn preflight_denial_blocks_before_cache_hit() {
+    // Arrange
+    let config = cfg_with_ttl(60_000);
+
+    // Act
+    let result = decide_with_fresh_cache(config, AuthorizationState::Authorized, false);
 
     // Assert
     assert_eq!(
-        decision,
+        result,
+        GovernorDecision::SkipLocal(SkipReason::PreflightDenied)
+    );
+}
+
+#[test]
+fn pull_only_profile_reports_observation_only_on_push() {
+    // Arrange
+    let config = InvocationConfig {
+        profile: InvocationProfile::PullOnly,
+        ..cfg_with_ttl(60_000)
+    };
+
+    // Act
+    let result = decide_with_fresh_cache(config, AuthorizationState::Authorized, true);
+
+    // Assert
+    assert_eq!(
+        result,
         GovernorDecision::SkipLocal(SkipReason::ObservationOnly)
     );
+}
+
+#[test]
+fn authorized_adaptive_request_receives_the_fresh_cache_entry() {
+    // Arrange
+    let config = cfg_with_ttl(60_000);
+
+    // Act
+    let result = decide_with_fresh_cache(config, AuthorizationState::Authorized, true);
+
+    // Assert
+    assert_eq!(result, GovernorDecision::ServeCache);
 }
 
 #[test]

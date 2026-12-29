@@ -56,17 +56,11 @@ const SYNONYMS: &[(&str, &str)] = &[
 ];
 
 fn is_valid_hyphenated_slug(cleaned: &str) -> bool {
-    if !cleaned.contains('-') {
-        return false;
-    }
-    let mut count = 0_usize;
-    for seg in cleaned.split('-') {
-        if seg.is_empty() || !seg.chars().any(char::is_alphanumeric) {
-            return false;
-        }
-        count += 1;
-    }
-    count >= 2
+    cleaned.contains('-')
+        && cleaned.split('-').all(|segment| {
+            segment.chars().any(char::is_alphanumeric)
+                && segment.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        })
 }
 
 fn push_if_valid_part(part: &str, out: &mut Vec<String>) {

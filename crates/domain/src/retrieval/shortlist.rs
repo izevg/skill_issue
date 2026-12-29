@@ -2,6 +2,8 @@
 
 use std::cmp::Ordering;
 
+use crate::{DomainError, activation::quantize_score_bps};
+
 /// Default Stage 1 shortlist cap matching one `noul` chunk.
 pub const DEFAULT_SHORTLIST_MAX: usize = 64;
 /// Hard ceiling matching two `noul` chunks.
@@ -22,6 +24,21 @@ pub struct ShortlistCandidate {
     pub keywords: Vec<String>,
     /// Precomputed runtime FTS5/BM25 + structural score in basis points `[0..=10_000]`.
     pub lex_score_bps: u16,
+    /// Positive raw lexical evidence before quantization.
+    pub has_raw_positive_hit: bool,
+}
+
+/// Stage 1 evidence supplied by the FTS adapter for one candidate.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LexicalEvidence {
+    /// SQLite's signed BM25 result, or zero for no FTS hit.
+    pub bm25: f64,
+    /// Whether the skill belongs to the current project scope.
+    pub project_scope_match: bool,
+    /// Whether the skill has active continuity.
+    pub active_continuity: bool,
+    /// Whether the skill is an active prerequisite.
+    pub active_prereq: bool,
 }
 
 /// Distinguishes online semantic judging from full-catalog lexical pull/fallback.
@@ -41,7 +58,7 @@ pub enum Stage1Mode {
 pub enum ShortlistOutcome {
     /// Small catalog (`|C| <= 64`) passed straight through with zero lexical floor.
     FullPassThrough(Vec<ShortlistCandidate>),
-    /// Large online catalog (`|C| > 64`) trimmed to bounded shortlist preserving exact ID hits.
+    /// Large online catalog (`|C| > 64`) trimmed to a bounded canonical shortlist.
     Shortlisted(Vec<ShortlistCandidate>),
     /// Full lexical pull results truncated strictly to caller `limit`.
     LexicalHits(Vec<ShortlistCandidate>),
@@ -78,9 +95,45 @@ pub fn baseline_keyword_rank(query: &str, candidate: &ShortlistCandidate) -> u32
     score
 }
 
-fn is_exact_id_hit(query: &str, candidate: &ShortlistCandidate) -> bool {
-    let q = query.trim().to_lowercase();
-    !q.is_empty() && candidate.skill_id.to_lowercase() == q
+fn raw_score(
+    query: &str,
+    candidate: &ShortlistCandidate,
+    evidence: LexicalEvidence,
+) -> Result<f64, DomainError> {
+    if !evidence.bm25.is_finite() {
+        return Err(DomainError::NonFiniteScore);
+    }
+    let exact_id_hit = !query.is_empty() && candidate.skill_id.to_lowercase() == query;
+    Ok((-evidence.bm25).max(0.0)
+        + f64::from(exact_id_hit)
+        + 0.5 * f64::from(evidence.project_scope_match)
+        + 0.25 * f64::from(evidence.active_continuity)
+        + 0.25 * f64::from(evidence.active_prereq))
+}
+
+/// Normalizes the full set of scoped FTS observations, including structural bonuses.
+pub fn normalize_lexical_scores(
+    query: &str,
+    candidates: &[(ShortlistCandidate, LexicalEvidence)],
+    absolute: bool,
+) -> Result<Vec<ShortlistCandidate>, DomainError> {
+    let query = query.trim().to_lowercase();
+    let raw = candidates
+        .iter()
+        .map(|(candidate, evidence)| raw_score(&query, candidate, *evidence))
+        .collect::<Result<Vec<_>, _>>()?;
+    let base = raw.iter().copied().fold(1.0_f64, f64::max);
+    candidates
+        .iter()
+        .zip(raw)
+        .map(|((candidate, _), score)| {
+            let mut scored = candidate.clone();
+            let denominator = if absolute { score + 4.0 } else { base };
+            scored.lex_score_bps = quantize_score_bps(score / denominator)?;
+            scored.has_raw_positive_hit = score > 0.0;
+            Ok(scored)
+        })
+        .collect()
 }
 
 fn compare_canonical(a: &ShortlistCandidate, b: &ShortlistCandidate) -> Ordering {
@@ -90,16 +143,14 @@ fn compare_canonical(a: &ShortlistCandidate, b: &ShortlistCandidate) -> Ordering
         .then_with(|| a.skill_id.cmp(&b.skill_id))
 }
 
-fn rank_positive_hits(query: &str, candidates: &[ShortlistCandidate]) -> Vec<ShortlistCandidate> {
-    let mut scored: Vec<(bool, &ShortlistCandidate)> = candidates
+fn rank_positive_hits(candidates: &[ShortlistCandidate]) -> Vec<ShortlistCandidate> {
+    let mut scored: Vec<_> = candidates
         .iter()
-        .filter_map(|cand| {
-            let exact = is_exact_id_hit(query, cand);
-            (exact || cand.lex_score_bps > 0).then_some((exact, cand))
-        })
+        .filter(|cand| cand.has_raw_positive_hit)
+        .cloned()
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| compare_canonical(a.1, b.1)));
-    scored.into_iter().map(|(_, c)| c.clone()).collect()
+    scored.sort_by(compare_canonical);
+    scored
 }
 
 /// Runtime Stage 1 candidate selection using FTS5/BM25 lexical scores (`THM-RANK-03`).
@@ -122,7 +173,7 @@ pub fn select_shortlist(
     if fts_terms.is_empty() {
         return ShortlistOutcome::EmptyLexical;
     }
-    let mut ranked = rank_positive_hits(query, candidates);
+    let mut ranked = rank_positive_hits(candidates);
     if ranked.is_empty() {
         return ShortlistOutcome::EmptyLexical;
     }

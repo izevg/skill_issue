@@ -43,13 +43,20 @@ pub enum OperationScope {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AggregateScope<'a> {
+    Session(&'a str),
+    EvalRun(&'a str),
+}
+
 impl OperationScope {
-    fn session_id(&self) -> Option<&str> {
+    fn aggregate_scope(&self) -> Option<AggregateScope<'_>> {
         match self {
             Self::PromptTurn { session_id, .. } | Self::BoundSearch { session_id, .. } => {
-                Some(session_id.as_str())
+                Some(AggregateScope::Session(session_id))
             }
-            Self::UnboundSearch { .. } | Self::DoctorProbe { .. } | Self::OnlineEval { .. } => None,
+            Self::OnlineEval { run_id, .. } => Some(AggregateScope::EvalRun(run_id)),
+            Self::UnboundSearch { .. } | Self::DoctorProbe { .. } => None,
         }
     }
 
@@ -113,8 +120,12 @@ pub enum OwnerState {
 /// Reason a scorer evaluation was skipped locally without spending a POST.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
-    /// Observation-only event, `pull-only` push, auth denial, or preflight denied.
+    /// Observation-only event or `pull-only` push.
     ObservationOnly,
+    /// Endpoint authentication failed.
+    AuthFailed,
+    /// Local outbound preflight denied the request.
+    PreflightDenied,
     /// Duplicate prompt replay.
     Duplicate,
     /// Empty eligible catalog or shortlist.
@@ -216,11 +227,11 @@ impl DebitLedger {
                 .count(),
         )
         .unwrap_or(u64::MAX);
-        let session = match scope.session_id() {
+        let session = match scope.aggregate_scope() {
             Some(sid) => u64::try_from(
                 self.permits
                     .iter()
-                    .filter(|p| p.scope.session_id() == Some(sid))
+                    .filter(|p| p.scope.aggregate_scope() == Some(sid))
                     .count(),
             )
             .unwrap_or(u64::MAX),
@@ -271,7 +282,7 @@ impl DebitLedger {
         } else {
             req.config.max_posts_per_turn.allows(used.turn_or_op)
         };
-        let session_ok = req.scope.session_id().is_none()
+        let session_ok = req.scope.aggregate_scope().is_none()
             || req.config.max_posts_per_session.allows(used.session);
         let minute_ok = req.config.max_posts_per_minute.allows(used.minute);
         if !turn_ok || !session_ok || !minute_ok {

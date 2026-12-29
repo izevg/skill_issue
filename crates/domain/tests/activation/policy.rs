@@ -168,10 +168,11 @@ fn optional_only_69_byte_frame_excludes_at_17_tokens() {
 
     // Act
     let packed = partition_and_pack(params, false, &[item]);
+    let tokens = frame_tokens_ceil(&raw_frame);
 
     // Assert
     assert_eq!(raw_frame.len(), 69);
-    assert_eq!(frame_tokens_ceil(&raw_frame), 18);
+    assert_eq!(tokens, 18);
     assert_eq!(packed.reason, PackReason::BudgetExceeded);
 }
 

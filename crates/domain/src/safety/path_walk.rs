@@ -1,6 +1,6 @@
 //! Observation-driven handle-anchored path and symlink containment (`THM-PATH-01`..`04`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 /// Maximum component steps charged during a single containment walk.
 pub const MAX_STEPS: usize = 256;
@@ -40,13 +40,22 @@ pub enum PathComponent {
 
 /// Typed observation returned by the filesystem adapter during an anchored walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WalkStepObservation {
+pub struct WalkStepObservation {
+    /// Opened parent directory used for the no-follow lookup.
+    pub parent_id: ObjId,
+    /// Exact requested name within the parent directory.
+    pub component: String,
+    /// Result of opening the named entry.
+    pub entry: WalkEntry,
+}
+
+/// Result of the adapter's no-follow lookup of one path component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalkEntry {
     /// No-follow directory entry descended safely within the root.
     DirEntry {
         /// Opened directory object identity.
         dir_id: ObjId,
-        /// Segment name.
-        segment: String,
     },
     /// No-follow relative symbolic link encountered.
     SymlinkTarget {
@@ -141,122 +150,157 @@ fn push_segment(seg: &str, comps: &mut Vec<PathComponent>, depth: &mut usize) ->
 /// Rejects empty paths, absolute/drive/UNC prefixes, NUL bytes, Windows alternate streams,
 /// backslashes, and lexically escaping `..` components.
 pub fn validate_relative_path(raw: &str) -> Result<Vec<PathComponent>, WalkOutcome> {
+    parse_relative_path(raw, 0)
+}
+
+fn parse_relative_path(raw: &str, mut depth: usize) -> Result<Vec<PathComponent>, WalkOutcome> {
     if has_bad_prefix(raw) {
         return Err(WalkOutcome::EscapeDenied);
     }
     let mut comps = Vec::new();
-    let mut depth: usize = 0;
     for seg in raw.split('/').filter(|s| !s.is_empty()) {
         if !push_segment(seg, &mut comps, &mut depth) {
             return Err(WalkOutcome::EscapeDenied);
         }
     }
+    if raw.ends_with('/') {
+        comps.push(PathComponent::Dot);
+    }
     Ok(comps)
 }
 
-fn map_terminal_error(obs: &WalkStepObservation) -> Option<WalkOutcome> {
+fn map_terminal_error(obs: &WalkEntry) -> Option<WalkOutcome> {
     match obs {
-        WalkStepObservation::Missing => Some(WalkOutcome::BrokenTarget),
-        WalkStepObservation::PermissionDenied => Some(WalkOutcome::PermissionDenied),
-        WalkStepObservation::InvalidFileType => Some(WalkOutcome::InvalidFileType),
-        WalkStepObservation::CrossMount => Some(WalkOutcome::EscapeDenied),
-        WalkStepObservation::IoError => Some(WalkOutcome::IoError),
+        WalkEntry::Missing => Some(WalkOutcome::BrokenTarget),
+        WalkEntry::PermissionDenied => Some(WalkOutcome::PermissionDenied),
+        WalkEntry::InvalidFileType => Some(WalkOutcome::InvalidFileType),
+        WalkEntry::CrossMount => Some(WalkOutcome::EscapeDenied),
+        WalkEntry::IoError => Some(WalkOutcome::IoError),
         _ => None,
     }
+}
+
+enum Pending {
+    Component(PathComponent),
+    EndExpansion(ObjId),
 }
 
 struct WalkState {
     steps: usize,
     expansions: usize,
-    depth: usize,
+    pending: VecDeque<Pending>,
     active_links: BTreeSet<ObjId>,
-    stack: Vec<String>,
+    stack: Vec<(String, ObjId)>,
 }
 
 impl WalkState {
-    fn charge_step(&mut self) -> Result<(), WalkOutcome> {
-        self.steps = self.steps.saturating_add(1);
-        if self.steps > MAX_STEPS {
-            Err(WalkOutcome::DepthExceeded)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn apply_symlink(&mut self, link_id: ObjId, target_rel: &str) -> Result<(), WalkOutcome> {
+    fn expand(&mut self, link_id: ObjId, target_rel: &str) -> Result<(), WalkOutcome> {
         if !self.active_links.insert(link_id) {
             return Err(WalkOutcome::SymlinkLoop);
         }
-        self.expansions = self.expansions.saturating_add(1);
+        self.expansions += 1;
         if self.expansions > MAX_EXPANSIONS {
             return Err(WalkOutcome::DepthExceeded);
         }
-        let target_comps = validate_relative_path(target_rel)?;
-        let mut target_depth = self.depth;
-        for comp in target_comps {
-            self.charge_step()?;
-            match comp {
-                PathComponent::Dot => {}
-                PathComponent::DotDot => {
-                    target_depth = target_depth
-                        .checked_sub(1)
-                        .ok_or(WalkOutcome::EscapeDenied)?;
-                }
-                PathComponent::Name(_) => target_depth = target_depth.saturating_add(1),
-            }
+        let target = parse_relative_path(target_rel, self.stack.len() - 1)?;
+        self.steps += target.len();
+        if self.steps > MAX_STEPS {
+            return Err(WalkOutcome::DepthExceeded);
         }
-        self.depth = target_depth;
+        self.pending.push_front(Pending::EndExpansion(link_id));
+        for component in target.into_iter().rev() {
+            self.pending.push_front(Pending::Component(component));
+        }
         Ok(())
     }
-}
 
-fn verify_resolved(root_id: ObjId, root_name: &str, identity: PinnedFileIdentity) -> WalkOutcome {
-    let borrowed: Vec<&str> = identity.display_path.iter().map(String::as_str).collect();
-    if identity.root_id != root_id
-        || identity.display_path.is_empty()
-        || !is_path_under(&[root_name], &borrowed)
-    {
-        return WalkOutcome::EscapeDenied;
-    }
-    WalkOutcome::Ok { identity }
-}
-
-fn apply_observation(
-    state: &mut WalkState,
-    root_id: ObjId,
-    root_name: &str,
-    obs: &WalkStepObservation,
-) -> Option<WalkOutcome> {
-    if let Some(err) = map_terminal_error(obs) {
-        return Some(err);
-    }
-    match obs {
-        WalkStepObservation::DirEntry { segment, .. } => {
-            if !is_valid_segment_name(segment) {
-                return Some(WalkOutcome::EscapeDenied);
+    fn requested_name(&mut self) -> Result<Option<String>, WalkOutcome> {
+        while let Some(pending) = self.pending.pop_front() {
+            match pending {
+                Pending::Component(PathComponent::Name(name)) => return Ok(Some(name)),
+                Pending::Component(PathComponent::Dot) => {}
+                Pending::Component(PathComponent::DotDot) => {
+                    if self.stack.len() <= 1 {
+                        return Err(WalkOutcome::EscapeDenied);
+                    }
+                    self.stack.pop();
+                }
+                Pending::EndExpansion(id) => {
+                    self.active_links.remove(&id);
+                }
             }
-            if let Err(err) = state.charge_step() {
-                return Some(err);
+        }
+        Ok(None)
+    }
+
+    fn verify_file(&self, name: &str, identity: &PinnedFileIdentity) -> Result<(), WalkOutcome> {
+        if self
+            .pending
+            .iter()
+            .any(|p| matches!(p, Pending::Component(_)))
+        {
+            return Err(WalkOutcome::InvalidFileType);
+        }
+        let expected = self
+            .stack
+            .iter()
+            .map(|(segment, _)| segment.as_str())
+            .chain(std::iter::once(name));
+        if identity.root_id != self.stack[0].1
+            || identity
+                .display_path
+                .iter()
+                .map(String::as_str)
+                .ne(expected)
+        {
+            return Err(WalkOutcome::EscapeDenied);
+        }
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        name: String,
+        obs: &WalkStepObservation,
+    ) -> Result<Option<PinnedFileIdentity>, WalkOutcome> {
+        if obs.component != name || self.stack.last().is_none_or(|(_, id)| *id != obs.parent_id) {
+            return Err(WalkOutcome::EscapeDenied);
+        }
+        match &obs.entry {
+            WalkEntry::DirEntry { dir_id } => self.stack.push((name, *dir_id)),
+            WalkEntry::SymlinkTarget {
+                link_id,
+                target_rel,
+            } => self.expand(*link_id, target_rel)?,
+            WalkEntry::ResolvedFile { identity } => {
+                self.verify_file(&name, identity)?;
+                return Ok(Some(identity.clone()));
             }
-            state.depth = state.depth.saturating_add(1);
-            state.stack.push(segment.clone());
-            None
+            err => return Err(map_terminal_error(err).unwrap_or(WalkOutcome::IoError)),
         }
-        WalkStepObservation::SymlinkTarget {
-            link_id,
-            target_rel,
-        } => state.apply_symlink(*link_id, target_rel).err(),
-        WalkStepObservation::ResolvedFile { identity } => {
-            Some(verify_resolved(root_id, root_name, identity.clone()))
+        Ok(None)
+    }
+
+    fn resolve(
+        mut self,
+        observations: &[WalkStepObservation],
+    ) -> Result<PinnedFileIdentity, WalkOutcome> {
+        let mut observations = observations.iter();
+        while let Some(name) = self.requested_name()? {
+            let observation = observations.next().ok_or(WalkOutcome::BrokenTarget)?;
+            if let Some(file) = self.apply(name, observation)? {
+                return if observations.next().is_none() {
+                    Ok(file)
+                } else {
+                    Err(WalkOutcome::EscapeDenied)
+                };
+            }
         }
-        _ => Some(WalkOutcome::IoError),
+        Err(WalkOutcome::InvalidFileType)
     }
 }
 
-/// Pure bounded containment state machine over typed adapter observations (`THM-PATH-01`..`04`).
-///
-/// Validates lexical safety, enforces 256-step / 16-expansion bounds, detects symlink cycles,
-/// and returns only the real attested `PinnedFileIdentity` (never a fabricated handle).
+/// Walks the requested path against correlated no-follow observations (`THM-PATH-01`..`04`).
 pub fn walk_observations(
     root_id: ObjId,
     root_name: &str,
@@ -273,17 +317,15 @@ pub fn walk_observations(
     if initial.len() > MAX_STEPS {
         return WalkOutcome::DepthExceeded;
     }
-    let mut state = WalkState {
+    let state = WalkState {
         steps: initial.len(),
         expansions: 0,
-        depth: 0,
+        pending: initial.into_iter().map(Pending::Component).collect(),
         active_links: BTreeSet::new(),
-        stack: vec![root_name.to_string()],
+        stack: vec![(root_name.to_string(), root_id)],
     };
-    for obs in observations {
-        if let Some(outcome) = apply_observation(&mut state, root_id, root_name, obs) {
-            return outcome;
-        }
+    match state.resolve(observations) {
+        Ok(identity) => WalkOutcome::Ok { identity },
+        Err(err) => err,
     }
-    WalkOutcome::BrokenTarget
 }

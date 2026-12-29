@@ -92,29 +92,48 @@ fn deadline_denies_one_ms_after_deadline() {
 }
 
 #[test]
-fn consume_permit_rejects_double_spend() {
+fn consume_permit_rejects_double_spend() -> Result<(), &'static str> {
     // Arrange
     let ledger = DebitLedger::empty();
     let req = base_req(10_000, 0, 20_000);
-    let granted = ledger.grant_permit(&req).unwrap_or((
-        ledger,
-        skill_issue_domain::governor::CommittedPermit {
-            id: 0,
-            scope: req.scope.clone(),
-            charged_ms: 0,
-            consumed: true,
-        },
-    ));
-    let (after_first, _) = granted
-        .0
-        .consume_permit(granted.1.id)
-        .unwrap_or((granted.0.clone(), granted.1.clone()));
+    let (granted, permit) = ledger
+        .grant_permit(&req)
+        .map_err(|_| "initial grant failed")?;
+    let (after_first, first) = granted
+        .consume_permit(permit.id)
+        .ok_or("first consume failed")?;
 
     // Act
-    let second = after_first.consume_permit(granted.1.id);
+    let second = after_first.consume_permit(permit.id);
 
     // Assert
+    assert_eq!(first.id, permit.id);
+    assert!(first.consumed);
     assert_eq!(second, None);
+    Ok(())
+}
+
+#[test]
+fn online_eval_run_cap_is_shared_across_cases() -> Result<(), SkipReason> {
+    // Arrange
+    let mut req = base_req(10_000, 0, 20_000);
+    req.config.max_posts_per_session = finite(1);
+    req.scope = OperationScope::OnlineEval {
+        run_id: "run".into(),
+        case_id: "first".into(),
+    };
+    let (ledger, _) = DebitLedger::empty().grant_permit(&req)?;
+    req.scope = OperationScope::OnlineEval {
+        run_id: "run".into(),
+        case_id: "second".into(),
+    };
+
+    // Act
+    let result = ledger.grant_permit(&req);
+
+    // Assert
+    assert_eq!(result, Err(SkipReason::Budget));
+    Ok(())
 }
 
 #[test]

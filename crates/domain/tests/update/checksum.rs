@@ -57,3 +57,16 @@ fn windows_target_uses_zip_archive_name() -> Result<(), VersionError> {
     assert_eq!(name, "skill-issue-0.1.0-x86_64-pc-windows-msvc.zip");
     Ok(())
 }
+
+#[test]
+fn checksum_rejects_utf8_scalar_crossing_the_digest_boundary() {
+    // Arrange
+    let asset = "skill-issue-0.1.0-aarch64-apple-darwin.tar.gz";
+    let sums = format!("{}\u{e9}  {asset}\n", "a".repeat(63));
+
+    // Act
+    let result = checksum_of(&sums, asset);
+
+    // Assert
+    assert_eq!(result, None);
+}

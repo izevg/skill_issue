@@ -77,8 +77,11 @@ fn local_pre_skip(input: &DecisionInputs<'_>) -> Option<SkipReason> {
     if input.empty_candidates {
         return Some(SkipReason::Empty);
     }
-    if !input.preflight_authorized || input.auth_state == AuthorizationState::AuthDenied {
-        return Some(SkipReason::ObservationOnly);
+    if input.auth_state == AuthorizationState::AuthDenied {
+        return Some(SkipReason::AuthFailed);
+    }
+    if !input.preflight_authorized {
+        return Some(SkipReason::PreflightDenied);
     }
     None
 }

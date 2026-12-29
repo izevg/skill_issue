@@ -296,7 +296,7 @@ fn parse_delta_seconds(trimmed: &str) -> (i64, RetryAfterDiagnostic) {
 
 fn split_imf_fields(text: &str) -> Option<(&str, &str, &str, &str, &str)> {
     let (weekday, rest) = text.split_once(", ")?;
-    let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
+    let parts: Vec<&str> = rest.split(' ').collect();
     let [day, month, year, time, gmt] = parts.as_slice() else {
         return None;
     };

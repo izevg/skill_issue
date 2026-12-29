@@ -69,3 +69,99 @@ fn duplicate_frontmatter_key_is_rejected() {
             .any(|d| d.code == SkillIssueCode::DuplicateKey)
     );
 }
+
+#[test]
+fn unquoted_second_mapping_separator_is_invalid() {
+    // Arrange
+    let raw = "---\nname: demo\ndescription: foo: bar\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert_eq!(
+        report.diagnostics[0].code,
+        SkillIssueCode::InvalidFrontmatter
+    );
+}
+
+#[test]
+fn unknown_flow_collection_is_accepted() {
+    // Arrange
+    let raw = "---\nname: demo\ndescription: useful\ncustom: [one, two]\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert!(report.recommendable);
+}
+
+#[test]
+fn unknown_block_collection_is_accepted() {
+    // Arrange
+    let raw = "---\nname: demo\ndescription: useful\ncustom:\n  - one\n  - two\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert!(report.recommendable);
+}
+
+#[test]
+fn conflicts_rejects_nonstring_sequence_members() {
+    // Arrange
+    let raw = "---\nname: demo\ndescription: useful\nconflicts: [other, true]\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert_eq!(
+        report.diagnostics[0].code,
+        SkillIssueCode::InvalidFrontmatter
+    );
+}
+
+#[test]
+fn blank_name_repair_replaces_only_its_value_span() {
+    // Arrange
+    let raw = "---\nname: \"\" # note\ndescription: useful\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert_eq!(
+        report.proposed_repair.as_deref(),
+        Some("---\nname: \"demo\" # note\ndescription: useful\n---\n")
+    );
+}
+
+#[test]
+fn delimiter_only_mixed_line_endings_require_manual_resolution() {
+    // Arrange
+    let raw = "---\r\nid: explicit\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert_eq!(report.diagnostics[0].code, SkillIssueCode::MixedLineEndings);
+}
+
+#[test]
+fn numeric_description_is_rejected_by_typed_validation() {
+    // Arrange
+    use skill_issue_domain::safety::{ParsedFrontmatter, YamlValue, validate_parsed_frontmatter};
+    let parsed = ParsedFrontmatter {
+        fields: [("description".to_owned(), YamlValue::Int(42))].into(),
+    };
+
+    // Act
+    let result = validate_parsed_frontmatter(&parsed);
+
+    // Assert
+    assert_eq!(result, Err(SkillIssueCode::InvalidFrontmatter));
+}

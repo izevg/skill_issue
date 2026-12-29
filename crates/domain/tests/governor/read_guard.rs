@@ -3,6 +3,50 @@ use skill_issue_domain::governor::{
     consume_snapshot, map_workspace_path, observe_touch, snapshot_domains,
 };
 
+macro_rules! rejects_shell_command {
+    ($name:ident, $command:literal) => {
+        #[test]
+        fn $name() {
+            // Arrange
+            let cmd = $command;
+
+            // Act
+            let result = classify_shell_command(cmd, Some(true), Visibility::Complete);
+
+            // Assert
+            assert_eq!(result, ReadClass::UnverifiableRead);
+        }
+    };
+}
+
+rejects_shell_command!(shell_newline_separator_is_unverifiable, "cat a.md\necho hi");
+rejects_shell_command!(shell_cat_double_dash_stdin_is_rejected, "cat -- -");
+rejects_shell_command!(shell_cat_stdin_is_rejected, "cat -");
+rejects_shell_command!(shell_cat_double_quoted_stdin_is_rejected, "cat \"-\"");
+rejects_shell_command!(shell_cat_separator_without_a_file_is_rejected, "cat --");
+
+#[test]
+fn cat_quoted_option_is_a_filtered_read() {
+    // Arrange
+    let cmd = "cat '-n'";
+
+    // Act
+    let result = classify_shell_command(cmd, Some(true), Visibility::Complete);
+
+    // Assert
+    assert_eq!(result, ReadClass::PartialOrFilteredRead("cat"));
+}
+rejects_shell_command!(
+    shell_double_quoted_dollar_expansion_is_rejected,
+    "cat \"$HOME/SKILL.md\""
+);
+rejects_shell_command!(
+    newline_between_cat_and_its_only_operand_is_rejected,
+    "cat\n a.md"
+);
+rejects_shell_command!(cat_double_dash_quoted_stdin_is_rejected, "cat -- '-'");
+rejects_shell_command!(trailing_newline_is_not_a_literal_cat_operand, "cat\n");
+
 #[test]
 fn shell_cat_accepts_exact_16384_byte_command() {
     // Arrange
@@ -24,42 +68,6 @@ fn shell_cat_rejects_16385_byte_command() {
 
     // Act
     let class = classify_shell_command(&cmd, Some(true), Visibility::Complete);
-
-    // Assert
-    assert_eq!(class, ReadClass::UnverifiableRead);
-}
-
-#[test]
-fn shell_newline_separator_is_unverifiable() {
-    // Arrange
-    let cmd = "cat a.md\necho hi";
-
-    // Act
-    let class = classify_shell_command(cmd, Some(true), Visibility::Complete);
-
-    // Assert
-    assert_eq!(class, ReadClass::UnverifiableRead);
-}
-
-#[test]
-fn shell_cat_double_dash_stdin_is_rejected() {
-    // Arrange
-    let cmd = "cat -- -";
-
-    // Act
-    let class = classify_shell_command(cmd, Some(true), Visibility::Complete);
-
-    // Assert
-    assert_eq!(class, ReadClass::UnverifiableRead);
-}
-
-#[test]
-fn shell_double_quoted_dollar_expansion_is_rejected() {
-    // Arrange
-    let cmd = "cat \"$HOME/SKILL.md\"";
-
-    // Act
-    let class = classify_shell_command(cmd, Some(true), Visibility::Complete);
 
     // Assert
     assert_eq!(class, ReadClass::UnverifiableRead);

@@ -4,9 +4,12 @@ pub mod context;
 pub mod shortlist;
 pub mod tokenize;
 
-pub use context::{ApprovedContext, JudgeContextInput, pack_judge_state, redact_secrets};
+pub use context::{
+    ApprovedContext, JudgeContextInput, JudgeStateError, pack_judge_state, redact_secrets,
+};
 pub use shortlist::{
-    DEFAULT_SHORTLIST_MAX, MAX_SHORTLIST_CAP, ShortlistCandidate, ShortlistOutcome, Stage1Mode,
-    baseline_keyword_rank, select_shortlist,
+    DEFAULT_SHORTLIST_MAX, LexicalEvidence, MAX_SHORTLIST_CAP, ShortlistCandidate,
+    ShortlistOutcome, Stage1Mode, baseline_keyword_rank, normalize_lexical_scores,
+    select_shortlist,
 };
 pub use tokenize::{build_fts_terms, enrich_tokens_ru_en, tokenize_query, topic_drift_bps};

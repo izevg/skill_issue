@@ -3,192 +3,15 @@
 use std::collections::BTreeMap;
 
 use crate::DomainError;
+use crate::activation::Tier;
+use crate::governor::touch_set::TouchFocus;
 
 /// Inclusive replay-horizon pruning window (7 days in milliseconds).
 pub const PRUNE_HORIZON_MS: i64 = 604_800_000;
 
-/// Verified harness namespace isolating session IDs across coding agents.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum HarnessNamespace {
-    /// OpenAI Codex harness.
-    Codex,
-    /// Claude Code harness.
-    Claude,
-    /// Cursor harness.
-    Cursor,
-    /// Antigravity harness.
-    Antigravity,
-    /// Other explicitly named harness.
-    Custom(String),
-}
-
-impl HarnessNamespace {
-    /// True when the harness identifier is non-empty.
-    pub fn is_valid(&self) -> bool {
-        match self {
-            Self::Custom(name) => !name.is_empty(),
-            Self::Codex | Self::Claude | Self::Cursor | Self::Antigravity => true,
-        }
-    }
-}
-
-/// Typed host session identity distinguishing root from child/subagent sessions.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum HostIdentity {
-    /// Top-level session ID.
-    Root(String),
-    /// Subagent/child session ID.
-    Child(String),
-}
-
-impl HostIdentity {
-    /// True when the underlying host identifier is non-empty.
-    pub fn is_valid(&self) -> bool {
-        match self {
-            Self::Root(id) | Self::Child(id) => !id.is_empty(),
-        }
-    }
-}
-
-/// Namespaced session lookup key (matches Lean `SessionKey`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SessionKey {
-    /// Harness namespace.
-    pub harness: HarnessNamespace,
-    /// Typed root or child host identity.
-    pub host: HostIdentity,
-}
-
-/// Project and worktree scope isolating sessions across repositories.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ScopeKey {
-    /// Canonical repository/project root identifier.
-    pub project_root: String,
-    /// Worktree identifier within the project.
-    pub worktree_id: String,
-}
-
-impl ScopeKey {
-    /// Constructs a scope key.
-    pub fn new(project_root: impl Into<String>, worktree_id: impl Into<String>) -> Self {
-        Self {
-            project_root: project_root.into(),
-            worktree_id: worktree_id.into(),
-        }
-    }
-
-    /// True when both scope components are non-empty.
-    pub fn is_valid(&self) -> bool {
-        !self.project_root.is_empty() && !self.worktree_id.is_empty()
-    }
-}
-
-/// Verified namespaced session reference including scope and generation.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SessionRef {
-    /// Harness-namespaced host identity.
-    pub key: SessionKey,
-    /// Project/worktree scope.
-    pub scope: ScopeKey,
-    /// Context generation (starts at 1 and increases monotonically).
-    pub generation: u64,
-}
-
-impl SessionRef {
-    /// Validates and constructs a root session reference at generation 1.
-    pub fn try_root(
-        harness: HarnessNamespace,
-        scope: ScopeKey,
-        host_id: impl Into<String>,
-    ) -> Result<Self, DomainError> {
-        let host = HostIdentity::Root(host_id.into());
-        let candidate = Self {
-            key: SessionKey { harness, host },
-            scope,
-            generation: 1,
-        };
-        candidate.validate()?;
-        Ok(candidate)
-    }
-
-    /// Validates and constructs a child session reference at generation 1.
-    pub fn try_child(
-        harness: HarnessNamespace,
-        scope: ScopeKey,
-        child_id: impl Into<String>,
-    ) -> Result<Self, DomainError> {
-        let host = HostIdentity::Child(child_id.into());
-        let candidate = Self {
-            key: SessionKey { harness, host },
-            scope,
-            generation: 1,
-        };
-        candidate.validate()?;
-        Ok(candidate)
-    }
-
-    /// Validates all identity fields and `generation >= 1`.
-    pub fn validate(&self) -> Result<(), DomainError> {
-        if !self.key.harness.is_valid() {
-            return Err(DomainError::EmptyField("harness"));
-        }
-        if !self.key.host.is_valid() {
-            return Err(DomainError::EmptyField("host_id"));
-        }
-        if !self.scope.is_valid() {
-            return Err(DomainError::EmptyField("scope"));
-        }
-        if self.generation < 1 {
-            return Err(DomainError::EmptyField("generation"));
-        }
-        Ok(())
-    }
-
-    /// Returns a copy targeting `generation`.
-    pub fn with_generation(&self, generation: u64) -> Self {
-        Self {
-            key: self.key.clone(),
-            scope: self.scope.clone(),
-            generation,
-        }
-    }
-}
-
-/// Scoped skill identity bound to its content/catalog version hash.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SkillKey {
-    /// Winning catalog root identifier (`global`, `extra:*`, `project:*`).
-    pub scope_root_id: String,
-    /// Stable skill identifier.
-    pub skill_id: String,
-    /// Canonical catalog fingerprint/version hash for this skill revision.
-    pub version_hash: String,
-}
-
-impl SkillKey {
-    /// Constructs a versioned scoped skill key.
-    pub fn new(
-        scope_root_id: impl Into<String>,
-        skill_id: impl Into<String>,
-        version_hash: impl Into<String>,
-    ) -> Self {
-        Self {
-            scope_root_id: scope_root_id.into(),
-            skill_id: skill_id.into(),
-            version_hash: version_hash.into(),
-        }
-    }
-
-    /// Returns the unversioned `(scope_root_id, skill_id)` map key.
-    pub fn slot_id(&self) -> (String, String) {
-        (self.scope_root_id.clone(), self.skill_id.clone())
-    }
-
-    /// True when all key components are non-empty.
-    pub fn is_valid(&self) -> bool {
-        !self.scope_root_id.is_empty() && !self.skill_id.is_empty() && !self.version_hash.is_empty()
-    }
-}
+pub use crate::identity::{
+    HarnessNamespace, HostIdentity, ScopeKey, SessionKey, SessionRef, SkillKey,
+};
 
 /// Authoritative catalog entry separated from per-session bindings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +109,8 @@ pub struct PendingNativeOrigin {
 /// Reserved turn sequence awaiting score or skip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnReservation {
+    /// Catalog revision observed at reservation time.
+    pub catalog_revision: u64,
     /// Authenticated immutable prompt event timestamp.
     pub event_ts_ms: i64,
     /// Allocated generation-scoped turn sequence.
@@ -324,6 +149,8 @@ pub struct PendingSlot {
 pub enum BindingStatus {
     /// Tracked without active recommendation or verified delivery.
     Fresh,
+    /// Scored and eligible for recommendation.
+    Eligible,
     /// Recommended via push hook; not yet verified as delivered.
     Recommended,
     /// Correlated whole-file load requested and awaiting terminal confirmation.
@@ -355,6 +182,23 @@ pub struct BindingRecord {
     pub rec_count: u32,
     /// Armed re-entry flag after dropping below `required_exit_bps`.
     pub reentry_armed: bool,
+    /// Highest applied score observation sequence for this slot.
+    pub applied_seq_floor: u64,
+    /// Latest accepted score and eligibility.
+    pub score: Option<ScoreObservation>,
+}
+
+/// Verified activation result for one catalog binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScoreObservation {
+    /// Observed score in basis points.
+    pub score_bps: u16,
+    /// Smoothed score in basis points.
+    pub ema_bps: u16,
+    /// Verified activation tier.
+    pub tier: Tier,
+    /// Verdict of the current eligibility checks.
+    pub eligible: bool,
 }
 
 impl BindingRecord {
@@ -369,6 +213,8 @@ impl BindingRecord {
             last_recommended_turn: None,
             rec_count: 0,
             reentry_armed: false,
+            applied_seq_floor: 0,
+            score: None,
         }
     }
 }
@@ -411,7 +257,8 @@ impl TerminalPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionState {
     /// Verified session reference and current generation.
-    pub session_ref: SessionRef,
+    pub(in crate::session) session_ref: SessionRef,
+    pub(in crate::session) touch_focus: TouchFocus,
     /// Optional parent session key for forked children.
     pub parent_key: Option<SessionKey>,
     /// Active bindings indexed by `(scope_root_id, skill_id)`.
@@ -429,10 +276,12 @@ pub struct SessionState {
 }
 
 impl SessionState {
-    /// Initializes a live session at generation 1 with empty bindings.
-    pub fn new(session_ref: SessionRef) -> Self {
-        Self {
+    /// Initializes session state for a validated reference, with empty bindings.
+    pub fn new(session_ref: SessionRef) -> Result<Self, DomainError> {
+        session_ref.validate()?;
+        Ok(Self {
             session_ref,
+            touch_focus: TouchFocus::default(),
             parent_key: None,
             bindings: BTreeMap::new(),
             watermark_ms: -1,
@@ -440,7 +289,12 @@ impl SessionState {
             next_turn_seq: 1,
             last_applied_turn_seq: 0,
             cooldown_turns: 2,
-        }
+        })
+    }
+
+    /// Returns the validated reference for this live generation.
+    pub fn session_ref(&self) -> &SessionRef {
+        &self.session_ref
     }
 }
 

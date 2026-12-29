@@ -45,7 +45,7 @@ fn f64_negative_zero_normalizes_to_zero() -> Result<(), DomainError> {
 #[test]
 fn f64_exact_binary_tie_1_32_rounds_half_up_to_313() -> Result<(), DomainError> {
     // Arrange
-    let score = 1.0_f64 / 32.0;
+    let score = f64::from_bits(0x3fa0_0000_0000_0000);
 
     // Act
     let bps = quantize_score_bps(score)?;
@@ -193,3 +193,90 @@ fn json_decimal_rejects_empty_exponent() {
     // Assert
     assert_eq!(result, Err(DomainError::InvalidDecimal("1e".to_string())));
 }
+
+macro_rules! quantization_case {
+    ($name:ident, $quantize:ident, $input:expr, $expected:literal) => {
+        #[test]
+        fn $name() {
+            // Arrange
+            let input = $input;
+
+            // Act
+            let result = $quantize(input);
+
+            // Assert
+            assert_eq!(result, Ok($expected));
+        }
+    };
+}
+
+quantization_case!(
+    binary_below_tie,
+    quantize_score_bps,
+    f64::from_bits(0x3f9f_ffff_ffff_ffff),
+    312
+);
+quantization_case!(
+    binary_above_tie,
+    quantize_score_bps,
+    f64::from_bits(0x3fa0_0000_0000_0001),
+    313
+);
+quantization_case!(binary_positive_zero, quantize_score_bps, 0.0, 0);
+quantization_case!(
+    decimal_below_tie,
+    quantize_json_decimal_bps,
+    "0.350049999",
+    3500
+);
+quantization_case!(decimal_next_tie, quantize_json_decimal_bps, "0.35015", 3502);
+quantization_case!(decimal_minimum_tie, quantize_json_decimal_bps, "0.00005", 1);
+quantization_case!(decimal_negative_half, quantize_json_decimal_bps, "-0.5", 0);
+quantization_case!(
+    decimal_small_negative,
+    quantize_json_decimal_bps,
+    "-1e-9",
+    0
+);
+quantization_case!(
+    decimal_just_above_one,
+    quantize_json_decimal_bps,
+    "1.00001",
+    10000
+);
+quantization_case!(
+    decimal_one_and_half,
+    quantize_json_decimal_bps,
+    "1.5",
+    10000
+);
+quantization_case!(
+    decimal_smt_lower_clamp,
+    quantize_json_decimal_bps,
+    "-0.1",
+    0
+);
+quantization_case!(
+    decimal_smt_upper_clamp,
+    quantize_json_decimal_bps,
+    "1.1",
+    10000
+);
+quantization_case!(
+    decimal_extreme_positive_exp,
+    quantize_json_decimal_bps,
+    "1e2147483648",
+    10000
+);
+quantization_case!(
+    decimal_extreme_negative_exp,
+    quantize_json_decimal_bps,
+    "1e-2147483648",
+    0
+);
+quantization_case!(
+    decimal_extreme_fractional_exp,
+    quantize_json_decimal_bps,
+    "1.5e-999999999999999999999999999999999999999",
+    0
+);

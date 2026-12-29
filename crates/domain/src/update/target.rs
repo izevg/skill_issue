@@ -92,7 +92,7 @@ fn split_canonical_sum_line(line: &str) -> Option<(&str, &str)> {
     if line.len() < 67 {
         return None;
     }
-    let (hash, rest) = line.split_at(64);
+    let (hash, rest) = line.split_at_checked(64)?;
     let name = rest
         .strip_prefix("  ")
         .or_else(|| rest.strip_prefix(" *"))?;

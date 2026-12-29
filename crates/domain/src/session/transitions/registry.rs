@@ -3,10 +3,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::model::{
-    ActiveCatalog, BindingRecord, BindingStatus, EventReceipt, NativeOriginKey, PRUNE_HORIZON_MS,
-    PendingNativeOrigin, SessionKey, SessionRef, SessionState, TransitionOutcome, TurnReservation,
+    ActiveCatalog, BindingRecord, BindingStatus, EventReceipt, HostIdentity, NativeOriginKey,
+    PRUNE_HORIZON_MS, PendingNativeOrigin, SessionKey, SessionRef, SessionState, TransitionOutcome,
+    TurnReservation,
 };
 use crate::DomainError;
+use crate::governor::touch_set::invalidate_focus;
+
+fn matches_fork_scope(parent: &SessionRef, child: &SessionRef) -> bool {
+    child.generation == 1
+        && matches!(child.key.host, HostIdentity::Child(_))
+        && child.key.harness == parent.key.harness
+        && child.scope == parent.scope
+}
 
 /// Authoritative pure registry holding namespaced sessions, tombstones, catalog, and receipts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -64,8 +73,10 @@ impl SessionRegistry {
         receipt: EventReceipt,
         event_ts_ms: i64,
     ) -> Result<TransitionOutcome, DomainError> {
-        target.validate()?;
-        if event_ts_ms < 0
+        let state = SessionState::new(target.clone())?;
+        if !matches!(target.key.host, HostIdentity::Root(_))
+            || !matches!(&receipt, EventReceipt::Start { source_id } if !source_id.is_empty())
+            || event_ts_ms < 0
             || target.generation != 1
             || self.tombstones.contains(&target.key)
             || self.sessions.contains_key(&target.key)
@@ -76,7 +87,7 @@ impl SessionRegistry {
             return Ok(TransitionOutcome::NoOp);
         }
         let key = target.key.clone();
-        self.sessions.insert(key.clone(), SessionState::new(target));
+        self.sessions.insert(key.clone(), state);
         self.record_receipt(&key, receipt, event_ts_ms);
         Ok(TransitionOutcome::Applied)
     }
@@ -89,16 +100,21 @@ impl SessionRegistry {
         receipt: EventReceipt,
         event_ts_ms: i64,
     ) -> TransitionOutcome {
-        if child.validate().is_err()
+        let Ok(mut child_state) = SessionState::new(child.clone()) else {
+            return TransitionOutcome::NoOp;
+        };
+        let expected_receipt = EventReceipt::Fork {
+            generation: parent.generation,
+            child: child.key.clone(),
+        };
+        if !matches_fork_scope(parent, &child)
+            || receipt != expected_receipt
             || !self.can_admit(parent, &receipt, event_ts_ms)
             || self.tombstones.contains(&child.key)
             || self.sessions.contains_key(&child.key)
-            || child.key == parent.key
-            || child.scope != parent.scope
         {
             return TransitionOutcome::NoOp;
         }
-        let mut child_state = SessionState::new(child.clone());
         child_state.parent_key = Some(parent.key.clone());
         self.sessions.insert(child.key, child_state);
         self.record_receipt(&parent.key, receipt, event_ts_ms);
@@ -131,7 +147,12 @@ impl SessionRegistry {
         receipt: EventReceipt,
         event_ts_ms: i64,
     ) -> Result<TransitionOutcome, DomainError> {
-        if target.generation != expected_gen || !self.can_admit(target, &receipt, event_ts_ms) {
+        let expected_receipt = matches!(&receipt, EventReceipt::Invalidate { generation, source_id }
+            if *generation == expected_gen && !source_id.is_empty());
+        if !expected_receipt
+            || target.generation != expected_gen
+            || !self.can_admit(target, &receipt, event_ts_ms)
+        {
             return Ok(TransitionOutcome::NoOp);
         }
         let Some(session) = self.sessions.get_mut(&target.key) else {
@@ -146,6 +167,7 @@ impl SessionRegistry {
         session.next_turn_seq = 1;
         session.last_applied_turn_seq = 0;
         session.latest_prompt_ts_ms = -1;
+        session.touch_focus = invalidate_focus(session.touch_focus);
         for entry in session.bindings.values_mut() {
             let next_status = if entry.status == BindingStatus::Fresh {
                 BindingStatus::Fresh
@@ -156,6 +178,8 @@ impl SessionRegistry {
             reset.status = next_status;
             *entry = reset;
         }
+        self.reservations
+            .retain(|(key, generation, _), _| key != &target.key || *generation != expected_gen);
         self.record_receipt(&target.key, receipt, event_ts_ms);
         Ok(TransitionOutcome::Applied)
     }
@@ -185,7 +209,7 @@ impl SessionRegistry {
         new_catalog: ActiveCatalog,
     ) -> TransitionOutcome {
         let valid_rev = self.catalog.revision == expected_revision
-            && new_catalog.revision == expected_revision.saturating_add(1)
+            && Some(new_catalog.revision) == expected_revision.checked_add(1)
             && self.catalog == *expected_preimage;
         if !valid_rev {
             return TransitionOutcome::NoOp;
@@ -204,6 +228,7 @@ impl SessionRegistry {
                     let mut updated =
                         BindingRecord::fresh(next_key, session.session_ref.generation);
                     updated.status = next_status;
+                    updated.applied_seq_floor = entry.applied_seq_floor;
                     *entry = updated;
                 }
             }
