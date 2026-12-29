@@ -21,25 +21,49 @@ async function installedAction(fixture, cleanup) {
   return { action, capability, url };
 }
 
+async function shortButtonSizes(page) {
+  const sizes = [];
+  for (const viewport of [320, 1440]) {
+    await page.setViewportSize({ width: viewport, height: 812 });
+    for (const name of ['All', 'Pin']) {
+      const bounds = await page.getByRole('button', { name, exact: true }).evaluate(button => {
+        const { width, height } = button.getBoundingClientRect();
+        return { width, height };
+      });
+      sizes.push({ name, viewport, ...bounds });
+    }
+  }
+  return sizes;
+}
+
 async function exerciseLibrary(page, session, connection) {
   await page.getByLabel('Session', { exact: true }).selectOption(session);
   await page.getByRole('heading', { name: 'Session activity' }).waitFor();
+  const viewHeading = await page.locator('#view-title').evaluate(heading => heading.tagName);
+  const detailHeadings = await page.locator('#details :is(h2, h3)').evaluateAll(headings =>
+    headings.map(heading => heading.tagName));
   const activityRow = page.getByRole('row').filter({ hasText: skill });
   const routingReason = await activityRow.getByRole('cell', { name: 'required_match', exact: true }).textContent();
   await page.getByRole('button', { name: 'Library', exact: true }).click();
   const row = page.getByRole('row').filter({ hasText: skill });
+  const buttonSizes = await shortButtonSizes(page);
   const path = 'sessions/' + session;
   const before = await api(connection, path);
   await row.getByRole('button', { name: 'Preview', exact: true }).click();
-  await page.getByRole('region', { name: 'Skill inspection' }).getByRole('heading', { name: skill }).waitFor();
-  const preview = await page.getByRole('region', { name: 'Skill inspection' }).locator('pre').textContent();
+  const inspector = page.getByRole('region', { name: 'Skill inspection' });
+  const heading = inspector.getByRole('heading', { name: skill });
+  await heading.waitFor();
+  const inspectionHeading = await heading.evaluate(node => node.tagName);
+  const preview = await inspector.locator('pre').textContent();
   const afterPreview = await api(connection, path);
   await row.getByRole('button', { name: 'Pin', exact: true }).click();
   await row.getByRole('button', { name: 'Unpin', exact: true }).waitFor();
   await row.getByRole('button', { name: 'Mute', exact: true }).click();
   await row.getByRole('button', { name: 'Unmute', exact: true }).waitFor();
   const afterControls = await api(connection, path);
-  return { before, preview, afterPreview, afterControls, routingReason };
+  return {
+    before, preview, afterPreview, afterControls, routingReason, buttonSizes, viewHeading, detailHeadings, inspectionHeading,
+  };
 }
 
 async function performDoctor(page) {
@@ -95,11 +119,15 @@ async function exerciseConfigAndTheme(page, url) {
   const before = await theme.getAttribute('aria-pressed');
   await theme.click();
   const changed = await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme);
+  await page.getByRole('heading', { name: 'skill-issue', exact: true }).hover();
+  const rest = await theme.evaluate(button => getComputedStyle(button).backgroundColor);
+  await theme.hover();
+  const hovered = await theme.evaluate(button => getComputedStyle(button).backgroundColor);
   await page.reload();
   await page.getByLabel('Bootstrap capability').waitFor();
   const persisted = await theme.getAttribute('aria-pressed');
   const reloaded = await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme);
-  return { copied, configText, before, changed, persisted, reloaded };
+  return { copied, configText, before, changed, persisted, reloaded, rest, hovered };
 }
 
 function sessionState(value) {
@@ -147,6 +175,13 @@ test('installed T3 preview hands off once and controls a real session from Chrom
   expect(Object.hasOwn(denied, 'sessions')).toBe(false);
   expect(library.routingReason).toBe('required_match');
   expect(library.preview).toBe(skillSource);
+  expect(library.viewHeading).toBe('H2');
+  expect(new Set(library.detailHeadings)).toEqual(new Set(['H3']));
+  expect(library.inspectionHeading).toBe('H3');
+  for (const { name, viewport, width, height } of library.buttonSizes) {
+    expect(width, `${name} width at ${viewport}px`).toBeGreaterThanOrEqual(44);
+    expect(height, `${name} height at ${viewport}px`).toBeGreaterThanOrEqual(44);
+  }
   expect(sessionState(library.afterPreview)).toEqual(sessionState(library.before));
   expect(library.afterControls.skills[0]).toMatchObject({
     skill_id: skill, delivery_state: 'recommended', last_reason: 'required_match', pinned: true, muted: true,
@@ -158,6 +193,7 @@ test('installed T3 preview hands off once and controls a real session from Chrom
   });
   expect(config).toMatchObject({ before: 'false', changed: 'dark', persisted: 'true', reloaded: 'dark' });
   expect(config.copied).toBe(config.configText);
+  expect(config.hovered).not.toBe(config.rest);
   expect(replay.status()).toBe(401);
   expect(Object.hasOwn(replayBody, 'token')).toBe(false);
   expect(diagnostics).toEqual([]);

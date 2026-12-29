@@ -57,7 +57,7 @@ export function table(title, columns, records, layout = 'wide') {
 export function panel(title, content, control) {
   const area = element('section', undefined, 'panel');
   const heading = element('div', undefined, 'panel-header');
-  heading.append(element('h2', title));
+  heading.append(element('h3', title));
   if (control) heading.append(control);
   area.append(heading, content);
   return area;
@@ -91,7 +91,7 @@ const displayNumber = value => value == null ? '—' : number.format(value);
 
 function metric(title, ...content) {
   const card = element('section', undefined, 'metric');
-  card.append(element('h2', title), ...content);
+  card.append(element('h3', title), ...content);
   return card;
 }
 

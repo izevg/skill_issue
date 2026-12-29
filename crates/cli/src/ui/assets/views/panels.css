@@ -17,7 +17,7 @@
   padding: 1.05rem 1.2rem;
 }
 
-.panel-header h2, #inspection h2 { font-size: 1.14rem; letter-spacing: -.023em; }
+.panel-header h3, #inspection h3 { font-size: 1.14rem; letter-spacing: -.023em; }
 .panel-header + :is(.table-frame, .panel-body, .empty-state) { border-top: 1px solid var(--line); }
 
 .panel-body, .empty-state { padding: 1.15rem 1.2rem; }
@@ -43,7 +43,7 @@
   overflow-wrap: anywhere;
 }
 
-.metric h2 { color: var(--muted); font-size: .82rem; font-weight: 700; }
+.metric h3 { color: var(--muted); font-size: .82rem; font-weight: 700; }
 .metric-value { font-size: 1.6rem; font-weight: 760; letter-spacing: -.045em; line-height: 1.1; }
 .metric-number { font-variant-numeric: tabular-nums; }
 .scorer-detail { font-size: .91rem; font-weight: 650; }
@@ -151,7 +151,7 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: .3rem; }
 }
 
 #inspection .panel-header { flex-wrap: nowrap; align-items: start; }
-#inspection h2 { padding-block: .45rem; }
+#inspection h3 { padding-block: .45rem; }
 #inspection pre { max-block-size: min(52vh, 32rem); }
 
 pre {

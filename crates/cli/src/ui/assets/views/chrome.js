@@ -70,7 +70,7 @@ export function openPanel(title, children, trigger, close) {
   returnFocusKey = trigger.dataset.focusKey;
   const header = element('div', undefined, 'panel-header');
   const dismiss = action('Close', () => close(true));
-  header.append(element('h2', title), dismiss);
+  header.append(element('h3', title), dismiss);
   const body = element('div', undefined, 'panel-body');
   body.append(...children);
   inspection.replaceChildren(header, body);
