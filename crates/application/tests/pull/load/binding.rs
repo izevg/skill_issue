@@ -17,7 +17,7 @@ impl LoadFixture {
         let session = root_session(id)?;
         let store = started_store(vec![record], &session)?;
         let fs = MemoryFs::default();
-        seed_skill_file(&fs);
+        seed_skill_file(&fs)?;
         Ok(Self {
             session,
             store,
@@ -202,11 +202,10 @@ fn rejects_catalog_version_mismatching_the_resource_manifest() -> Result<(), Str
             0x6c, 0xe1, 0xbd, 0x38,
         ],
     )];
-    if let Ok(encoded) =
+    let encoded =
         skill_issue_domain::identity::encode_skill_content_v1(BODY.as_bytes(), &manifest_for_hash)
-    {
-        fixture.fs.set_digest(encoded, "44".repeat(32).as_str());
-    }
+            .map_err(|e| e.to_string())?;
+    fixture.fs.set_digest(encoded, "44".repeat(32).as_str());
 
     let result = fixture.read_unbound();
 
@@ -287,14 +286,13 @@ fn substring_matches_across_reference_files_are_ambiguous() -> Result<(), String
         ),
     ];
     let fixture = LoadFixture::with_record("tied-reference-heading", record)?;
-    if let Ok(encoded) =
+    let encoded =
         skill_issue_domain::identity::encode_skill_content_v1(BODY.as_bytes(), &resources_for_hash)
-    {
-        fixture.fs.set_digest(
-            encoded,
-            "976c7136488318a00b8f0148dc3a38ba62ac78326bdb7b4616c6050d11e117a1",
-        );
-    }
+            .map_err(|e| e.to_string())?;
+    fixture.fs.set_digest(
+        encoded,
+        "976c7136488318a00b8f0148dc3a38ba62ac78326bdb7b4616c6050d11e117a1",
+    );
     fixture.fs.resources.borrow_mut().extend([
         (
             ("skills/sql-opt".into(), "references/a.md".into()),

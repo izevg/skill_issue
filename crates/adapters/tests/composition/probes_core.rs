@@ -1,7 +1,10 @@
 //! Probes `P1`-`P5` and `M01`: choice sentinels, zero prompt retention, dead owner recovery,
 //! generation-fenced debits, and active scoped winner shadowing (`R15`, `R17`).
 
-use std::{fs, num::NonZeroU32, path::Path, sync::Arc};
+#[path = "../support/sidecar.rs"]
+mod sidecar;
+
+use std::{fs, num::NonZeroU32, sync::Arc};
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -119,14 +122,6 @@ fn extract_skill_ids(payload: &Value) -> TestResult<Vec<String>> {
         .collect()
 }
 
-fn read_if_present(path: &Path) -> TestResult<Vec<u8>> {
-    if path.exists() {
-        Ok(fs::read(path)?)
-    } else {
-        Ok(Vec::new())
-    }
-}
-
 #[test]
 fn p1_choice_sentinel_joins_all_candidates_across_hook_and_mcp_live_and_cached() -> TestResult {
     // Arrange
@@ -199,13 +194,13 @@ fn p2_zero_durable_prompt_retention_across_db_and_wal() -> TestResult {
     let debounced = env.run_prompt("p2", None, &format!("optimize query {marker}"))?;
     let posts = server.finish()?;
     let db_path = env.store.path().to_path_buf();
-    let live_wal = read_if_present(Path::new(&format!("{}-wal", db_path.display())))?;
+    let live_wal = sidecar::read_if_present(&db_path, "-wal")?;
     let conn = Connection::open(&db_path)?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     drop(conn);
     let db_bytes = fs::read(&db_path)?;
-    let wal_after = read_if_present(Path::new(&format!("{}-wal", db_path.display())))?;
-    let shm_after = read_if_present(Path::new(&format!("{}-shm", db_path.display())))?;
+    let wal_after = sidecar::read_if_present(&db_path, "-wal")?;
+    let shm_after = sidecar::read_if_present(&db_path, "-shm")?;
     let needle = marker.as_bytes();
     // Assert
     assert_eq!(

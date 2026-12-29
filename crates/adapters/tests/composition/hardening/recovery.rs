@@ -33,26 +33,27 @@ pub(super) fn abandon_substantive_owner(
     session: &SessionRef,
     turn_seq: u64,
     at: i64,
+    reset_pending: bool,
 ) -> TestResult<PromptOwnerOutcome> {
     store.reserve_and_claim_prompt(&ReservePromptRequest {
         session: session.clone(),
-        prompt_id: "abandoned-reset".into(),
+        prompt_id: "abandoned".into(),
         host_turn_id: None,
         owner_token: "dead-owner".into(),
         request_digest: "dig-abandoned".into(),
         event_ts_ms: at,
         substantive: true,
-        reset_pending: true,
+        reset_pending,
     })?;
     let claimed = store.claim_prompt_owner(&ClaimPromptOwnerRequest {
         session: session.clone(),
-        prompt_id: "abandoned-reset".into(),
+        prompt_id: "abandoned".into(),
         turn_seq,
         catalog_revision: 1,
         owner_token: "dead-owner".into(),
         owner_lease_ms: 2_000,
         substantive: true,
-        reset_pending: true,
+        reset_pending,
         event_ts_ms: at,
     })?;
     Ok(claimed)
@@ -145,7 +146,7 @@ fn r08_current_abandoned_reset_expires_recommendations_after_eight_days() -> Tes
     // Act
     let first = hook_frame(env.run_prompt("first", None, "optimize sql query")?)?;
     env.clock.set(now + 2_000);
-    let claimed = abandon_substantive_owner(&env.store, &env.session, 2, at + 2_000)?;
+    let claimed = abandon_substantive_owner(&env.store, &env.session, 2, at + 2_000, true)?;
     env.clock.set(idle);
     let reopened = SqliteStore::open_with_clock(env.store.path(), env.clock.clone())?;
     let snap = reopened
@@ -163,6 +164,45 @@ fn r08_current_abandoned_reset_expires_recommendations_after_eight_days() -> Tes
     assert_eq!(binding.score, None);
     assert_eq!(binding.last_recommended_turn, None);
     assert!(!binding.reentry_armed);
+    assert_eq!(posts, 1);
+    Ok(())
+}
+
+#[test]
+fn expired_substantive_owner_without_reset_preserves_the_recommendation() -> TestResult {
+    // Arrange
+    let (server, env, now) = live()?;
+    let at = i64::try_from(now)?;
+    let expired = now + 4_001;
+    // Act
+    let first = hook_frame(env.run_prompt("first", None, "optimize sql query")?)?;
+    let before = env
+        .store
+        .load_session_snapshot(&env.session, now)?
+        .ok_or("Missing initial session")?;
+    env.clock.set(now + 2_000);
+    let claimed = abandon_substantive_owner(&env.store, &env.session, 2, at + 2_000, false)?;
+    env.clock.set(expired);
+    let reopened = SqliteStore::open_with_clock(env.store.path(), env.clock.clone())?;
+    let after = reopened
+        .load_session_snapshot(&env.session, expired)?
+        .ok_or("Missing recovered session")?;
+    let binding = after.bindings.first().ok_or("Missing recommendation")?;
+    let posts = server.finish()?;
+    // Assert
+    assert_eq!(first, required("sql-opt"));
+    assert_eq!(claimed, PromptOwnerOutcome::Claimed);
+    assert_eq!(after.last_applied_turn_seq, 2);
+    assert_eq!(after.anchor.map(|a| a.unresolved_substantive), Some(true));
+    assert!(!after.reset_pending);
+    assert_eq!(after.bindings, before.bindings);
+    assert_eq!(after.bindings.len(), 1);
+    assert_eq!(binding.status, BindingStatus::Recommended);
+    assert_eq!(
+        binding.score.map(|s| (s.score_bps, s.ema_bps)),
+        Some((9_500, 9_500))
+    );
+    assert_eq!(binding.last_recommended_turn, Some(1));
     assert_eq!(posts, 1);
     Ok(())
 }
@@ -185,7 +225,7 @@ fn r26_superseded_owner_cannot_invalidate_a_newer_cached_turn_on_reopen() -> Tes
     // Act
     let first = hook_frame(env.run_prompt("first", None, "optimize sql query")?)?;
     env.clock.set(now + 2_000);
-    let claimed = abandon_substantive_owner(&env.store, &env.session, 2, at + 2_000)?;
+    let claimed = abandon_substantive_owner(&env.store, &env.session, 2, at + 2_000, true)?;
     env.clock.set(now + 2_001);
     let newer = handle_user_prompt(&env.push_deps(), &req);
     let before = env
@@ -271,7 +311,7 @@ fn r08_long_idle_reset_preserves_delivery_and_an_unexpired_load() -> TestResult 
     let a = env.store.stage_load_request(&first)?;
     let delivery = env.store.apply_load_terminal_report(&receipt)?;
     let b = env.store.stage_load_request(&second)?;
-    let claimed = abandon_substantive_owner(&env.store, &env.session, 1, at)?;
+    let claimed = abandon_substantive_owner(&env.store, &env.session, 1, at, true)?;
     env.clock.set(idle);
     let reopened = SqliteStore::open_with_clock(env.store.path(), env.clock.clone())?;
     let snap = reopened

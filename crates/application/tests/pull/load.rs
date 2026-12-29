@@ -28,16 +28,15 @@ fn canonical_record() -> skill_issue_application::ports::IndexedSkillRecord {
     record
 }
 
-fn seed_skill_file(fs: &MemoryFs) {
+fn seed_skill_file(fs: &MemoryFs) -> Result<(), String> {
     let root_id = ObjId { dev: 1, ino: 1 };
     let file_id = ObjId { dev: 1, ino: 11 };
     let file_hex = FILE_SHA.trim_start_matches("sha256:");
     let cat_hex = CATALOG_SHA.trim_start_matches("sha256:");
     fs.set_digest(BODY.as_bytes(), file_hex);
-    if let Ok(encoded) = skill_issue_domain::identity::encode_skill_content_v1(BODY.as_bytes(), &[])
-    {
-        fs.set_digest(encoded, cat_hex);
-    }
+    let encoded = skill_issue_domain::identity::encode_skill_content_v1(BODY.as_bytes(), &[])
+        .map_err(|e| e.to_string())?;
+    fs.set_digest(encoded, cat_hex);
     fs.files.borrow_mut().insert(
         "skills/sql-opt/SKILL.md".into(),
         ReadFileResult {
@@ -50,6 +49,7 @@ fn seed_skill_file(fs: &MemoryFs) {
             total_bytes: BODY.len() as u64,
         },
     );
+    Ok(())
 }
 
 fn stage_sql_opt(
@@ -85,7 +85,7 @@ fn cli_load_submits_the_exact_stage_without_confirming_delivery() -> Result<(), 
     let record = canonical_record();
     let store = started_store(vec![record.clone()], &session)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    seed_skill_file(&fs);
+    seed_skill_file(&fs)?;
     store.stages.set(
         (session.clone(), record.key.clone(), 9),
         skill_issue_application::ports::LoadStageOutcome::Staged,
@@ -186,7 +186,7 @@ fn resource_read_anchored_in_skill_dir_slices_utf8_window() -> Result<(), String
     let sref = root_session("ld-res")?;
     let store = started_store(vec![canonical_record()], &sref)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    seed_skill_file(&fs);
+    seed_skill_file(&fs)?;
     fs.resources.borrow_mut().insert(
         ("skills/sql-opt".into(), "guide.md".into()),
         guide_with_digest(&fs, "alpha-beta-gamma", "11".repeat(32).as_str()),
@@ -220,7 +220,7 @@ fn audit_resource_continuation_rejects_changed_bytes_at_same_catalog_revision() 
     let sref = root_session("ld-resource-drift")?;
     let store = started_store(vec![canonical_record()], &sref)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    seed_skill_file(&fs);
+    seed_skill_file(&fs)?;
     let key = ("skills/sql-opt".into(), "guide.md".into());
     fs.resources.borrow_mut().insert(
         key.clone(),
@@ -258,7 +258,7 @@ fn contained_resource_read_rejects_symlink_escape() -> Result<(), String> {
     let sref = root_session("ld-2")?;
     let store = started_store(vec![canonical_record()], &sref)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    seed_skill_file(&fs);
+    seed_skill_file(&fs)?;
     let root_id = DIRECTORY;
     fs.resources.borrow_mut().insert(
         ("skills/sql-opt".into(), "escape.md".into()),

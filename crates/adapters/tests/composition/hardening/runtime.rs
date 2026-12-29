@@ -189,8 +189,13 @@ fn r09_expired_substantive_reset_owner_prevents_stable_ack_on_next_prompt() -> T
     let initial = env.run_prompt("p1", None, "optimize sql query")?;
     let initial_ctx = hook_frame(initial)?;
     env.clock.set(t0 + 2_000);
-    let claimed =
-        super::recovery::abandon_substantive_owner(&env.store, &env.session, 2, t0_i64 + 2_000)?;
+    let claimed = super::recovery::abandon_substantive_owner(
+        &env.store,
+        &env.session,
+        2,
+        t0_i64 + 2_000,
+        true,
+    )?;
     env.clock.set(t0 + 4_001);
     let ok_outcome = handle_user_prompt(
         &env.push_deps(),

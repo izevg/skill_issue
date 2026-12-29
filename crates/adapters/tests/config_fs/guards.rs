@@ -8,6 +8,10 @@ use skill_issue_application::{
 
 use super::{TestResult, central, library};
 
+#[cfg(unix)]
+#[path = "backup_images.rs"]
+mod backup_images;
+
 #[test]
 fn project_override_keys_keep_distinct_canonical_directories() -> TestResult {
     // Arrange

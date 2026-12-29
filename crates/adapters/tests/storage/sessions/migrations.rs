@@ -1,3 +1,6 @@
+#[path = "../../support/sidecar.rs"]
+mod sidecar;
+
 use std::{fs, path::Path};
 
 use rusqlite::{Connection, params};
@@ -287,6 +290,19 @@ fn v2_abandoned_legacy_owner_is_fenced_on_upgrade_without_refunding_debits() -> 
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn a_broken_wal_parent_cannot_pass_as_an_absent_sidecar() -> TestResult {
+    // Arrange
+    let parent = tempfile::NamedTempFile::new()?;
+    let path = parent.path().join("state.db");
+    // Act
+    let result = sidecar::read_if_present(&path, "-wal").map_err(|error| error.kind());
+    // Assert
+    assert_eq!(result, Err(std::io::ErrorKind::NotADirectory));
+    Ok(())
+}
+
 #[test]
 fn v2_held_reader_defers_cleanup_until_retry_and_scrubs_legacy_prompt_bytes() -> TestResult {
     // Arrange
@@ -318,12 +334,7 @@ fn v2_held_reader_defers_cleanup_until_retry_and_scrubs_legacy_prompt_bytes() ->
     let reopened = SqliteStore::open_with_clock(&path, clock)?;
     let pending_after_retry = reopened.cleanup_pending()?;
     let db_bytes = fs::read(&path)?;
-    let wal_path = format!("{}-wal", path.display());
-    let wal_bytes = if Path::new(&wal_path).exists() {
-        fs::read(&wal_path)?
-    } else {
-        Vec::new()
-    };
+    let wal_bytes = sidecar::read_if_present(&path, "-wal")?;
     // Assert
     assert!(pending_while_held);
     assert!(!pending_after_retry);

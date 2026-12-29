@@ -234,7 +234,6 @@ fn bound_prompt_turn_cap_is_shared_with_linked_search() -> TestResult {
         reset_pending: true,
         event_ts_ms: 2,
     })?;
-    assert_eq!(claimed, PromptOwnerOutcome::Claimed);
     let session_id = session.key.canonical_session_id();
     let first = OperationScope::PromptTurn {
         session_id: session_id.clone(),
@@ -266,6 +265,7 @@ fn bound_prompt_turn_cap_is_shared_with_linked_search() -> TestResult {
     // Act
     let linked = store.admit_and_consume_post_permit(&request)?;
     // Assert
+    assert_eq!(claimed, PromptOwnerOutcome::Claimed);
     assert_eq!(linked, PermitAdmission::Denied(SkipReason::Budget));
     Ok(())
 }
