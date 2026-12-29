@@ -42,6 +42,11 @@ fn folder(
     category: &str,
     target: &SkillFileTarget,
 ) -> Result<PathBuf, ApplicationError> {
+    if !root.is_absolute() {
+        return Err(ApplicationError::InvalidArgs(
+            "Backup directory must be absolute".into(),
+        ));
+    }
     match category {
         "repair" => Ok(root
             .join(category)

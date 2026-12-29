@@ -35,9 +35,13 @@ fn observations(
                 .and_then(|answer| answer.get("choice"))
                 .and_then(Value::as_object)
                 .ok_or_else(|| parse_error("SystemOne choice answer is missing or malformed"))?;
+            let sentinel = quantize(choice.get("__none__")).ok_or_else(|| {
+                eprintln!("choice_sentinel_invalid group_id={group_id}");
+                parse_error("SystemOne choice sentinel is missing or invalid")
+            })?;
             let mut rows = collect(candidates, group_id, |key| quantize(choice.get(key)));
             if let Some(first) = rows.first_mut() {
-                first.none_bps = quantize(choice.get("__none__"));
+                first.none_bps = Some(sentinel);
             }
             rows
         }
@@ -78,6 +82,9 @@ pub(super) fn decode(
     let decoded = body.and_then(|bytes| {
         let payload = serde_json::from_slice::<Value>(&bytes)
             .map_err(|_| parse_error("SystemOne response is malformed JSON"))?;
+        if payload.get("error").is_some_and(|value| !value.is_null()) {
+            return Err(parse_error("SystemOne returned an upstream error"));
+        }
         let answers = payload
             .get("answers")
             .and_then(Value::as_object)

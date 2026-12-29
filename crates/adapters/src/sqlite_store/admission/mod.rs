@@ -76,6 +76,9 @@ fn spend(
     req: &PostDebitRequest,
     id: u64,
 ) -> Result<PermitAdmission, ApplicationError> {
+    if let Some(reason) = session::mark_debounce(db, req)? {
+        return Ok(PermitAdmission::Denied(reason));
+    }
     let debit = usage::Debit::resolve(db, &req.grant.scope, &req.endpoint_key)?;
     let Some(debit) = debit else {
         return Ok(PermitAdmission::Denied(SkipReason::Budget));
@@ -83,9 +86,7 @@ fn spend(
     if !debit.has_capacity(db, req)? {
         return Ok(PermitAdmission::Denied(SkipReason::Budget));
     }
-    if let Some(reason) = session::mark_debounce(db, req)? {
-        return Ok(PermitAdmission::Denied(reason));
-    }
+    session::save_debounce(db, req)?;
     debit.consume(db, req, id)?;
     Ok(PermitAdmission::Admitted(CommittedPermit {
         id,

@@ -168,22 +168,46 @@ pub(in crate::sqlite_store::session) fn record_touch(
     touch: TouchSet,
     at: u64,
 ) -> Result<(), ApplicationError> {
-    let next = observe_touch(touch_projection(db, id)?, touch, at);
-    append(
-        db,
-        id,
-        next,
-        FocusEvent::Touch {
-            strong: touch.strong,
-            weak: touch.weak,
-            at,
-        },
-    )?;
+    let previous = touch_projection(db, id)?;
+    let next = observe_touch(previous, touch, at);
+    if next.expires_ms != previous.expires_ms {
+        db.execute("DELETE FROM touch_history WHERE session_pk = ?1", [id])
+            .map_err(sql_error)?;
+    }
+    if next != previous {
+        append(
+            db,
+            id,
+            next,
+            FocusEvent::Touch {
+                strong: touch.strong,
+                weak: touch.weak,
+                at,
+            },
+        )?;
+    }
     db.execute(
         "UPDATE sessions SET updated_at_ms = MAX(updated_at_ms, ?2) WHERE session_pk = ?1",
         params![id, at],
     )
     .map_err(sql_error)?;
+    Ok(())
+}
+
+pub(in crate::sqlite_store::session) fn prune_expired(
+    db: &Connection,
+    now: i64,
+) -> Result<(), ApplicationError> {
+    db.execute(
+        "DELETE FROM touch_history WHERE session_pk IN (
+        SELECT session_pk FROM sessions WHERE touch_expires_ms > 0 AND touch_expires_ms <= ?1
+    )",
+        [now],
+    )
+    .map_err(sql_error)?;
+    db.execute("UPDATE sessions SET touch_revision = touch_revision + (touch_strong_mask != 0 OR touch_weak_mask != 0),
+        touch_strong_mask = 0, touch_weak_mask = 0, touch_expires_ms = 0
+        WHERE touch_expires_ms > 0 AND touch_expires_ms <= ?1", [now]).map_err(sql_error)?;
     Ok(())
 }
 
@@ -207,15 +231,18 @@ pub(in crate::sqlite_store::session) fn consume_focus(
     let now = u64::try_from(at).map_err(|_| {
         ApplicationError::InvalidArgs("Focus consumption timestamp must be nonnegative".into())
     })?;
+    // A compacted journal supplies opaque tokens for its own window. The
+    // stored projection retains covered bits and the durable revision.
+    let previous = touch_projection(db, id)?;
     let next = consume_snapshot(
-        replay.projection,
+        previous,
         token.strong(),
-        snapshot.revision,
+        previous.revision,
         snapshot.expires_ms,
         now,
         reset,
     );
-    if next == replay.projection {
+    if next == previous {
         return Ok(());
     }
     append(

@@ -1,9 +1,10 @@
+mod batch;
 mod wire;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use skill_issue_application::{
     ApplicationError,
-    ports::{PostDebitRequest, SemanticAnchor},
+    ports::{DebounceMark, PostDebitRequest, SemanticAnchor},
 };
 use skill_issue_domain::{
     governor::{InvocationProfile, SkipReason, TouchSet},
@@ -65,7 +66,7 @@ pub(super) struct Change<'a> {
 pub(super) fn reset(db: &Connection, id: &str) -> Result<(), ApplicationError> {
     db.execute(
         "UPDATE sessions SET semantic_anchor_json = NULL, topic_reset_pending = 1,
-        last_admitted_batch_key = NULL, last_admitted_ms = -1, touch_strong_mask = 0,
+        last_admitted_batch_key = NULL, last_admitted_batch_json = NULL, last_admitted_ms = -1, touch_strong_mask = 0,
         touch_weak_mask = 0, touch_covered_mask = 0, touch_revision = 0, touch_expires_ms = 0
         WHERE session_pk = ?1",
         [id],
@@ -104,14 +105,63 @@ pub(in crate::sqlite_store) fn mark_debounce(
     {
         return Ok(Some(SkipReason::Duplicate));
     }
-    let id = pk(&target.key);
-    let key = hex(&key_hash(&mark.batch_identity));
-    if within_debounce(db, req, &id, &key)? {
+    if within_debounce(
+        db,
+        req,
+        &pk(&target.key),
+        &hex(&key_hash(&mark.batch_identity)),
+    )? {
         return Ok(Some(SkipReason::Debounced));
     }
-    db.execute("UPDATE sessions SET last_admitted_batch_key = ?2, last_admitted_ms = ?3 WHERE session_pk = ?1",
-        params![id, key, mark.admitted_ms]).map_err(sql_error)?;
     Ok(None)
+}
+
+pub(in crate::sqlite_store) fn save_debounce(
+    db: &Connection,
+    req: &PostDebitRequest,
+) -> Result<(), ApplicationError> {
+    let Some((target, mark)) = &req.debounce else {
+        return Ok(());
+    };
+    let key = hex(&key_hash(&mark.batch_identity));
+    let body = encode(&batch::Batch::from(&mark.batch_identity))?;
+    db.execute(
+        "UPDATE sessions SET last_admitted_batch_key = ?2, last_admitted_ms = ?3,
+        last_admitted_batch_json = ?4 WHERE session_pk = ?1",
+        params![pk(&target.key), key, mark.admitted_ms, body],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
+pub(in crate::sqlite_store) fn load_debounce(
+    db: &Connection,
+    target: &SessionRef,
+) -> Result<Option<DebounceMark>, ApplicationError> {
+    let stored = db
+        .query_row(
+            "SELECT last_admitted_batch_json, last_admitted_ms FROM sessions WHERE session_pk = ?1
+        AND project_key = ?2 AND worktree_path = ?3 AND context_generation = ?4
+        AND last_admitted_batch_json IS NOT NULL",
+            params![
+                pk(&target.key),
+                target.scope.project_root,
+                target.scope.worktree_id,
+                target.generation
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    stored
+        .map(|(body, admitted_ms)| {
+            Ok(DebounceMark {
+                generation: target.generation,
+                batch_identity: decode::<batch::Batch>(&body)?.into(),
+                admitted_ms,
+            })
+        })
+        .transpose()
 }
 
 fn within_debounce(

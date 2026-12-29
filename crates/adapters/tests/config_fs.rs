@@ -1,5 +1,10 @@
 use std::{error::Error, fs, path::Path};
 
+#[path = "config_fs/application.rs"]
+mod application;
+#[path = "config_fs/guards.rs"]
+mod guards;
+
 use skill_issue_adapters::{config::CentralConfig, library_fs::ContainedLibraryFs};
 use skill_issue_application::{
     ApplicationError,
@@ -246,6 +251,16 @@ fn named_component_depth_is_bounded() -> TestResult {
 
 #[cfg(unix)]
 fn repair_request(lib: &Library) -> TestResult<GuardedReplaceRequest> {
+    prepare_repair(lib, |text| {
+        text.replace("Format tables", "Format spreadsheet tables")
+    })
+}
+
+#[cfg(unix)]
+fn prepare_repair(
+    lib: &Library,
+    proposed: impl FnOnce(&str) -> String,
+) -> TestResult<GuardedReplaceRequest> {
     let path = "skills/format/SKILL.md";
     let target = SkillFileTarget {
         scope_root_id: "global".into(),
@@ -254,9 +269,7 @@ fn repair_request(lib: &Library) -> TestResult<GuardedReplaceRequest> {
     };
     let read = lib.adapter.read_contained_file(&lib.root, path)?;
     let (before, _) = lib.adapter.probe_target("global", "format", path)?;
-    let content = read
-        .content
-        .replace("Format tables", "Format spreadsheet tables");
+    let content = proposed(&read.content);
     let post_hash = lib.adapter.sha256_hex(content.as_bytes());
     let backup_id = lib.adapter.create_durable_backup(&BackupCreateRequest {
         target: target.clone(),

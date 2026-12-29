@@ -95,11 +95,11 @@ fn replace_locked(
     directory: &Path,
     req: &GuardedReplaceRequest,
 ) -> Result<PatchOutcome, ApplicationError> {
-    let file = regular_child(parent)?;
-    let before = snapshot(parent, &file)?;
-    if before != req.expected_pre {
+    let path = &req.target.target_rel_path;
+    if !verify_preimage(root.duplicate()?, path, &req.expected_pre)? {
         return Ok(PatchOutcome::PreImageMismatch);
     }
+    let file = regular_child(parent)?;
     let bytes = req.proposed_content.as_bytes();
     let hash = sha256_hex(bytes);
     let proposed = GuardedTargetSnapshot {
@@ -113,7 +113,7 @@ fn replace_locked(
         return Ok(PatchOutcome::PostImageMismatch);
     }
     backups::verify(directory, &file.path, req, &hash)?;
-    let recheck = || verify_preimage(root, &req.target.target_rel_path, &before);
+    let recheck = || verify_preimage(root, path, &req.expected_pre);
     let Some(staged) = walk::replace(parent, "SKILL.md", &file, bytes, recheck)? else {
         return Ok(PatchOutcome::PreImageMismatch);
     };

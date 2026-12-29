@@ -4,9 +4,13 @@ use std::{
     thread,
 };
 
+#[path = "permits/guards.rs"]
+mod guards;
+
 use skill_issue_application::ports::{
     BreakerFence, BreakerFinalizeRequest, ClaimProbeRequest, DebounceMark, FenceResult,
-    PermitAdmission, PostDebitRequest, ReservePromptRequest, StateStorePort,
+    LifecycleTransition, PermitAdmission, PostDebitRequest, ReservePromptRequest, SessionEventMeta,
+    StateStorePort,
 };
 use skill_issue_domain::{
     breaker::{BreakerMode, BreakerParams, BreakerState, CompletionOutcome, TripOrigin},
@@ -53,7 +57,7 @@ fn unbound(operation_id: &str) -> OperationScope {
 }
 
 #[test]
-fn adaptive_debounce_survives_a_reopen_without_storing_judge_text() -> TestResult {
+fn adaptive_debounce_survives_a_reopen_with_the_approved_key() -> TestResult {
     // Arrange
     let (_directory, store) = database()?;
     let session = session()?;
@@ -65,7 +69,6 @@ fn adaptive_debounce_survives_a_reopen_without_storing_judge_text() -> TestResul
         turn_seq: None,
     };
     let mut req = permit_request(scope, 1_000);
-    req.grant.config.max_posts_per_minute = PostLimit::Unlimited;
     req.grant.config.debounce_ms = 1_500;
     let identity = super::cache::key(skill_issue_application::scoring::scope_digest_for_bound(
         &session,
@@ -80,22 +83,47 @@ fn adaptive_debounce_survives_a_reopen_without_storing_judge_text() -> TestResul
     let reopened = skill_issue_adapters::sqlite_store::SqliteStore::open(store.path())?;
     req.grant.now_ms = 1_050;
     req.debounce = Some((
-        session,
+        session.clone(),
         DebounceMark {
             admitted_ms: 1_050,
-            ..mark
+            ..mark.clone()
         },
     ));
     // Act
     let repeated = reopened.admit_and_consume_post_permit(&req)?;
+    let mut new_mark = req.debounce.take().ok_or("Missing debounce mark")?;
+    new_mark
+        .1
+        .batch_identity
+        .rendered_state
+        .push_str(" updated");
+    req.debounce = Some(new_mark);
+    let other_batch = reopened.admit_and_consume_post_permit(&req)?;
+    let restored = reopened.load_debounce_mark(&session)?;
     let db = rusqlite::Connection::open(reopened.path())?;
     let (stored, debits): (String, u64) = db.query_row(
         "SELECT last_admitted_batch_key, (SELECT COUNT(*) FROM endpoint_debits) FROM sessions",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    reopened.apply_lifecycle(&LifecycleTransition::Compact {
+        meta: SessionEventMeta {
+            session: session.clone(),
+            source_id: "compacted".into(),
+            event_ts_ms: 1_051,
+        },
+        expected_gen: session.generation,
+    })?;
+    let next = skill_issue_domain::session::SessionRef {
+        generation: session.generation + 1,
+        ..session
+    };
+    let reset = reopened.load_debounce_mark(&next)?;
     // Assert
     assert_eq!(repeated, PermitAdmission::Denied(SkipReason::Debounced));
+    assert_eq!(other_batch, PermitAdmission::Denied(SkipReason::Budget));
+    assert_eq!(restored, Some(mark));
+    assert_eq!(reset, None);
     assert_eq!(debits, 1);
     assert_eq!(stored.len(), 64);
     assert!(stored.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -265,10 +293,21 @@ fn verified_after_embargo_auth_preserves_retry_deadline() -> TestResult {
     // Act
     let changed = store.finalize_breaker_outcome(&denied)?;
     let durable = store.load_breaker(ENDPOINT)?;
+    let mut claim = ClaimProbeRequest {
+        endpoint_key: ENDPOINT.into(),
+        owner: "at-release".into(),
+        params: BreakerParams::default(),
+        now_ms: 130_000,
+    };
+    let blocked = store.claim_breaker_probe(&claim)?;
+    claim.now_ms += 1;
+    let released = store.claim_breaker_probe(&claim)?;
     // Assert
     assert_eq!(changed, FenceResult::Accepted(durable.clone()));
     assert_eq!(durable.trip_origin, Some(TripOrigin::Auth));
     assert_eq!(durable.retry_until_ms, 130_001);
+    assert_eq!(blocked, None);
+    assert!(released.is_some());
     Ok(())
 }
 

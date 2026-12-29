@@ -44,7 +44,7 @@ fn project(
     row: &IndexedSkillRecord,
 ) -> Result<SearchText, ApplicationError> {
     let staged = fs.read_contained_file(root, &row.rel_path)?;
-    if staged.sha256 != row.digest
+    if format!("sha256:{}", staged.sha256) != row.digest
         || staged.total_bytes != row.bytes
         || root.priority != row.scope_priority
     {

@@ -1,5 +1,10 @@
 use std::{fs, path::Path};
 
+#[path = "sessions/catalog.rs"]
+mod catalog;
+#[path = "sessions/lifecycle.rs"]
+mod lifecycle;
+
 use skill_issue_adapters::{library_fs::ContainedLibraryFs, sqlite_store::SqliteStore};
 use skill_issue_application::{
     library::index::{IndexDeps, index_library},
@@ -29,22 +34,34 @@ fn scoring_consumes_the_original_focus_and_preserves_newer_touches() -> TestResu
     let (_dir, store) = database()?;
     let session = session()?;
     start(&store, &session)?;
-    store.record_workspace_touch(&session, "first-read", TouchSet { strong: 1, weak: 0 }, 10)?;
+    store.record_workspace_touch(&session, "old-window", TouchSet { strong: 8, weak: 0 }, 10)?;
+    let onset = 300_010;
+    store.record_workspace_touch(
+        &session,
+        "first-read",
+        TouchSet { strong: 1, weak: 0 },
+        onset,
+    )?;
     let snapshot = store
-        .load_session_snapshot(&session, 11)?
+        .load_session_snapshot(&session, onset + 1)?
         .ok_or("Missing session")?;
     let prompt = ReservePromptRequest {
         session: session.clone(),
         prompt_id: "prompt".into(),
         request_digest: "prompt-digest".into(),
-        event_ts_ms: 12,
+        event_ts_ms: i64::try_from(onset + 2)?,
         substantive: true,
         reset_pending: false,
         owner_token: "turn-owner".into(),
     };
     store.reserve_and_claim_prompt(&prompt)?;
     let resumed = SqliteStore::open(store.path())?;
-    resumed.record_workspace_touch(&session, "later-read", TouchSet { strong: 2, weak: 4 }, 13)?;
+    resumed.record_workspace_touch(
+        &session,
+        "later-read",
+        TouchSet { strong: 2, weak: 4 },
+        onset + 3,
+    )?;
     let commit = ScoredTurnCommit {
         session: session.clone(),
         prompt_id: prompt.prompt_id,
@@ -59,7 +76,7 @@ fn scoring_consumes_the_original_focus_and_preserves_newer_touches() -> TestResu
         consume_focus: true,
         reset_covered: false,
         required_exit_bps: 5_000,
-        event_ts_ms: 12,
+        event_ts_ms: prompt.event_ts_ms,
         new_anchor: None,
         invalidate_anchor: false,
         reset_pending: false,
@@ -67,7 +84,7 @@ fn scoring_consumes_the_original_focus_and_preserves_newer_touches() -> TestResu
     // Act
     let result = resumed.commit_scored_turn(&commit)?;
     let after = store
-        .load_session_snapshot(&session, 14)?
+        .load_session_snapshot(&session, onset + 4)?
         .ok_or("Missing committed session")?;
     // Assert
     assert_eq!(result, FenceResult::Accepted(()));

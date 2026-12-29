@@ -15,7 +15,7 @@ use crate::digest::sha256_hex;
 
 pub(super) use delivery::{native_read, stage_load, terminal};
 pub(super) use state::{registry, save_bindings};
-pub(super) use topic::{mark_debounce, touch};
+pub(super) use topic::{load_debounce, mark_debounce, save_debounce, touch};
 pub(super) use turn::{finish, reserve, score, skip};
 
 pub(super) fn opaque_pk(scope_id: &str) -> String {
@@ -147,7 +147,11 @@ pub(super) fn lifecycle(
         params![key, occurrence],
     )
     .map_err(sql_error)?;
-    self::event(db, target, "session_changed", at).map(|()| LifecycleCommitOutcome::Applied)
+    let current = registry
+        .sessions
+        .get(&target.key)
+        .map_or(target, |state| state.session_ref());
+    self::event(db, current, "session_changed", at).map(|()| LifecycleCommitOutcome::Applied)
 }
 
 fn save_lifecycle(
@@ -159,7 +163,7 @@ fn save_lifecycle(
 ) -> Result<(), ApplicationError> {
     if let Some(current) = registry.sessions.get(&target.key) {
         state::save_state(db, current, at)?;
-        state::save_bindings(db, current, at as u64)?;
+        state::save_bindings(db, current, u64::try_from(at).unwrap_or(0))?;
         state::save_receipts(db, registry, &target.key)?;
     } else {
         state::retire(db, &target.key)?;
@@ -218,6 +222,7 @@ pub(super) fn prune(db: &Connection, now_ms: i64) -> Result<usize, ApplicationEr
         [now_ms.saturating_sub(14 * 86_400_000)],
     )
     .map_err(sql_error)?;
+    state::prune_expired(db, now_ms)?;
     prune_idle(db, now_ms)
 }
 

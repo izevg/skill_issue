@@ -253,7 +253,7 @@ pub(super) fn health(db: &Connection) -> Result<StoreHealth, ApplicationError> {
         [], |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(sql_error)?;
     Ok(StoreHealth {
-        wal_and_fts_ok: wal == "wal",
+        wal_and_fts_ok: wal.eq_ignore_ascii_case("wal"),
         catalog_revision: revision(db)?,
         indexed_skills,
         issue_count,

@@ -148,15 +148,7 @@ impl LibraryFsPort for ContainedLibraryFs {
         literal_operand: &str,
     ) -> Result<Option<String>, ApplicationError> {
         let root = Node::anchor(Path::new(workspace_root))?;
-        let rel = relative_operand(&root.path, literal_operand)?;
-        match walk::resolve(root, &rel) {
-            Ok(file) => Ok(Some(file.components.join("/"))),
-            Err(ApplicationError::ContainmentDenied {
-                code: "BROKEN_SYMLINK",
-                ..
-            }) => Ok(None),
-            Err(error) => Err(error),
-        }
+        Ok(resolve_operand(root, literal_operand)?.map(|file| file.components.join("/")))
     }
 
     fn stat_skill_artifact(
@@ -165,22 +157,17 @@ impl LibraryFsPort for ContainedLibraryFs {
         canonical_path: &str,
     ) -> Result<Option<ArtifactStat>, ApplicationError> {
         let root = self.root_node(scope_root_id)?;
-        let rel = relative_operand(&root.path, canonical_path)?;
-        let found = match walk::resolve(root, &rel) {
-            Ok(found) => found,
-            Err(ApplicationError::ContainmentDenied {
-                code: "BROKEN_SYMLINK",
-                ..
-            }) => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(found) = resolve_operand(root, canonical_path)? else {
+            return Ok(None);
         };
-        if found.node.path != Path::new(canonical_path) || found.node.is_dir {
+        if found.node.is_dir {
             return Ok(None);
         }
+        let limit = file_limit(&found.components.join("/"));
         let path = found.node.path.to_string_lossy().into_owned();
-        let read = stage(found, file_limit(&rel))?;
+        let read = stage(found, limit)?;
         Ok(Some(ArtifactStat {
-            digest: read.sha256,
+            digest: format!("sha256:{}", read.sha256),
             file_handle: read.file_obj_id.ino,
             utf8_bytes: read.total_bytes,
             canonical_path: path,
@@ -188,18 +175,39 @@ impl LibraryFsPort for ContainedLibraryFs {
     }
 }
 
-fn relative_operand(anchor: &Path, operand: &str) -> Result<String, ApplicationError> {
+fn resolve_operand(root: Node, operand: &str) -> Result<Option<Walked>, ApplicationError> {
+    let Some(rel) = relative_operand(&root.path, operand) else {
+        return Ok(None);
+    };
+    match walk::resolve(root, &rel) {
+        Ok(found) => Ok(Some(found)),
+        Err(ApplicationError::ContainmentDenied { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn relative_operand(anchor: &Path, operand: &str) -> Option<String> {
     let path = Path::new(operand);
     if !path.is_absolute() {
-        return Ok(operand.to_owned());
+        return Some(operand.to_owned());
     }
-    let relative = path
-        .strip_prefix(anchor)
-        .map_err(|_| denied(WalkOutcome::EscapeDenied))?;
+    let prefix = if path.starts_with(anchor) {
+        anchor
+    } else {
+        path.ancestors()
+            .skip(1)
+            .find(|prefix| canonical_anchor(prefix, anchor))?
+    };
+    let Ok(relative) = path.strip_prefix(prefix) else {
+        return None;
+    };
     relative
         .to_str()
         .map(|value| value.replace(std::path::MAIN_SEPARATOR, "/"))
-        .ok_or_else(|| denied(WalkOutcome::EscapeDenied))
+}
+
+fn canonical_anchor(prefix: &Path, anchor: &Path) -> bool {
+    dunce::canonicalize(prefix).is_ok_and(|resolved| resolved == anchor)
 }
 
 fn file_limit(rel: &str) -> u64 {

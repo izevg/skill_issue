@@ -106,16 +106,27 @@ fn migrate(db: &Connection) -> Result<(), ApplicationError> {
         .map_err(sql_error)?;
     match version {
         0 => db
-            .execute_batch(concat!(
-                include_str!("schema.sql"),
-                "\nPRAGMA user_version = 1;"
-            ))
-            .map_err(sql_error),
-        1 => Ok(()),
+            .execute_batch(include_str!("schema.sql"))
+            .map_err(sql_error)
+            .and_then(|()| migrate_v2(db)),
+        1 => migrate_v2(db),
+        2 => Ok(()),
         _ => Err(ApplicationError::StoreUnavailable(format!(
             "Unsupported SQLite schema version {version}"
         ))),
     }
+}
+
+fn migrate_v2(db: &Connection) -> Result<(), ApplicationError> {
+    db.execute_batch(
+        "ALTER TABLE sessions ADD COLUMN last_admitted_batch_json TEXT;
+         UPDATE skills SET file_sha256 = 'sha256:' || file_sha256 WHERE length(file_sha256) = 64;
+         UPDATE session_skill_states SET pending_file_sha256 = 'sha256:' || pending_file_sha256
+          WHERE length(pending_file_sha256) = 64;
+         CREATE INDEX idx_touch_history_session ON touch_history(session_pk, touch_seq);
+         PRAGMA user_version = 2;",
+    )
+    .map_err(sql_error)
 }
 
 fn sql_error(error: rusqlite::Error) -> ApplicationError {
@@ -227,11 +238,9 @@ impl StateStorePort for SqliteStore {
 
     fn load_debounce_mark(
         &self,
-        _target: &SessionRef,
+        target: &SessionRef,
     ) -> Result<Option<DebounceMark>, ApplicationError> {
-        // The port's return type contains the complete judge text. SQLite stores
-        // only its identity digest and compares it during transactional admission.
-        Ok(None)
+        self.read(|db| session::load_debounce(db, target))
     }
 
     fn stage_load_request(
@@ -299,7 +308,7 @@ impl StateStorePort for SqliteStore {
     ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
         self.read(|db| {
             if catalog::revision(db)? != revision {
-                return Err(ApplicationError::PreImageMismatch(
+                return Err(ApplicationError::SessionBindingConflict(
                     "Catalog revision changed".into(),
                 ));
             }

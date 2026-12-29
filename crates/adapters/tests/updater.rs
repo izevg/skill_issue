@@ -1,5 +1,7 @@
 #![cfg(all(unix, debug_assertions))]
 
+#[path = "updater/network.rs"]
+mod network;
 mod support;
 
 use std::{fs, net::TcpListener, path::Path};

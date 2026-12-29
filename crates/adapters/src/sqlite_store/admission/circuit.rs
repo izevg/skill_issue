@@ -119,18 +119,27 @@ fn save(
     endpoint: &str,
     state: &BreakerState,
     now_ms: i64,
+    outcome: Option<CompletionOutcome>,
 ) -> Result<(), ApplicationError> {
     let row = State::from(state);
+    let error = outcome.and_then(error_kind);
     db.execute(
         "INSERT INTO circuit_breaker (endpoint_key, state, consecutive_fails, opened_at_ms, open_until_ms,
-            retry_until_ms, probe_owner, probe_lease_until_ms, probe_epoch, trip_origin, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            retry_until_ms, probe_owner, probe_lease_until_ms, probe_epoch, trip_origin, updated_at_ms,
+            last_error_kind, last_error_at_ms, last_success_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+            ?12, CASE WHEN ?12 IS NOT NULL THEN ?11 END, CASE WHEN ?13 AND ?12 IS NULL THEN ?11 END)
          ON CONFLICT(endpoint_key) DO UPDATE SET state = excluded.state, consecutive_fails = excluded.consecutive_fails,
             opened_at_ms = excluded.opened_at_ms, open_until_ms = excluded.open_until_ms,
             retry_until_ms = MAX(circuit_breaker.retry_until_ms, excluded.retry_until_ms),
             probe_owner = excluded.probe_owner, probe_lease_until_ms = excluded.probe_lease_until_ms,
-            probe_epoch = excluded.probe_epoch, trip_origin = excluded.trip_origin, updated_at_ms = excluded.updated_at_ms",
-        params![endpoint, row.mode, row.failures, row.opened, row.until, row.retry, row.owner, row.lease, row.epoch, row.origin, now_ms],
+            probe_epoch = excluded.probe_epoch, trip_origin = excluded.trip_origin,
+            updated_at_ms = MAX(circuit_breaker.updated_at_ms, excluded.updated_at_ms),
+            last_error_kind = CASE WHEN ?13 THEN excluded.last_error_kind ELSE circuit_breaker.last_error_kind END,
+            last_error_at_ms = COALESCE(excluded.last_error_at_ms, circuit_breaker.last_error_at_ms),
+            last_success_at_ms = COALESCE(excluded.last_success_at_ms, circuit_breaker.last_success_at_ms)",
+        params![endpoint, row.mode, row.failures, row.opened, row.until, row.retry, row.owner, row.lease, row.epoch, row.origin, now_ms,
+            error, outcome.is_some()],
     ).map_err(sql_error)?;
     feed::event(
         db,
@@ -141,18 +150,37 @@ fn save(
     )
 }
 
+fn error_kind(outcome: CompletionOutcome) -> Option<&'static str> {
+    Some(match outcome {
+        CompletionOutcome::Success => return None,
+        CompletionOutcome::Transport => "transport",
+        CompletionOutcome::Timeout => "timeout",
+        CompletionOutcome::Http5xx => "transient_http",
+        CompletionOutcome::Parse => "parse",
+        CompletionOutcome::Http429 { .. } => "http_429",
+        CompletionOutcome::Auth => "auth",
+        CompletionOutcome::LocalPolicyDenied => "local_policy_denied",
+    })
+}
+
+fn clock_floor(db: &Connection, endpoint: &str, now: i64) -> Result<i64, ApplicationError> {
+    db.query_row("SELECT MAX(?2, COALESCE((SELECT updated_at_ms FROM circuit_breaker WHERE endpoint_key = ?1), 0))",
+        params![endpoint, now], |row| row.get(0)).map_err(sql_error)
+}
+
 pub(in crate::sqlite_store) fn claim(
     db: &Connection,
     req: &ClaimProbeRequest,
 ) -> Result<Option<ClaimedProbe>, ApplicationError> {
     let live = breaker(db, &req.endpoint_key)?;
-    if req.now_ms < live.retry_until_ms {
+    let now = clock_floor(db, &req.endpoint_key, req.now_ms)?;
+    if now < live.retry_until_ms {
         return Ok(None);
     }
-    let Some(next) = claim_probe(&live, req.params, &req.owner, req.now_ms) else {
+    let Some(next) = claim_probe(&live, req.params, &req.owner, now) else {
         return Ok(None);
     };
-    save(db, &req.endpoint_key, &next, req.now_ms)?;
+    save(db, &req.endpoint_key, &next, now, None)?;
     Ok(Some(ClaimedProbe {
         epoch: next.epoch,
         breaker: next,
@@ -234,13 +262,31 @@ pub(in crate::sqlite_store) fn complete(
     db: &Connection,
     req: &BreakerFinalizeRequest,
 ) -> Result<FenceResult<BreakerState>, ApplicationError> {
+    let now_ms = clock_floor(db, &req.endpoint_key, req.now_ms)?;
+    let req = BreakerFinalizeRequest {
+        now_ms,
+        ..req.clone()
+    };
     let current = breaker(db, &req.endpoint_key)?;
-    let Some(next) = authorized_transition(db, req, &current)? else {
+    let Some(next) = authorized_transition(db, &req, &current)? else {
         return Ok(FenceResult::StaleFence);
     };
-    save(db, &req.endpoint_key, &next, req.now_ms)?;
+    let diagnostic = req
+        .paired_auth
+        .as_ref()
+        .map_or(req.outcome, |_| CompletionOutcome::Auth);
+    save(db, &req.endpoint_key, &next, now_ms, Some(diagnostic))?;
+    finish_permits(db, &req, &next)?;
+    Ok(FenceResult::Accepted(next))
+}
+
+fn finish_permits(
+    db: &Connection,
+    req: &BreakerFinalizeRequest,
+    next: &BreakerState,
+) -> Result<(), ApplicationError> {
     let embargo = matches!(req.outcome, CompletionOutcome::Http429 { .. })
-        .then(|| encode(&State::from(&next)))
+        .then(|| encode(&State::from(next)))
         .transpose()?;
     if let Some(permit) = &req.permit {
         db.execute(
@@ -256,5 +302,5 @@ pub(in crate::sqlite_store) fn complete(
         )
         .map_err(sql_error)?;
     }
-    Ok(FenceResult::Accepted(next))
+    Ok(())
 }

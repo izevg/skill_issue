@@ -1,3 +1,7 @@
+#[path = "systemone/boundaries.rs"]
+mod boundaries;
+#[path = "systemone/debounce.rs"]
+mod debounce;
 mod support;
 
 use std::collections::VecDeque;

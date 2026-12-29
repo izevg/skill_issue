@@ -48,14 +48,31 @@ impl Scanner<'_> {
         }
         for name in names {
             let path = descendant_path(rel, &name);
-            let current = walk::resolve(self.anchor.duplicate()?, &path)?.node;
-            if current.is_dir {
-                self.enter(&current)?;
-                self.scan(&current, &path, root_id, skills)?;
-                self.ancestors.remove(&current.id);
+            match self.scan_entry(&path, root_id, skills) {
+                Ok(()) => {}
+                Err(error @ ApplicationError::ContainmentDenied { .. }) => {
+                    eprintln!("Skipping skill library entry {path:?}: {error}");
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(())
+    }
+
+    fn scan_entry(
+        &mut self,
+        path: &str,
+        root_id: &str,
+        skills: &mut Vec<RawSkillFile>,
+    ) -> Result<(), ApplicationError> {
+        let current = walk::resolve(self.anchor.duplicate()?, path)?.node;
+        if !current.is_dir {
+            return Ok(());
+        }
+        self.enter(&current)?;
+        let result = self.scan(&current, path, root_id, skills);
+        self.ancestors.remove(&current.id);
+        result
     }
 
     fn enter(&mut self, dir: &Node) -> Result<(), ApplicationError> {
@@ -99,7 +116,7 @@ impl Scanner<'_> {
             observations: read.observations,
             content_fingerprint: fingerprint(read.content.as_bytes(), &resources)?,
             content: read.content,
-            file_sha256: read.sha256,
+            file_sha256: format!("sha256:{}", read.sha256),
             bytes: read.total_bytes,
             resources,
         })
