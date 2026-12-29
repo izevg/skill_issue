@@ -1,4 +1,5 @@
 mod live_eval;
+mod replay_validity;
 
 use std::{fs, path::Path, process::Output};
 

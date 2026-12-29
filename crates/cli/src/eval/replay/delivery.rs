@@ -28,10 +28,8 @@ impl DeliveryReplay {
             .map(|(id, state)| (id.clone(), self.session(row, id, state)))
             .collect();
         let active = projected.get(current).cloned().unwrap_or_else(|| json!({}));
-        for arm in ["E2", "E5"] {
-            outcome[arm]["delivery_state_by_session"] = json!(projected);
-            outcome[arm]["delivery_state"] = active.clone();
-        }
+        outcome["delivery_state_by_session"] = json!(projected);
+        outcome["delivery_state"] = active;
         Ok(())
     }
 

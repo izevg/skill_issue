@@ -1,3 +1,5 @@
+mod lifecycle;
+
 use std::fs;
 
 use serde_json::{Value, json};
@@ -29,11 +31,7 @@ use super::{
 
 impl Engine<'_> {
     pub fn event(&mut self, event: &Value, mode: ReplayMode) -> Result<Value, Failure> {
-        self.clock.set(
-            event["timestamp_ms"]
-                .as_u64()
-                .ok_or_else(|| Failure::usage("Invalid replay clock"))?,
-        );
+        self.set_time(event)?;
         let kind = field(event, "type")?;
         let id = field(event, "session_id")?;
         if kind == "storage_fault" {
@@ -57,19 +55,31 @@ impl Engine<'_> {
         Ok(outcome)
     }
 
+    pub(super) fn set_time(&self, event: &Value) -> Result<(), Failure> {
+        self.clock.set(
+            event["timestamp_ms"]
+                .as_u64()
+                .ok_or_else(|| Failure::usage("Invalid replay clock"))?,
+        );
+        Ok(())
+    }
+
     fn dispatch(&mut self, event: &Value, mode: ReplayMode, kind: &str) -> Result<Value, Failure> {
         match kind {
             "hook_event" => self.prompt(event, mode),
             "mcp_load" | "native_read" => self.observe_load(event, kind),
             "mcp_lookup" => self.lookup(event),
-            "post_compaction" | "session_resume" => self.compact(event),
-            "session_fork" => self.fork(event),
+            "post_compaction" => {
+                let session = self.ensure_session(event)?;
+                self.invalidate_context(event, session)
+            }
+            "session_resume" | "session_fork" => self.native_session_start(event),
             "pre_compaction" => Ok(json!({})),
             _ => self.admin_event(event, kind),
         }
     }
 
-    fn delivery(&self) -> Result<Value, Failure> {
+    pub(super) fn delivery(&self) -> Result<Value, Failure> {
         let snapshot = self.store.read_ui_snapshot()?;
         let mut reports = serde_json::Map::new();
         for (id, reference) in &self.sessions {
@@ -117,49 +127,36 @@ impl Engine<'_> {
     }
 
     fn lifecycle(&self, event: LifecycleEvent) -> Result<(), Failure> {
-        handle_lifecycle_event(
+        let result = handle_lifecycle_event(
             &LifecycleDeps {
                 store: &self.store,
                 update: None,
             },
             event,
         )?;
+        if result.transition == skill_issue_application::ports::LifecycleCommitOutcome::Rejected {
+            return Err(Failure::unavailable(
+                "Replay lifecycle transition was rejected",
+            ));
+        }
         Ok(())
     }
 
-    fn compact(&mut self, event: &Value) -> Result<Value, Failure> {
-        let session = self.ensure_session(event)?;
+    fn invalidate_context(&mut self, event: &Value, session: SessionRef) -> Result<Value, Failure> {
         self.lifecycle(LifecycleEvent::CompactGeneration {
             expected_gen: session.generation,
             session: session.clone(),
             source_id: field(event, "event_id")?.into(),
             event_ts_ms: self.time(),
         })?;
-        self.sessions.insert(
-            field(event, "session_id")?.into(),
-            session.with_generation(session.generation + 1),
-        );
-        Ok(json!({}))
-    }
-
-    fn fork(&mut self, event: &Value) -> Result<Value, Failure> {
-        let parent_id = field(event, "parent_session_id")?;
-        let parent = self
-            .sessions
-            .get(parent_id)
-            .cloned()
-            .ok_or_else(|| Failure::usage("Replay parent session is missing"))?;
-        let child_id = field(event, "session_id")?;
-        let child =
-            SessionRef::try_child(parent.key.harness.clone(), parent.scope.clone(), child_id)
-                .map_err(ApplicationError::from)?;
-        self.lifecycle(LifecycleEvent::ForkSession {
-            parent,
-            child: child.clone(),
-            event_ts_ms: self.time(),
-        })?;
-        self.sessions.insert(child_id.into(), child);
-        Ok(json!({}))
+        let next = session.with_generation(session.generation + 1);
+        let snapshot = self
+            .store
+            .load_session_snapshot(&next, self.clock.now_ms())?
+            .ok_or_else(|| Failure::unavailable("Replay generation did not advance"))?;
+        self.sessions
+            .insert(field(event, "session_id")?.into(), snapshot.session.clone());
+        Ok(json!({"session_generation":snapshot.session.generation}))
     }
 
     fn time(&self) -> i64 {
@@ -186,24 +183,28 @@ impl Engine<'_> {
                 prompt: prompt.into(),
                 project_instructions: instructions,
                 dialogue_turns: Vec::new(),
-                explicit_reask: false,
+                explicit_reask: event["payload"]["explicit_reask"] == true,
                 reset_covered: false,
             },
         );
         let trace = self.stub.trace();
         let mut result = outcome(actual);
-        result["scorer_calls_delta"] = json!(trace.calls.len());
-        result["call_sequence"] = json!(trace.calls);
-        result["asked_keys"] = json!(trace.asked);
-        result["latency_ms"] = json!(trace.latency);
-        result["scorer_tokens"] = json!(trace.tokens);
+        trace.report(&mut result);
+        result["noul_replay_scores"] = json!(
+            trace
+                .scores
+                .iter()
+                .filter(|(_, score)| score.none.is_none())
+                .map(|(id, score)| (id, score.score(false, Default::default()).probability()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        );
         let endpoint = self.config.load_endpoint_config()?;
         let breaker = self.store.load_breaker(endpoint.canonical_identity())?;
         result["breaker_open"] = json!(!matches!(breaker.mode, BreakerMode::Closed));
         Ok(result)
     }
 
-    fn project_instructions(&self, event: &Value) -> Result<Option<String>, Failure> {
+    pub(super) fn project_instructions(&self, event: &Value) -> Result<Option<String>, Failure> {
         let path = project(self.dir.path(), event)?.join("AGENTS.md");
         match fs::read_to_string(path) {
             Ok(value) => Ok(Some(value)),
