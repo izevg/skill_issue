@@ -100,8 +100,8 @@ fn binding_state_for(
     Some(delivery_label(&binding.status).to_string())
 }
 
-fn tier_for_bps(cfg: &GlobalConfig, score_bps: u16, none_bps: Option<u16>) -> Tier {
-    if none_bps.is_some_and(|n| score_bps <= n) {
+fn tier_for_bps(cfg: &GlobalConfig, score_bps: u16) -> Tier {
+    if score_bps == 0 {
         return Tier::None;
     }
     if score_bps >= cfg.policy.req_enter_bps {
@@ -172,37 +172,6 @@ fn lexical_fallback(
     })
 }
 
-fn select_semantic_records(
-    deps: &SearchDeps<'_>,
-    cfg: &GlobalConfig,
-    req: &SearchRequest,
-    eligible: Vec<IndexedSkillRecord>,
-) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
-    if eligible.len() <= 64 {
-        return Ok(eligible);
-    }
-    let mut by_slot: BTreeMap<_, _> = eligible
-        .iter()
-        .map(|rec| (rec.key.slot_id(), rec.clone()))
-        .collect();
-    let scored = score_lexical_candidates(deps.store, &req.project_root, &req.query, &eligible)?;
-    let chosen = match select_shortlist(
-        &req.query,
-        &scored,
-        cfg.shortlist_max,
-        Stage1Mode::OnlineSemantic,
-    ) {
-        ShortlistOutcome::FullPassThrough(v)
-        | ShortlistOutcome::Shortlisted(v)
-        | ShortlistOutcome::LexicalHits(v) => v,
-        ShortlistOutcome::EmptyLexical => Vec::new(),
-    };
-    Ok(chosen
-        .into_iter()
-        .filter_map(|item| by_slot.remove(&(item.scope_root_id, item.skill_id)))
-        .collect())
-}
-
 fn filter_eligible(
     snapshot: Option<&SessionSnapshot>,
     req: &SearchRequest,
@@ -236,13 +205,14 @@ fn build_search_results(
         .into_iter()
         .filter_map(|obs| {
             let rec = selected.get(usize::try_from(obs.handle).unwrap_or(usize::MAX))?;
+            let score_bps = obs.score_bps.saturating_sub(obs.none_bps.unwrap_or(0));
             Some(SearchHit {
                 scope_root_id: rec.key.scope_root_id.clone(),
                 skill_id: rec.key.skill_id.clone(),
                 name: rec.name.clone(),
                 description: rec.description.clone(),
-                score_bps: obs.score_bps,
-                tier: tier_for_bps(cfg, obs.score_bps, obs.none_bps),
+                score_bps,
+                tier: tier_for_bps(cfg, score_bps),
                 content_fingerprint: rec.key.version_hash.clone(),
                 delivery_state: binding_state_for(snapshot, rec),
             })
@@ -333,7 +303,13 @@ fn execute_semantic_search(
     let privacy = deps
         .config
         .load_endpoint_privacy(endpoint.canonical_identity())?;
-    let selected = select_semantic_records(deps, cfg, req, eligible.clone())?;
+    let selected = crate::scoring::key_builder::select_semantic_shortlist(
+        deps.store,
+        &req.project_root,
+        &req.query,
+        cfg.shortlist_max,
+        eligible.clone(),
+    )?;
     if selected.is_empty() {
         return Ok(SearchResponse {
             query: req.query.clone(),
@@ -371,13 +347,12 @@ fn execute_semantic_search(
             invocation: &cfg.invocation,
             breaker_params: cfg.breaker,
             scope: build_operation_scope(req),
-            is_push: false,
             scope_digest: &scope_digest,
             catalog_fingerprint: &catalog_fp,
             rendered_state: &state,
             candidates: &candidates,
             deadline_ms: deps.clock.now_ms().saturating_add(cfg.timeout_pull_ms),
-            debounced: false,
+            debounce_session: None,
         },
     );
     match outcome {
@@ -406,24 +381,23 @@ pub fn search_skills(
     req: &SearchRequest,
 ) -> Result<SearchResponse, ApplicationError> {
     validate_search_req(req)?;
-    let cfg = load_scoped_config(deps.config, &req.project_root)?;
-    let snapshot = match req.session.as_ref() {
-        Some(sref) => Some(
-            deps.store
-                .load_session_snapshot(sref, deps.clock.now_ms())?
-                .ok_or_else(|| {
-                    ApplicationError::SessionBindingConflict(
-                        "session scope or generation mismatch".into(),
-                    )
-                })?,
-        ),
-        None => None,
+    let snapshot = super::status::verified_pull_scope(
+        deps.store,
+        req.session.as_ref(),
+        &req.project_root,
+        deps.clock.now_ms(),
+    )?;
+    let project = snapshot.as_ref().map_or(req.project_root.as_str(), |snap| {
+        snap.session.scope.project_root.as_str()
+    });
+    let cfg = load_scoped_config(deps.config, project)?;
+    let visible = match snapshot.as_ref() {
+        Some(snapshot) => deps
+            .store
+            .list_eligible_skills_at_revision(project, snapshot.catalog_revision)?,
+        None => deps.store.list_eligible_skills(project)?,
     };
-    let eligible = filter_eligible(
-        snapshot.as_ref(),
-        req,
-        deps.store.list_eligible_skills(&req.project_root)?,
-    );
+    let eligible = filter_eligible(snapshot.as_ref(), req, visible);
     if req.offline || !cfg.scorer_enabled {
         return lexical_fallback(deps, snapshot.as_ref(), req, &eligible, "scorer_disabled");
     }

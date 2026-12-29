@@ -54,7 +54,13 @@ fn run_eval_with_cfg(
         &OnlineEvalRequest {
             run_id: session_id.into(),
             project_root: PROJECT_ROOT.into(),
-            cases: sample_cases(),
+            cases: sample_cases()
+                .into_iter()
+                .map(|mut case| {
+                    case.run_id = session_id.into();
+                    case
+                })
+                .collect(),
         },
     );
     Ok((res, scorer.total_posts()))
@@ -102,6 +108,22 @@ fn online_eval_scorer_disabled_sends_zero_posts() -> Result<(), String> {
     assert!(matches!(
         res,
         Err(ApplicationError::ScorerUnavailable { reason, .. }) if reason == "scorer_disabled"
+    ));
+    assert_eq!(posts, 0);
+    Ok(())
+}
+
+#[test]
+fn audit_online_eval_preflight_counts_actual_case_candidates() -> Result<(), String> {
+    let mut cfg = StaticConfig::valid()?;
+    cfg.global.invocation.max_posts_per_session = PostLimit::AtMost(nonzero(4));
+    cfg.global.shortlist_max = 15;
+
+    let (outcome, posts) = run_eval_with_cfg("eval-1", 31, &cfg)?;
+
+    assert!(matches!(
+        outcome,
+        Err(ApplicationError::ScorerUnavailable { reason, .. }) if reason == "invocation_budget"
     ));
     assert_eq!(posts, 0);
     Ok(())

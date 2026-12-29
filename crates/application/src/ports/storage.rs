@@ -1,18 +1,28 @@
 //! Conditional, transactional durable state store and disposable scorer cache ports.
 
-use skill_issue_domain::breaker::{BreakerParams, BreakerState, CompletionOutcome};
+use skill_issue_domain::activation::PolicyParams;
+use skill_issue_domain::breaker::BreakerState;
 use skill_issue_domain::governor::{
-    AbstractCacheKey, CacheBatch, CommittedPermit, GrantRequest, SkipReason, TouchSet,
-    VerifiedNativeReadWitness,
+    AbstractCacheKey, CacheBatch, InvocationConfig, SkipReason, TouchSet, VerifiedNativeReadWitness,
 };
 use skill_issue_domain::retrieval::LexicalEvidence;
 use skill_issue_domain::safety::{SkillIssueCode, SkillIssueSeverity};
 use skill_issue_domain::session::{
-    ActiveCatalog, BindingStatus, DeliveryChannel, FocusSnapshot, PendingSlot, ScoreObservation,
-    SessionRef, SessionRegistry, SkillKey, TerminalPayload, TransitionOutcome,
+    ActiveCatalog, BindingStatus, DeliveryChannel, FocusSnapshot, ScoreObservation, SessionRef,
+    SessionRegistry, SkillKey, TerminalPayload, TransitionOutcome,
 };
 
+use super::system::ScopedSkillRoot;
 use crate::ApplicationError;
+
+mod admission;
+mod load;
+
+pub use admission::{
+    BreakerFence, BreakerFinalizeRequest, ClaimProbeRequest, ClaimedProbe, PermitAdmission,
+    PostDebitRequest,
+};
+pub use load::{LoadStageCommit, LoadStageOutcome};
 
 /// Indexed skill metadata row returned by `StateStorePort`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +63,8 @@ pub struct IndexedSkillRecord {
     pub token_estimate: u64,
     /// Number of indexed resource files under the skill directory.
     pub resource_count: usize,
+    /// Sorted resource manifest used to verify the canonical skill fingerprint.
+    pub resources: Vec<ResourceEntry>,
 }
 
 /// FTS5 lexical candidate paired with raw BM25 and structural evidence.
@@ -138,81 +150,31 @@ pub enum FenceResult<T> {
     StaleFence,
 }
 
-/// Outcome of transactional endpoint-keyed permit admission and consumption.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PermitAdmission {
-    /// Unique permit admitted and consumed atomically against live durable counters.
-    Admitted(CommittedPermit),
-    /// Admission denied by hard gate, breaker, lease, embargo, or finite budget cap.
-    Denied(SkipReason),
+/// Controls that must stay stable for acknowledgment suppression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticControls {
+    /// Effective activation thresholds and recommendation caps.
+    pub activation: PolicyParams,
+    /// Governor profile and effective limits.
+    pub invocation: InvocationConfig,
+    /// EMA smoothing weight.
+    pub ema_alpha_bps: u16,
+    /// Maximum shortlisted candidate count.
+    pub shortlist_max: usize,
+    /// Rendering budget for judge state.
+    pub state_max_chars: usize,
 }
 
-/// Half-open probe lease fence attached to an outbound POST admission request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProbeFence {
-    /// Claimed owner identifier.
-    pub owner: String,
-    /// Monotonic fence epoch captured at claim.
-    pub epoch: u64,
-}
-
-/// Transactional per-POST admission request partitioned by `endpoint_key`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PostDebitRequest {
-    /// Canonical endpoint identity partitioning rolling 60s minute debits.
-    pub endpoint_key: String,
-    /// Pure governor grant inputs (scope, timestamp, deadline, config).
-    pub grant: GrantRequest,
-    /// Optional half-open probe lease fence rechecked inside the write transaction.
-    pub probe_fence: Option<ProbeFence>,
-}
-
-/// Request to atomically claim an expired/open breaker probe lease.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimProbeRequest {
-    /// Canonical endpoint identity.
-    pub endpoint_key: String,
-    /// Breaker tuning parameters.
-    pub params: BreakerParams,
-    /// Unique owner identifier for the probe lease.
-    pub owner: String,
-    /// Current timestamp in milliseconds.
-    pub now_ms: i64,
-}
-
-/// Granted half-open probe lease metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimedProbe {
-    /// Persisted half-open breaker state.
-    pub breaker: BreakerState,
-    /// Granted lease owner.
-    pub owner: String,
-    /// Granted monotonic fence epoch.
-    pub epoch: u64,
-}
-
-/// Optional lease owner and monotonic epoch fencing breaker completion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BreakerFence {
-    /// Optional half-open lease owner (`None` when admitted in `Closed`).
-    pub owner: Option<String>,
-    /// Captured fence epoch.
-    pub epoch: u64,
-}
-
-/// Fenced breaker completion request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BreakerFinalizeRequest {
-    /// Canonical endpoint identity.
-    pub endpoint_key: String,
-    /// Breaker tuning parameters.
-    pub params: BreakerParams,
-    /// Captured lease owner and fence epoch.
-    pub fence: BreakerFence,
-    /// Classified outcome (`Http429`, `Auth`, `Success`, etc.).
-    pub outcome: CompletionOutcome,
-    /// Current timestamp in milliseconds.
-    pub now_ms: i64,
+impl From<&super::system::GlobalConfig> for SemanticControls {
+    fn from(config: &super::system::GlobalConfig) -> Self {
+        Self {
+            activation: config.policy,
+            invocation: config.invocation,
+            ema_alpha_bps: config.ema_alpha_bps,
+            shortlist_max: config.shortlist_max,
+            state_max_chars: config.state_max_chars,
+        }
+    }
 }
 
 /// Persisted complete-semantic anchor governing `StableAck` eligibility.
@@ -226,6 +188,8 @@ pub struct SemanticAnchor {
     pub policy_revision: u32,
     /// Canonical endpoint identity that produced the complete semantic score.
     pub endpoint_key: String,
+    /// Relevant product controls at the time of the complete observation.
+    pub controls: SemanticControls,
     /// Non-empty normalized topic signature terms.
     pub topic_terms: Vec<String>,
     /// True when a later substantive prompt has not been resolved semantically.
@@ -238,7 +202,7 @@ pub struct DebounceMark {
     /// Session context generation.
     pub generation: u64,
     /// Exact authorized batch identity digest/body signature.
-    pub batch_identity: String,
+    pub batch_identity: AbstractCacheKey,
     /// Timestamp when the batch was admitted.
     pub admitted_ms: u64,
 }
@@ -277,6 +241,8 @@ pub struct SessionSnapshot {
     pub weak_touch_mask: u64,
     /// Complete semantic anchor, if any.
     pub anchor: Option<SemanticAnchor>,
+    /// Unresolved topic drift requiring reset on the next accepted score.
+    pub reset_pending: bool,
     /// Active bindings belonging to this exact generation.
     pub bindings: Vec<BindingSnapshot>,
 }
@@ -292,6 +258,10 @@ pub struct ReservePromptRequest {
     pub request_digest: String,
     /// Authenticated immutable event timestamp in milliseconds.
     pub event_ts_ms: i64,
+    /// Fresh substantive input invalidates the anchor even while another prompt owns scoring.
+    pub substantive: bool,
+    /// Unscored drift requires a later reset.
+    pub reset_pending: bool,
     /// Single-flight owner token claiming this turn.
     pub owner_token: String,
 }
@@ -347,8 +317,10 @@ pub struct ScoredTurnCommit {
     pub event_ts_ms: i64,
     /// Updated complete-semantic anchor (`None` on partial batches).
     pub new_anchor: Option<SemanticAnchor>,
-    /// Optional debounce mark persisted atomically.
-    pub debounce_mark: Option<DebounceMark>,
+    /// Whether an unresolved substantive turn invalidates a previous complete anchor.
+    pub invalidate_anchor: bool,
+    /// Whether the session should reset topic-dependent state on the next scored turn.
+    pub reset_pending: bool,
 }
 
 /// Conditional atomic commit for a skipped/degraded push turn.
@@ -368,6 +340,8 @@ pub struct SkippedTurnCommit {
     pub reason: SkipReason,
     /// True when unresolved substantive input invalidates any prior `StableAck` anchor.
     pub invalidate_anchor: bool,
+    /// Drift has no accepted EMA observation and must be retained for the next score.
+    pub reset_pending: bool,
 }
 
 /// Correlated terminal delivery report committed against live store state.
@@ -440,6 +414,17 @@ pub enum LifecycleTransition {
     Retire(SessionEventMeta),
 }
 
+/// Durable result of applying an authenticated lifecycle occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleCommitOutcome {
+    /// The transition committed during this call.
+    Applied,
+    /// The exact authenticated occurrence was committed earlier.
+    CommittedReplay,
+    /// The transition was rejected.
+    Rejected,
+}
+
 /// Atomic catalog publish bundle (revision + rows + diagnostics + registry update).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogPublishRequest {
@@ -447,6 +432,8 @@ pub struct CatalogPublishRequest {
     pub expected_revision: u64,
     /// Winning deduplicated skill metadata rows.
     pub records: Vec<IndexedSkillRecord>,
+    /// Trusted root descriptors associated with the published catalog.
+    pub roots: Vec<ScopedSkillRoot>,
     /// Authoritative next `ActiveCatalog` snapshot.
     pub catalog: ActiveCatalog,
     /// Validation diagnostics grouped by `scope_root_id`.
@@ -492,11 +479,16 @@ pub trait StateStorePort {
         session: &SessionRef,
         now_ms: u64,
     ) -> Result<Option<SessionSnapshot>, ApplicationError>;
-    /// Atomically reserves a prompt turn and acquires single-flight ownership.
+    /// Atomically records the prompt receipt/reservation, then checks the separate owner
+    /// slot keyed solely by session and generation. Fresh in-flight prompts commit the skipped
+    /// floor and anchor effects in this transaction. Exact replays do not advance the floor.
     fn reserve_and_claim_prompt(
         &self,
         req: &ReservePromptRequest,
     ) -> Result<PromptReservationOutcome, ApplicationError>;
+    /// Releases only the matching owner and finalizes any still-unresolved reservation as skipped.
+    /// A completed or superseded owner is harmless. This cleanup is safe to retry.
+    fn finish_prompt(&self, commit: &SkippedTurnCommit) -> Result<(), ApplicationError>;
     /// Conditionally commits a scored turn preserving concurrent newer touches.
     fn commit_scored_turn(
         &self,
@@ -507,10 +499,11 @@ pub trait StateStorePort {
         &self,
         commit: &SkippedTurnCommit,
     ) -> Result<FenceResult<()>, ApplicationError>;
-    /// OR-sets verified workspace touch bits in the addressed live generation.
+    /// OR-sets workspace touches once per authenticated tool ID in the addressed generation.
     fn record_workspace_touch(
         &self,
         session: &SessionRef,
+        tool_id: &str,
         touch: TouchSet,
         event_ms: u64,
     ) -> Result<bool, ApplicationError>;
@@ -519,20 +512,12 @@ pub trait StateStorePort {
         &self,
         session: &SessionRef,
     ) -> Result<Option<DebounceMark>, ApplicationError>;
-    /// Persists the debounce mark for the addressed session generation.
-    fn record_debounce_mark(
-        &self,
-        session: &SessionRef,
-        mark: &DebounceMark,
-    ) -> Result<(), ApplicationError>;
-    /// Stages a correlated load request atomically against current catalog state.
+    /// Stages a correlated load in a transaction that verifies the scoped winner,
+    /// canonical file digest and manifest-bound fingerprint against the active catalog.
     fn stage_load_request(
         &self,
-        session: &SessionRef,
-        key: &SkillKey,
-        slot: PendingSlot,
-        event_ts_ms: i64,
-    ) -> Result<TransitionOutcome, ApplicationError>;
+        commit: &LoadStageCommit,
+    ) -> Result<LoadStageOutcome, ApplicationError>;
     /// Commits a correlated terminal load report against the pending slot.
     fn apply_load_terminal_report(
         &self,
@@ -543,11 +528,11 @@ pub trait StateStorePort {
         &self,
         commit: &NativeReadCommit,
     ) -> Result<TransitionOutcome, ApplicationError>;
-    /// Applies a session lifecycle transition atomically.
+    /// Applies a session lifecycle transition or verifies an exact committed replay atomically.
     fn apply_lifecycle(
         &self,
         event: &LifecycleTransition,
-    ) -> Result<TransitionOutcome, ApplicationError>;
+    ) -> Result<LifecycleCommitOutcome, ApplicationError>;
     /// Lists all active eligible skill records visible to `project_root`.
     fn list_eligible_skills(
         &self,
@@ -565,6 +550,17 @@ pub trait StateStorePort {
         project_root: &str,
         skill_id: &str,
     ) -> Result<Option<IndexedSkillRecord>, ApplicationError>;
+    /// Resolves a trusted root descriptor for the current catalog.
+    fn load_skill_root(
+        &self,
+        scope_root_id: &str,
+    ) -> Result<Option<ScopedSkillRoot>, ApplicationError>;
+    /// Reads eligible skills only if the bound catalog revision is still active.
+    fn list_eligible_skills_at_revision(
+        &self,
+        project_root: &str,
+        revision: u64,
+    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError>;
     /// Atomically publishes catalog revision, winning rows, diagnostics, and registry update.
     fn publish_catalog_atomic(
         &self,

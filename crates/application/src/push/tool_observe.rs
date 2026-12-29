@@ -83,7 +83,7 @@ pub struct ToolObserveRequest {
     pub tool_id: String,
     /// Normalized tool invocation facts.
     pub input: ToolInput,
-    /// Optional workspace-relative path for zero-HTTP `TouchSet` recording.
+    /// Optional host claim checked against the verified classified operand.
     pub workspace_rel_path: Option<String>,
     /// Optional authenticated host model-visible receipt for native delivery promotion.
     pub host_receipt: Option<HostReceiptEvidence>,
@@ -142,30 +142,49 @@ fn input_succeeded(input: &ToolInput) -> bool {
     }
 }
 
+fn workspace_operand<'a>(req: &ToolObserveRequest, syntax: &ReadClass<&'a str>) -> Option<&'a str> {
+    if !input_succeeded(&req.input) || req.tool_id.is_empty() {
+        return None;
+    }
+    match syntax {
+        ReadClass::FullReadCandidate(operand) | ReadClass::PartialOrFilteredRead(operand) => {
+            Some(*operand)
+        }
+        _ => None,
+    }
+}
+
 fn record_workspace_touch(
     deps: &ToolObserveDeps<'_>,
     req: &ToolObserveRequest,
     syntax: &ReadClass<&str>,
 ) -> ToolObserveOutcome {
-    if !input_succeeded(&req.input)
-        || !matches!(
-            syntax,
-            ReadClass::FullReadCandidate(_) | ReadClass::PartialOrFilteredRead(_)
-        )
-    {
-        return ToolObserveOutcome::NoOp;
-    }
-    let Some(rel_path) = req.workspace_rel_path.as_deref() else {
+    let Some(operand) = workspace_operand(req, syntax) else {
         return ToolObserveOutcome::NoOp;
     };
-    let touch = map_workspace_path(rel_path);
+    let rel_path = match deps
+        .fs
+        .resolve_workspace_operand(&req.session.scope.project_root, operand)
+    {
+        Ok(Some(path))
+            if req
+                .workspace_rel_path
+                .as_ref()
+                .is_none_or(|claim| *claim == path) =>
+        {
+            path
+        }
+        Ok(_) => return ToolObserveOutcome::NoOp,
+        Err(err) => return ToolObserveOutcome::Degraded(err.to_string()),
+    };
+    let touch = map_workspace_path(&rel_path);
     if touch.is_empty() {
         return ToolObserveOutcome::NoOp;
     }
     let event_ms = u64::try_from(req.event_ts_ms.max(0)).unwrap_or(deps.clock.now_ms());
     match deps
         .store
-        .record_workspace_touch(&req.session, touch, event_ms)
+        .record_workspace_touch(&req.session, &req.tool_id, touch, event_ms)
     {
         Ok(true) => ToolObserveOutcome::TouchRecorded {
             strong: touch.strong,
@@ -215,29 +234,64 @@ fn apply_verified_witness(
     }
 }
 
+fn stat_active_artifact(
+    fs: &dyn LibraryFsPort,
+    store: &dyn StateStorePort,
+    record: &crate::ports::IndexedSkillRecord,
+) -> Result<Option<crate::ports::ArtifactStat>, crate::ApplicationError> {
+    let Some(root) = store.load_skill_root(&record.key.scope_root_id)? else {
+        return Ok(None);
+    };
+    let path = std::path::Path::new(&root.root_path).join(&record.rel_path);
+    let Some(path) = path.to_str() else {
+        return Ok(None);
+    };
+    fs.stat_skill_artifact(&root.scope_root_id, path)
+}
+
 fn try_promote_native(
     deps: &ToolObserveDeps<'_>,
     req: &ToolObserveRequest,
     syntax: ReadClass<&str>,
     receipt: &HostReceiptEvidence,
 ) -> ToolObserveOutcome {
-    let record = match deps
+    match verify_active_receipt(deps, req, syntax, receipt) {
+        Ok(Some(witness)) => apply_verified_witness(deps, req, receipt, witness),
+        Ok(None) => ToolObserveOutcome::NoOp,
+        Err(err) => ToolObserveOutcome::Degraded(err.to_string()),
+    }
+}
+
+fn verify_active_receipt(
+    deps: &ToolObserveDeps<'_>,
+    req: &ToolObserveRequest,
+    syntax: ReadClass<&str>,
+    receipt: &HostReceiptEvidence,
+) -> Result<Option<skill_issue_domain::governor::VerifiedNativeReadWitness>, crate::ApplicationError>
+{
+    let Some(record) = deps
         .store
-        .load_skill_record(&req.session.scope.project_root, &receipt.skill_key.skill_id)
-    {
-        Ok(Some(rec)) if rec.available && rec.key == receipt.skill_key => rec,
-        Ok(_) => return ToolObserveOutcome::NoOp,
-        Err(err) => return ToolObserveOutcome::Degraded(err.to_string()),
+        .load_skill_record(&req.session.scope.project_root, &receipt.skill_key.skill_id)?
+        .filter(|record| record.available && record.key == receipt.skill_key)
+    else {
+        return Ok(None);
     };
-    let expected = match deps.fs.stat_skill_artifact(&record.rel_path) {
-        Ok(Some(s)) => s,
-        Ok(None) => return ToolObserveOutcome::NoOp,
-        Err(err) => return ToolObserveOutcome::Degraded(err.to_string()),
-    };
+    Ok(stat_active_artifact(deps.fs, deps.store, &record)?
+        .filter(|stat| stat.digest == record.digest && stat.utf8_bytes == record.bytes)
+        .and_then(|stat| verify_receipt(req, syntax, receipt, &record, &stat)))
+}
+
+fn verify_receipt(
+    req: &ToolObserveRequest,
+    syntax: ReadClass<&str>,
+    receipt: &HostReceiptEvidence,
+    record: &crate::ports::IndexedSkillRecord,
+    expected: &crate::ports::ArtifactStat,
+) -> Option<skill_issue_domain::governor::VerifiedNativeReadWitness> {
     let visible = match req.input {
         ToolInput::ReadFile { visible, .. } | ToolInput::ShellCommand { visible, .. } => visible,
     };
-    let Some(witness) = verify_native_promotion(&NativePromotionInput {
+    verify_native_promotion(&NativePromotionInput {
         syntax,
         origin: receipt.origin,
         pending_origin_retained: receipt.pending_origin_retained,
@@ -259,10 +313,7 @@ fn try_promote_native(
         scoped_skill_key: &receipt.skill_key,
         receipt_ts_ms: receipt.receipt_ts_ms,
         tool_id: &req.tool_id,
-    }) else {
-        return ToolObserveOutcome::NoOp;
-    };
-    apply_verified_witness(deps, req, receipt, witness)
+    })
 }
 
 /// Processes a tool observation strictly with zero HTTP POSTs.

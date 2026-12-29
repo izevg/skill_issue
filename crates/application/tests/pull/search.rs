@@ -11,6 +11,8 @@ use crate::fixtures::{
     PROJECT_ROOT, make_many_records, make_skill_record, nonzero, root_session, started_store,
 };
 
+mod authorization;
+
 fn base_req(session: Option<SessionRef>, query: &str, op: &str, limit: usize) -> SearchRequest {
     SearchRequest {
         query: query.into(),
@@ -41,7 +43,11 @@ fn spend_one_unbound_permit(store: &MemoryStore, cfg: &StaticConfig) -> Result<(
                 durable_available: true,
                 config: cfg.global.invocation,
             },
-            probe_fence: None,
+            fence: skill_issue_application::ports::BreakerFence::capture(
+                &skill_issue_domain::breaker::BreakerState::closed(),
+            ),
+            required_posts: 1,
+            debounce: None,
         },
     )
     .map_err(|e| e.to_string())?;

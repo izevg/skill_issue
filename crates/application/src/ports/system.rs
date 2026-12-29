@@ -165,6 +165,8 @@ pub struct SkillResourceReadRequest {
     pub root: ScopedSkillRoot,
     /// Verified skill directory path relative to `root`.
     pub skill_dir_rel_path: String,
+    /// Verified directory object identity to re-open or retain through the read.
+    pub skill_dir_id: ObjId,
     /// Caller-requested resource path relative to the skill directory.
     pub resource_rel_path: String,
 }
@@ -195,11 +197,39 @@ pub struct BackupCreateRequest {
     pub backup_dir_label: String,
 }
 
+/// Immutable identifier binding an approved repair to one target and exact images.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairPlanId(String);
+
+impl RepairPlanId {
+    /// Returns the identifier to present for operator approval.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Checks whether an identifier was supplied.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for RepairPlanId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for RepairPlanId {
+    fn from(value: &str) -> Self {
+        Self(value.into())
+    }
+}
+
 /// Guarded conditional file replacement request executed AFTER backup creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardedReplaceRequest {
     /// Immutable operator-approved repair plan identifier.
-    pub plan_id: String,
+    pub plan_id: RepairPlanId,
     /// Durable backup ID created prior to this replacement.
     pub backup_id: String,
     /// Target skill file identity.
@@ -243,9 +273,17 @@ pub trait LibraryFsPort {
         &self,
         req: &GuardedReplaceRequest,
     ) -> Result<PatchOutcome, ApplicationError>;
-    /// Stats a canonical skill artifact for native read verification.
+    /// Resolves the classified literal operand against the verified workspace using
+    /// a contained handle. Returns its canonical path relative to that workspace.
+    fn resolve_workspace_operand(
+        &self,
+        workspace_root: &str,
+        literal_operand: &str,
+    ) -> Result<Option<String>, ApplicationError>;
+    /// Stats a canonical artifact path under the active scoped root only.
     fn stat_skill_artifact(
         &self,
+        scope_root_id: &str,
         canonical_path: &str,
     ) -> Result<Option<ArtifactStat>, ApplicationError>;
 }

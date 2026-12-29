@@ -1,23 +1,26 @@
 //! Shared `/v1/systemone` execution engine enforcing privacy, auth, cache, breaker, and fallback.
 
 use skill_issue_domain::breaker::{
-    BatchReduction, BreakerMode, BreakerParams, BreakerState, CompletionOutcome, TripOrigin,
-    allow_request, reduce_batch_outcomes,
+    BatchReduction, BreakerMode, BreakerParams, BreakerState, CompletionOutcome,
+    reduce_batch_outcomes,
 };
 use skill_issue_domain::governor::{
-    AbstractCacheKey, CacheBatch, CachedObservation, InvocationConfig, OperationScope, SkipReason,
-    batch_complete_and_valid, cache_is_fresh,
+    AbstractCacheKey, CacheBatch, CachedObservation, InvocationConfig, InvocationProfile,
+    OperationScope, SkipReason, batch_complete_and_valid, cache_is_fresh,
 };
 
-use super::key_builder::{KeyBuildParams, build_mode_key};
-use super::phase::{
-    ActiveLease, PhaseMode, PhaseState, finalize_breaker, run_phase, should_finalize_after_429,
-};
+use super::key_builder::{ApprovedJudgeState, KeyBuildParams, build_mode_key};
+use super::phase::{ActiveLease, PhaseMode, PhaseState, finalize_breaker, run_phase};
 use crate::ApplicationError;
 use crate::ports::{
-    ClaimProbeRequest, ClockPort, ConfigPort, EndpointPrivacyPolicy, ScoredCandidateItem,
-    ScorerCachePort, StateStorePort, SystemOneEndpointConfig, SystemOneScorerPort,
+    BreakerFence, ClaimProbeRequest, ClockPort, ConfigPort, EndpointPrivacyPolicy,
+    ScoredCandidateItem, ScorerCachePort, StateStorePort, SystemOneEndpointConfig,
+    SystemOneScorerPort,
 };
+
+mod authorization;
+pub(super) use authorization::authorize_batch;
+use authorization::load_checked_breaker;
 
 /// Shared port dependencies injected into the scoring engine.
 pub struct ScoringDeps<'a> {
@@ -45,20 +48,18 @@ pub struct BatchRequest<'a> {
     pub breaker_params: BreakerParams,
     /// Authenticated caller scope for permit accounting.
     pub scope: OperationScope,
-    /// True for push hooks, false for pull search / online eval.
-    pub is_push: bool,
     /// Scope digest partitioning `scores.sqlite3`.
     pub scope_digest: &'a str,
     /// Scoped catalog fingerprint.
     pub catalog_fingerprint: &'a str,
     /// Pre-redacted and budgeted judge state.
-    pub rendered_state: &'a str,
+    pub rendered_state: &'a ApprovedJudgeState,
     /// Ordered redacted opaque-handle candidates.
     pub candidates: &'a [ScoredCandidateItem],
     /// Inclusive operation deadline in milliseconds.
     pub deadline_ms: u64,
-    /// True when push debounce matched the previous admitted batch.
-    pub debounced: bool,
+    /// Verified push session for first-admission debounce accounting.
+    pub debounce_session: Option<&'a skill_issue_domain::session::SessionRef>,
 }
 
 /// Successful scoring output from cache or live `/v1/systemone` execution.
@@ -74,8 +75,6 @@ pub struct BatchRunOutput {
     pub partial_batch: bool,
     /// True when a best-effort cache write failed after fenced acceptance.
     pub cache_write_degraded: bool,
-    /// Exact authorized batch identity (used for debounce tracking).
-    pub batch_key_label: String,
     /// Physical POST count emitted during this run.
     pub posts_sent: u32,
 }
@@ -139,11 +138,30 @@ fn make_batch_key(req: &BatchRequest<'_>, mode: &str) -> AbstractCacheKey {
     })
 }
 
-fn preflight_authorized(req: &BatchRequest<'_>) -> bool {
-    req.privacy.allow_current_request
-        && req.privacy.allow_catalog_metadata
-        && !req.rendered_state.is_empty()
-        && !req.candidates.is_empty()
+fn check_debounce(
+    deps: &ScoringDeps<'_>,
+    req: &BatchRequest<'_>,
+    key: &AbstractCacheKey,
+) -> Result<(), BatchRunError> {
+    let session = req.debounce_session.filter(|_| {
+        req.invocation.profile == InvocationProfile::Adaptive && req.invocation.debounce_ms > 0
+    });
+    let Some(session) = session else {
+        return Ok(());
+    };
+    let matched = deps
+        .store
+        .load_debounce_mark(session)
+        .map_err(BatchRunError::StoreError)?
+        .is_some_and(|mark| {
+            mark.generation == session.generation
+                && mark.batch_identity == *key
+                && deps.clock.now_ms().saturating_sub(mark.admitted_ms) < req.invocation.debounce_ms
+        });
+    if matched {
+        return Err(BatchRunError::Skipped(SkipReason::Debounced));
+    }
+    Ok(())
 }
 
 fn claim_if_needed(
@@ -158,25 +176,29 @@ fn claim_if_needed(
     }
     match breaker.mode {
         BreakerMode::Closed => Ok(ActiveLease {
-            owner: None,
-            epoch: breaker.epoch,
+            fence: BreakerFence::capture(breaker),
+            last_permit: None,
             retry_until_ms: breaker.retry_until_ms,
         }),
         BreakerMode::Open | BreakerMode::HalfOpen(_) => {
             let owner = format!("op-{now_ms}-{}", breaker.epoch);
+            let endpoint_key = req.endpoint.canonical_identity();
             let claimed = deps
                 .store
                 .claim_breaker_probe(&ClaimProbeRequest {
-                    endpoint_key: req.endpoint.canonical_identity().to_string(),
+                    endpoint_key: endpoint_key.to_string(),
                     params: req.breaker_params,
                     owner: owner.clone(),
                     now_ms: now_i64,
                 })
-                .map_err(BatchRunError::StoreError)?
-                .ok_or(BatchRunError::Skipped(SkipReason::BreakerDenied))?;
+                .map_err(BatchRunError::StoreError)?;
+            let Some(claimed) = claimed else {
+                load_checked_breaker(deps, endpoint_key, now_i64, None)?;
+                return Err(BatchRunError::Skipped(SkipReason::BreakerDenied));
+            };
             Ok(ActiveLease {
-                owner: Some(owner),
-                epoch: claimed.epoch,
+                fence: BreakerFence::capture(&claimed.breaker),
+                last_permit: None,
                 retry_until_ms: claimed.breaker.retry_until_ms,
             })
         }
@@ -209,13 +231,13 @@ fn error_for_reduction(red: BatchReduction, detail: String) -> BatchRunError {
 fn finalize_phase_outcome(
     deps: &ScoringDeps<'_>,
     req: &BatchRequest<'_>,
-    lease: &ActiveLease,
+    lease: &mut ActiveLease,
     mode: &'static str,
     key: &AbstractCacheKey,
     phase: PhaseState,
 ) -> ScoringOutcome {
     let red = reduce_batch_outcomes(&phase.outcomes);
-    if !phase.embargoed || should_finalize_after_429(red) {
+    if !phase.embargoed {
         finalize_breaker(
             deps,
             req.endpoint.canonical_identity(),
@@ -223,13 +245,14 @@ fn finalize_phase_outcome(
             lease,
             completion_for_reduction(red),
         )?;
+        lease.fence.owner = None;
     }
     match red {
         BatchReduction::Complete => Ok(finish_valid_batch(deps, req, mode, key, phase, false)),
         BatchReduction::PartialBatch => Ok(finish_valid_batch(deps, req, mode, key, phase, true)),
         other => Err(error_for_reduction(
             other,
-            phase.first_detail.unwrap_or_default(),
+            phase.detail.map(|(_, detail)| detail).unwrap_or_default(),
         )),
     }
 }
@@ -262,7 +285,6 @@ fn finish_valid_batch(
         from_cache: false,
         partial_batch: partial,
         cache_write_degraded: !cache_ok,
-        batch_key_label: key.authorized_request_bodies.join("|"),
         posts_sent: phase.posts_sent,
     }
 }
@@ -273,6 +295,7 @@ fn try_choice_fallback(
     lease: &mut ActiveLease,
     prior_posts: u32,
 ) -> ScoringOutcome {
+    authorize_batch(deps, req, Some(&lease.fence))?;
     let choice_key = make_batch_key(req, "choice");
     if let Some(batch) = read_valid_cache(
         deps.cache,
@@ -280,7 +303,7 @@ fn try_choice_fallback(
         deps.clock.now_ms(),
         req.invocation.cache_ttl_ms,
     ) {
-        if lease.owner.is_some() {
+        if lease.fence.owner.is_some() {
             finalize_breaker(
                 deps,
                 req.endpoint.canonical_identity(),
@@ -295,11 +318,10 @@ fn try_choice_fallback(
             from_cache: true,
             partial_batch: false,
             cache_write_degraded: false,
-            batch_key_label: choice_key.authorized_request_bodies.join("|"),
             posts_sent: prior_posts,
         });
     }
-    let mut choice_phase = run_phase(deps, req, lease, PhaseMode::Choice)?;
+    let mut choice_phase = run_phase(deps, req, lease, PhaseMode::Choice, None)?;
     choice_phase.posts_sent += prior_posts;
     finalize_phase_outcome(deps, req, lease, "choice", &choice_key, choice_phase)
 }
@@ -317,32 +339,12 @@ fn serve_cached_noul(
         from_cache: true,
         partial_batch: false,
         cache_write_degraded: false,
-        batch_key_label: key.authorized_request_bodies.join("|"),
         posts_sent: 0,
     })
 }
 
 fn should_fallback_choice(phase: &PhaseState) -> bool {
     reduce_batch_outcomes(&phase.outcomes) == BatchReduction::Unsupported
-        && !phase.embargoed
-        && !phase.halted
-}
-
-fn load_checked_breaker(
-    deps: &ScoringDeps<'_>,
-    endpoint_key: &str,
-    now_i64: i64,
-) -> Result<BreakerState, BatchRunError> {
-    let breaker = deps
-        .store
-        .load_breaker(endpoint_key)
-        .map_err(BatchRunError::StoreError)?;
-    if breaker.trip_origin == Some(TripOrigin::Auth) && !allow_request(&breaker, now_i64) {
-        return Err(BatchRunError::AuthFailed(
-            "auth-origin breaker denial".into(),
-        ));
-    }
-    Ok(breaker)
 }
 
 /// Runs the unified scoring pipeline for push, pull search, and online eval.
@@ -350,23 +352,41 @@ pub fn run_scored_batch(deps: &ScoringDeps<'_>, req: &BatchRequest<'_>) -> Scori
     if req.candidates.is_empty() {
         return Err(BatchRunError::Skipped(SkipReason::Empty));
     }
-    if !preflight_authorized(req) {
-        return Err(BatchRunError::Skipped(SkipReason::PreflightDenied));
-    }
+    let breaker = authorize_batch(deps, req, None)?;
     let now_ms = deps.clock.now_ms();
-    let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
-    let breaker = load_checked_breaker(deps, req.endpoint.canonical_identity(), now_i64)?;
     let noul_key = make_batch_key(req, "noul");
     if let Some(hit) = serve_cached_noul(deps, &noul_key, now_ms, req.invocation.cache_ttl_ms) {
         return Ok(hit);
     }
-    if req.is_push && req.debounced {
-        return Err(BatchRunError::Skipped(SkipReason::Debounced));
-    }
+    check_debounce(deps, req, &noul_key)?;
     let mut lease = claim_if_needed(deps, req, &breaker)?;
-    let noul_phase = run_phase(deps, req, &mut lease, PhaseMode::Noul)?;
-    if should_fallback_choice(&noul_phase) {
-        return try_choice_fallback(deps, req, &mut lease, noul_phase.posts_sent);
+    let result = run_live_batch(deps, req, &mut lease, &noul_key);
+    if result.is_err() && lease.fence.owner.is_some() {
+        lease.last_permit = None;
+        finalize_breaker(
+            deps,
+            req.endpoint.canonical_identity(),
+            req.breaker_params,
+            &lease,
+            CompletionOutcome::LocalPolicyDenied,
+        )
+        .or_else(|error| match error {
+            BatchRunError::StaleFence => Ok(()),
+            other => Err(other),
+        })?;
     }
-    finalize_phase_outcome(deps, req, &lease, "noul", &noul_key, noul_phase)
+    result
+}
+
+fn run_live_batch(
+    deps: &ScoringDeps<'_>,
+    req: &BatchRequest<'_>,
+    lease: &mut ActiveLease,
+    noul_key: &AbstractCacheKey,
+) -> ScoringOutcome {
+    let phase = run_phase(deps, req, lease, PhaseMode::Noul, Some(noul_key))?;
+    if should_fallback_choice(&phase) {
+        return try_choice_fallback(deps, req, lease, phase.posts_sent);
+    }
+    finalize_phase_outcome(deps, req, lease, "noul", noul_key, phase)
 }

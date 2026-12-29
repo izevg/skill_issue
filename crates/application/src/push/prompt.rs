@@ -7,10 +7,7 @@ use skill_issue_domain::governor::{
     CachedObservation, InvocationProfile, OperationScope, SkipReason, domain_tags_for_mask,
     is_stable_ack,
 };
-use skill_issue_domain::retrieval::{
-    JudgeStateError, ShortlistCandidate, ShortlistOutcome, Stage1Mode, select_shortlist,
-    tokenize_query,
-};
+use skill_issue_domain::retrieval::JudgeStateError;
 use skill_issue_domain::session::FocusSnapshot;
 
 use super::{
@@ -18,12 +15,11 @@ use super::{
     build_candidate, commit_skip, degraded, is_delivered_binding, skip_ctx,
 };
 use crate::ports::{
-    DebounceMark, FenceResult, IndexedSkillRecord, ScoredTurnCommit, SemanticAnchor,
+    FenceResult, IndexedSkillRecord, ScoredTurnCommit, SemanticAnchor, SemanticControls,
 };
 use crate::scoring::{
-    BatchRequest, BatchRunError, BatchRunOutput, KeyBuildParams, ScoringDeps, build_mode_key,
-    pack_approved_state, record_to_shortlist, redact_and_build_candidates, run_scored_batch,
-    scope_digest_for_bound, score_lexical_candidates,
+    ApprovedJudgeState, BatchRequest, BatchRunError, BatchRunOutput, ScoringDeps,
+    pack_approved_state, redact_and_build_candidates, run_scored_batch, scope_digest_for_bound,
 };
 
 fn anchor_matches_env(anchor: &SemanticAnchor, env: &TurnEnv, req: &PromptRequest) -> bool {
@@ -33,11 +29,13 @@ fn anchor_matches_env(anchor: &SemanticAnchor, env: &TurnEnv, req: &PromptReques
         && anchor.catalog_revision == env.catalog_rev
         && anchor.policy_revision == env.privacy.policy_revision
         && anchor.endpoint_key == env.endpoint.canonical_identity()
+        && anchor.controls == SemanticControls::from(&env.cfg)
 }
 
 fn is_stable_ack_skip(env: &TurnEnv, req: &PromptRequest) -> bool {
     if env.cfg.invocation.profile != InvocationProfile::Adaptive
         || req.explicit_reask
+        || env.reset_topic
         || !is_stable_ack(&req.prompt)
         || env.snapshot.has_material_delta
     {
@@ -70,47 +68,22 @@ fn select_stage1_records(
         .into_iter()
         .filter(|rec| req.explicit_reask || !is_delivered_binding(&env.snapshot, rec))
         .collect();
-    if eligible.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut by_slot: BTreeMap<_, _> = eligible
-        .iter()
-        .map(|rec| (rec.key.slot_id(), rec.clone()))
-        .collect();
     let enriched = stage1_query(req, env.snapshot.weak_touch_mask);
-    let inputs: Vec<ShortlistCandidate> = if eligible.len() <= 64 {
-        eligible.iter().map(record_to_shortlist).collect()
-    } else {
-        score_lexical_candidates(
-            deps.store,
-            &req.session.scope.project_root,
-            &enriched,
-            &eligible,
-        )
-        .map_err(|e| degraded("store_unavailable", e.to_string()))?
-    };
-    let chosen = match select_shortlist(
+    crate::scoring::key_builder::select_semantic_shortlist(
+        deps.store,
+        &req.session.scope.project_root,
         &enriched,
-        &inputs,
         env.cfg.shortlist_max,
-        Stage1Mode::OnlineSemantic,
-    ) {
-        ShortlistOutcome::FullPassThrough(v)
-        | ShortlistOutcome::Shortlisted(v)
-        | ShortlistOutcome::LexicalHits(v) => v,
-        ShortlistOutcome::EmptyLexical => Vec::new(),
-    };
-    Ok(chosen
-        .into_iter()
-        .filter_map(|item| by_slot.remove(&(item.scope_root_id, item.skill_id)))
-        .collect())
+        eligible,
+    )
+    .map_err(|err| degraded("store_unavailable", err.to_string()))
 }
 
-fn pack_state_and_identity(
+fn pack_scoring_inputs(
     env: &TurnEnv,
     req: &PromptRequest,
     selected: &[IndexedSkillRecord],
-) -> Result<(String, Vec<crate::ports::ScoredCandidateItem>, String), SkipReason> {
+) -> Result<(ApprovedJudgeState, Vec<crate::ports::ScoredCandidateItem>), SkipReason> {
     let candidates = redact_and_build_candidates(selected, &env.privacy)
         .map_err(|_| SkipReason::PreflightDenied)?;
     if candidates.is_empty() {
@@ -132,33 +105,19 @@ fn pack_state_and_identity(
             SkipReason::PreflightDenied
         }
     })?;
-    let catalog_fp = format!("rev:{}", env.catalog_rev);
-    let scope_digest = scope_digest_for_bound(&req.session);
-    let key = build_mode_key(&KeyBuildParams {
-        endpoint_key: env.endpoint.canonical_identity(),
-        model_pin: env.endpoint.model_pin(),
-        policy_revision: env.privacy.policy_revision,
-        scope_digest: &scope_digest,
-        catalog_fingerprint: &catalog_fp,
-        mode: "noul",
-        rendered_state: &state,
-        candidates: &candidates,
-    });
-    let batch_identity = format!(
-        "gen:{}:rev:{}:{}",
-        req.session.generation,
-        env.catalog_rev,
-        key.authorized_request_bodies.join("|")
-    );
-    Ok((state, candidates, batch_identity))
+    Ok((state, candidates))
 }
 
-fn prepare_turn(deps: &PushDeps<'_>, req: &PromptRequest) -> Result<PreparedTurn, PushOutcome> {
-    let (env, now_ms) = super::load_and_reserve(deps, req)?;
-    if env.cfg.invocation.profile == InvocationProfile::PullOnly {
+fn prepare_turn(
+    deps: &PushDeps<'_>,
+    req: &PromptRequest,
+    env: TurnEnv,
+    now_ms: u64,
+) -> Result<PreparedTurn, PushOutcome> {
+    if !env.cfg.scorer_enabled || env.cfg.invocation.profile == InvocationProfile::PullOnly {
         return Err(commit_skip(
             deps.store,
-            &skip_ctx(&env, req, SkipReason::ObservationOnly, false),
+            &skip_ctx(&env, req, SkipReason::ObservationOnly, substantive(req)),
         ));
     }
     if is_stable_ack_skip(&env, req) {
@@ -174,17 +133,14 @@ fn prepare_turn(deps: &PushDeps<'_>, req: &PromptRequest) -> Result<PreparedTurn
             &skip_ctx(&env, req, SkipReason::Empty, true),
         ));
     }
-    let (state, candidates, batch_identity) = pack_state_and_identity(&env, req, &selected)
+    let (state, candidates) = pack_scoring_inputs(&env, req, &selected)
         .map_err(|reason| commit_skip(deps.store, &skip_ctx(&env, req, reason, true)))?;
-    let debounced = super::check_debounced(deps, &env, req, now_ms, &batch_identity)?;
     Ok(PreparedTurn {
         env,
         now_ms,
         selected,
         state,
         candidates,
-        batch_identity,
-        debounced,
     })
 }
 
@@ -196,12 +152,13 @@ fn build_anchor_if_complete(
     if partial {
         return None;
     }
-    let topic_terms = tokenize_query(&req.prompt);
+    let topic_terms = turn.env.topic_terms.clone();
     (!topic_terms.is_empty()).then_some(SemanticAnchor {
         generation: req.session.generation,
         catalog_revision: turn.env.catalog_rev,
         policy_revision: turn.env.privacy.policy_revision,
         endpoint_key: turn.env.endpoint.canonical_identity().to_string(),
+        controls: SemanticControls::from(&turn.env.cfg),
         topic_terms,
         unresolved_substantive: false,
     })
@@ -224,14 +181,7 @@ fn collect_scored_candidates(
     for item in &turn.candidates {
         let idx = usize::try_from(item.handle).unwrap_or(usize::MAX);
         if let (Some(rec), Some(obs)) = (turn.selected.get(idx), obs_map.get(&item.handle)) {
-            let (cand, score) = build_candidate(
-                &turn.env.snapshot,
-                &turn.env.cfg,
-                req,
-                turn.env.turn_seq,
-                rec,
-                obs,
-            );
+            let (cand, score) = build_candidate(&turn.env, req, rec, obs);
             scored_obs.push((rec.key.clone(), score));
             cands.push(cand);
         }
@@ -246,7 +196,7 @@ fn commit_scored(
     output: BatchRunOutput,
 ) -> PushOutcome {
     let (cands, scored_obs) = collect_scored_candidates(&turn, req, &output.observations);
-    let act = evaluate_push(turn.env.cfg.policy, req.reset_covered, &cands);
+    let act = evaluate_push(turn.env.cfg.policy, turn.env.reset_topic, &cands);
     let key_by_slot: BTreeMap<_, _> = turn
         .selected
         .iter()
@@ -275,15 +225,12 @@ fn commit_scored(
         final_list,
         focus: turn.env.snapshot.focus.clone(),
         consume_focus: complete,
-        reset_covered: req.reset_covered,
+        reset_covered: turn.env.reset_topic,
         required_exit_bps: turn.env.cfg.policy.req_exit_bps,
         event_ts_ms: req.event_ts_ms,
         new_anchor: build_anchor_if_complete(&turn, req, output.partial_batch),
-        debounce_mark: (!output.from_cache).then_some(DebounceMark {
-            generation: req.session.generation,
-            batch_identity: turn.batch_identity,
-            admitted_ms: turn.now_ms,
-        }),
+        invalidate_anchor: !complete && substantive(req),
+        reset_pending: !complete && turn.env.reset_topic,
     };
     match deps.store.commit_scored_turn(&commit) {
         Ok(FenceResult::Accepted(())) => PushOutcome::Recommended(PushRecommendation {
@@ -309,7 +256,7 @@ fn map_batch_err(
     req: &PromptRequest,
     err: BatchRunError,
 ) -> PushOutcome {
-    let invalidate = !is_stable_ack(&req.prompt);
+    let invalidate = substantive(req);
     let (reason, skip_code, detail) = match err {
         BatchRunError::Skipped(r) => {
             return commit_skip(deps.store, &skip_ctx(env, req, r, invalidate));
@@ -336,10 +283,26 @@ fn map_batch_err(
 
 /// Processes one authenticated `UserPromptSubmit` event with conditional commits and fail-open errors.
 pub fn handle_user_prompt(deps: &PushDeps<'_>, req: &PromptRequest) -> PushOutcome {
-    let turn = match prepare_turn(deps, req) {
-        Ok(t) => t,
-        Err(out) => return out,
+    let (env, now_ms) = match super::load_and_reserve(deps, req) {
+        Ok(reserved) => reserved,
+        Err(outcome) => return outcome,
     };
+    let release = skip_ctx(&env, req, SkipReason::DurableUnavailable, substantive(req));
+    let outcome = match prepare_turn(deps, req, env, now_ms) {
+        Ok(turn) => score_turn(deps, req, turn),
+        Err(outcome) => outcome,
+    };
+    match deps.store.finish_prompt(&release) {
+        Ok(()) => outcome,
+        Err(err) => degraded("store_unavailable", err.to_string()),
+    }
+}
+
+pub(super) fn substantive(req: &PromptRequest) -> bool {
+    !is_stable_ack(&req.prompt) || req.reset_covered || req.explicit_reask
+}
+
+fn score_turn(deps: &PushDeps<'_>, req: &PromptRequest, turn: PreparedTurn) -> PushOutcome {
     let catalog_fp = format!("rev:{}", turn.env.catalog_rev);
     let scope_digest = scope_digest_for_bound(&req.session);
     let batch_req = BatchRequest {
@@ -351,13 +314,12 @@ pub fn handle_user_prompt(deps: &PushDeps<'_>, req: &PromptRequest) -> PushOutco
             session_id: format!("{:?}:{:?}", req.session.key.harness, req.session.key.host),
             turn_seq: turn.env.turn_seq,
         },
-        is_push: true,
         scope_digest: &scope_digest,
         catalog_fingerprint: &catalog_fp,
         rendered_state: &turn.state,
         candidates: &turn.candidates,
         deadline_ms: turn.now_ms.saturating_add(turn.env.cfg.timeout_hook_ms),
-        debounced: turn.debounced,
+        debounce_session: (!req.explicit_reask && !super::goal_change(req)).then_some(&req.session),
     };
     let sdeps = ScoringDeps {
         store: deps.store,

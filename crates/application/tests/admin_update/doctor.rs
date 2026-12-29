@@ -19,6 +19,39 @@ struct DoctorHarness {
     clock: FixedClock,
 }
 
+mod admission;
+
+#[test]
+fn audit_endpoint_rejects_invalid_bracketed_ipv6() {
+    let result = SystemOneEndpointConfig::validate_new("https://[abc]", "systemone-2026-10", None);
+
+    assert!(matches!(
+        result,
+        Err(ApplicationError::ScorerConfigInvalid(_))
+    ));
+}
+
+#[test]
+fn equivalent_ipv6_forms_share_endpoint_identity() -> Result<(), String> {
+    let expanded = SystemOneEndpointConfig::validate_new(
+        "HTTPS://[2001:0DB8:0:0:0:0:0:1]:443",
+        "systemone-2026-10",
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+
+    let compressed =
+        SystemOneEndpointConfig::validate_new("https://[2001:db8::1]", "systemone-2026-10", None)
+            .map_err(|error| error.to_string())?;
+
+    assert_eq!(
+        expanded.canonical_identity(),
+        compressed.canonical_identity()
+    );
+    assert_eq!(expanded.request_url(), "https://[2001:db8::1]/v1/systemone");
+    Ok(())
+}
+
 impl DoctorHarness {
     fn new(mode: ProbeMode, outcome: ScorerWireOutcome) -> Result<Self, String> {
         let scorer = MockScorer::default();
@@ -79,6 +112,15 @@ fn endpoint_debug_omits_api_key() -> Result<(), String> {
         endpoint: ep.clone(),
         mode: ProbeMode::Noul,
         deadline_ms: 5_000,
+        fence: skill_issue_application::ports::BreakerFence::capture(&BreakerState::closed()),
+        permit: skill_issue_domain::governor::CommittedPermit {
+            id: 1,
+            scope: skill_issue_domain::governor::OperationScope::DoctorProbe {
+                operation_id: "debug".into(),
+            },
+            charged_ms: 1_000,
+            consumed: true,
+        },
         allow_auth: true,
     };
 
@@ -302,12 +344,16 @@ fn cap_one_admits_single_post_and_endpoints_partition_minutes() -> Result<(), St
     let req_a = skill_issue_application::ports::PostDebitRequest {
         endpoint_key: ep_a.canonical_identity().to_string(),
         grant: grant.clone(),
-        probe_fence: None,
+        fence: skill_issue_application::ports::BreakerFence::capture(&BreakerState::closed()),
+        required_posts: 1,
+        debounce: None,
     };
     let req_b = skill_issue_application::ports::PostDebitRequest {
         endpoint_key: ep_b.canonical_identity().to_string(),
         grant,
-        probe_fence: None,
+        fence: skill_issue_application::ports::BreakerFence::capture(&BreakerState::closed()),
+        required_posts: 1,
+        debounce: None,
     };
 
     let a1 = skill_issue_application::ports::StateStorePort::admit_and_consume_post_permit(

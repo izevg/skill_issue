@@ -1,6 +1,5 @@
 //! Library scanner and atomic catalog indexer with deterministic duplicate resolution.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use skill_issue_domain::safety::{
@@ -9,7 +8,7 @@ use skill_issue_domain::safety::{
 };
 use skill_issue_domain::session::{ActiveCatalog, CatalogEntry, SkillKey};
 
-use super::compare_shadowing;
+use super::{duplicate_indices, duplicate_message};
 use crate::ApplicationError;
 use crate::ports::{
     CatalogPublishOutcome, CatalogPublishRequest, IndexedSkillRecord, LibraryFsPort, RawSkillFile,
@@ -88,6 +87,7 @@ fn record_from_raw(
         available: recommendable,
         token_estimate: raw.bytes.div_ceil(4),
         resource_count: raw.resources.len(),
+        resources: raw.resources,
     };
     (record, entry)
 }
@@ -98,56 +98,15 @@ fn dup_issue(loser: &IndexedSkillRecord, winner: &IndexedSkillRecord) -> SkillIs
         skill_id: Some(loser.key.skill_id.clone()),
         severity: SkillIssueSeverity::Warning,
         code: SkillIssueCode::DuplicateKey,
-        message: format!(
-            "duplicate skill_id '{}' shadowed by {}",
-            loser.key.skill_id, winner.rel_path
-        ),
+        message: duplicate_message(&loser.key.skill_id, &winner.rel_path),
         pre_image_sha256: loser.digest.clone(),
-    }
-}
-
-fn resolve_winner(
-    winners: &mut BTreeMap<String, (IndexedSkillRecord, CatalogEntry)>,
-    issues_map: &mut BTreeMap<String, Vec<SkillIssueRecord>>,
-    rec: IndexedSkillRecord,
-    entry: CatalogEntry,
-) {
-    let skill_id = rec.key.skill_id.clone();
-    match winners.get(&skill_id) {
-        None => {
-            winners.insert(skill_id, (rec, entry));
-        }
-        Some((cur, _)) => {
-            let cmp = compare_shadowing(
-                rec.scope_priority,
-                &rec.key.scope_root_id,
-                &rec.rel_path,
-                cur.scope_priority,
-                &cur.key.scope_root_id,
-                &cur.rel_path,
-            );
-            if cmp == Ordering::Less {
-                let diag = dup_issue(cur, &rec);
-                issues_map
-                    .entry(cur.key.scope_root_id.clone())
-                    .or_default()
-                    .push(diag);
-                winners.insert(skill_id, (rec, entry));
-            } else {
-                let diag = dup_issue(&rec, cur);
-                issues_map
-                    .entry(rec.key.scope_root_id.clone())
-                    .or_default()
-                    .push(diag);
-            }
-        }
     }
 }
 
 fn scan_one_root(
     fs: &dyn LibraryFsPort,
     root: &ScopedSkillRoot,
-    winners: &mut BTreeMap<String, (IndexedSkillRecord, CatalogEntry)>,
+    scanned: &mut Vec<(IndexedSkillRecord, CatalogEntry)>,
     issues_map: &mut BTreeMap<String, Vec<SkillIssueRecord>>,
 ) -> Result<usize, ApplicationError> {
     let mut rejected = 0_usize;
@@ -183,7 +142,7 @@ fn scan_one_root(
         }
         let fm = report.frontmatter.unwrap_or_default();
         let (rec, entry) = record_from_raw(root, raw, fm, report.resolved_id, report.recommendable);
-        resolve_winner(winners, issues_map, rec, entry);
+        scanned.push((rec, entry));
     }
     Ok(rejected)
 }
@@ -195,24 +154,48 @@ pub fn index_library(
     roots: &[ScopedSkillRoot],
 ) -> Result<IndexSummary, ApplicationError> {
     let expected_revision = deps.store.health_check()?.catalog_revision;
-    let mut winners = BTreeMap::new();
+    let mut scanned = Vec::new();
     let mut issues_map = BTreeMap::new();
     let mut total_rejected = 0_usize;
     for root in roots {
-        total_rejected += scan_one_root(deps.fs, root, &mut winners, &mut issues_map)?;
+        total_rejected += scan_one_root(deps.fs, root, &mut scanned, &mut issues_map)?;
     }
-    let mut records = Vec::with_capacity(winners.len());
+    let duplicates: BTreeMap<_, _> =
+        duplicate_indices(scanned.iter().enumerate().map(|(i, (rec, _))| {
+            (
+                i,
+                rec.key.scope_root_id.as_str(),
+                rec.key.skill_id.as_str(),
+                rec.rel_path.as_str(),
+            )
+        }))
+        .into_iter()
+        .collect();
+    for (&loser, &winner) in &duplicates {
+        let (rec, _) = &scanned[loser];
+        issues_map
+            .entry(rec.key.scope_root_id.clone())
+            .or_default()
+            .push(dup_issue(rec, &scanned[winner].0));
+    }
+    let mut records = Vec::new();
     let mut entries = BTreeMap::new();
-    for (_, (rec, entry)) in winners {
+    for (_, (rec, entry)) in scanned
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !duplicates.contains_key(i))
+    {
         entries.insert(rec.key.slot_id(), entry);
         records.push(rec);
     }
+    let indexed_skills = records.len();
     let issue_count: usize = issues_map.values().map(Vec::len).sum();
     let issues_by_root: Vec<(String, Vec<SkillIssueRecord>)> = issues_map.into_iter().collect();
     let next_rev = expected_revision.saturating_add(1);
     let outcome = deps.store.publish_catalog_atomic(&CatalogPublishRequest {
         expected_revision,
         records,
+        roots: roots.to_vec(),
         catalog: ActiveCatalog {
             revision: next_rev,
             entries,
@@ -222,7 +205,7 @@ pub fn index_library(
     match outcome {
         CatalogPublishOutcome::Published { revision } => Ok(IndexSummary {
             catalog_revision: revision,
-            indexed_skills: entries_len_from_rev(deps.store, revision),
+            indexed_skills,
             issue_count,
             rejected_paths: total_rejected,
         }),
@@ -230,8 +213,4 @@ pub fn index_library(
             "catalog revision changed during indexing".into(),
         )),
     }
-}
-
-fn entries_len_from_rev(store: &dyn StateStorePort, _rev: u64) -> usize {
-    store.health_check().map_or(0, |h| h.indexed_skills)
 }

@@ -1,8 +1,95 @@
-use skill_issue_application::library::{IndexDeps, index_library};
+use skill_issue_application::library::{IndexDeps, ValidateDeps, index_library, validate_library};
+use skill_issue_application::ports::{RootKind, ScopedSkillRoot, StateStorePort};
 
 use crate::fixtures::memory_store::MemoryStore;
 use crate::fixtures::system_fakes::MemoryFs;
 use crate::fixtures::{global_root, make_raw_skill, make_raw_skill_at};
+
+#[test]
+fn project_override_retains_the_global_fallback_for_other_projects() -> Result<(), String> {
+    let store = MemoryStore::default();
+    let fs = MemoryFs::default();
+    let project = ScopedSkillRoot {
+        scope_root_id: "project:one".into(),
+        scope_kind: RootKind::Project,
+        project_key: Some("/one".into()),
+        root_path: "/trusted/project-one".into(),
+        priority: 100,
+    };
+    let body = "---\nname: duplicate\ndescription: scope\n---\nBody\n";
+    let global = make_raw_skill_at("shared", "duplicate", body, 10);
+    let local = skill_issue_application::ports::RawSkillFile {
+        root_id: project.scope_root_id.clone(),
+        ..make_raw_skill_at("override", "duplicate", body, 11)
+    };
+    fs.scanned.borrow_mut().extend([global, local]);
+    let deps = IndexDeps {
+        store: &store,
+        fs: &fs,
+    };
+
+    let summary = index_library(&deps, &[project, global_root()]).map_err(|err| err.to_string())?;
+    let one = store
+        .load_skill_record("/one", "duplicate")
+        .map_err(|err| err.to_string())?;
+    let two = store
+        .load_skill_record("/two", "duplicate")
+        .map_err(|err| err.to_string())?;
+
+    assert_eq!(summary.indexed_skills, 2);
+    assert_eq!(
+        one.map(|row| row.key.scope_root_id),
+        Some("project:one".into())
+    );
+    assert_eq!(two.map(|row| row.key.scope_root_id), Some("global".into()));
+    Ok(())
+}
+
+#[test]
+fn index_and_validate_report_the_same_final_same_root_winner() -> Result<(), String> {
+    use skill_issue_domain::safety::SkillIssueCode;
+
+    let store = MemoryStore::default();
+    let fs = MemoryFs::default();
+    let body = "---\nname: duplicate\ndescription: valid\n---\nBody\n";
+    fs.scanned.borrow_mut().extend([
+        make_raw_skill_at("c", "duplicate", body, 12),
+        make_raw_skill_at("b", "duplicate", body, 11),
+        make_raw_skill_at("a", "duplicate", body, 10),
+        make_raw_skill_at("0-invalid", "duplicate", "---\nname: [invalid\n---\n", 13),
+    ]);
+    let roots = [global_root()];
+    let deps = IndexDeps {
+        store: &store,
+        fs: &fs,
+    };
+
+    index_library(&deps, &roots).map_err(|err| err.to_string())?;
+    let validation =
+        validate_library(&ValidateDeps { fs: &fs }, &roots).map_err(|err| err.to_string())?;
+
+    let stored: Vec<_> = store
+        .issues
+        .borrow()
+        .values()
+        .flatten()
+        .filter(|issue| issue.code == SkillIssueCode::DuplicateKey)
+        .map(|issue| issue.message.clone())
+        .collect();
+    let reported: Vec<_> = validation
+        .entries
+        .iter()
+        .flat_map(|entry| &entry.diagnostics)
+        .filter(|issue| issue.code == SkillIssueCode::DuplicateKey)
+        .map(|issue| issue.message.clone())
+        .collect();
+    assert_eq!(
+        stored,
+        vec!["duplicate skill_id 'duplicate' shadowed by skills/a/SKILL.md"; 2]
+    );
+    assert_eq!(reported, stored);
+    Ok(())
+}
 
 #[test]
 fn index_library_commits_valid_skills_and_advances_revision() -> Result<(), String> {

@@ -1,10 +1,12 @@
 //! Session lifecycle use cases committing session transitions before claiming update notices.
 
-use skill_issue_domain::session::{SessionRef, TransitionOutcome};
+use skill_issue_domain::session::SessionRef;
 use skill_issue_domain::update::Event as UpdateEvent;
 
 use crate::ApplicationError;
-use crate::ports::{LifecycleTransition, SessionEventMeta, StateStorePort, UpdatePort};
+use crate::ports::{
+    LifecycleCommitOutcome, LifecycleTransition, SessionEventMeta, StateStorePort, UpdatePort,
+};
 
 /// Injected ports required to process session lifecycle events.
 pub struct LifecycleDeps<'a> {
@@ -60,34 +62,24 @@ pub enum LifecycleEvent {
 /// Outcome of applying a lifecycle event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LifecycleOutcome {
-    /// Whether the event mutated the session registry.
-    pub transition: TransitionOutcome,
+    /// Durable lifecycle result.
+    pub transition: LifecycleCommitOutcome,
     /// Optional one-time pending self-update notice claimed AFTER `SessionStart` commits.
     pub update_notice: Option<UpdateEvent>,
+    /// Failure from attempting to claim a durable notice for a committed start.
+    pub update_notice_error: Option<ApplicationError>,
 }
 
-fn claim_notice_best_effort(
-    update_port: Option<&dyn UpdatePort>,
-    claim_key: &str,
-) -> Option<UpdateEvent> {
-    let port = update_port?;
-    port.claim_pending_notice(claim_key).unwrap_or_default()
-}
-
-/// Applies one normalized lifecycle event atomically; claims update notice only AFTER commit.
-pub fn handle_lifecycle_event(
-    deps: &LifecycleDeps<'_>,
-    event: LifecycleEvent,
-) -> Result<LifecycleOutcome, ApplicationError> {
-    let (cmd, claim_key) = match event {
+fn lifecycle_command(event: LifecycleEvent) -> (LifecycleTransition, Option<String>) {
+    match event {
         LifecycleEvent::SessionStart {
             session,
             source_id,
             event_ts_ms,
         } => {
             let key = format!(
-                "{:?}:{:?}:{}",
-                session.key.harness, session.key.host, source_id
+                "{:?}:{:?}:{:?}:{}",
+                session.key.harness, session.key.host, session.scope, source_id
             );
             (
                 LifecycleTransition::Start(SessionEventMeta {
@@ -138,15 +130,29 @@ pub fn handle_lifecycle_event(
             }),
             None,
         ),
-    };
+    }
+}
+
+/// Applies one normalized lifecycle event atomically; claims update notice only AFTER commit.
+pub fn handle_lifecycle_event(
+    deps: &LifecycleDeps<'_>,
+    event: LifecycleEvent,
+) -> Result<LifecycleOutcome, ApplicationError> {
+    let (cmd, claim_key) = lifecycle_command(event);
     let transition = deps.store.apply_lifecycle(&cmd)?;
-    let update_notice = if transition == TransitionOutcome::Applied {
-        claim_key.and_then(|k| claim_notice_best_effort(deps.update, &k))
-    } else {
-        None
+    let claim = claim_key
+        .as_deref()
+        .zip(deps.update)
+        .filter(|_| transition != LifecycleCommitOutcome::Rejected)
+        .map(|(key, port)| port.claim_pending_notice(key));
+    let (update_notice, update_notice_error) = match claim {
+        Some(Ok(notice)) => (notice, None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
     };
     Ok(LifecycleOutcome {
         transition,
         update_notice,
+        update_notice_error,
     })
 }

@@ -21,7 +21,7 @@ pub struct ScorerRuntimeDeps<'a> {
 }
 
 pub use key_builder::{
-    CACHE_SCHEMA_VERSION, CHOICE_GROUP_SIZE, KeyBuildParams, NOUL_CHUNK_SIZE,
+    ApprovedJudgeState, CACHE_SCHEMA_VERSION, CHOICE_GROUP_SIZE, KeyBuildParams, NOUL_CHUNK_SIZE,
     PROMPT_TEMPLATE_REVISION, build_choice_groups, build_mode_key, choice_wire_bodies,
     encode_choice_wire_body, encode_noul_wire_body, load_scoped_config, noul_wire_bodies,
     pack_approved_state, record_to_shortlist, redact_and_build_candidates, scope_digest_for_bound,

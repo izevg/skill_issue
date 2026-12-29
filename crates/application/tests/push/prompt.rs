@@ -101,23 +101,6 @@ impl PushHarness {
             .set_noul(vec![0], MockScorer::score_single(0, 7_500));
         self.send("p1", "Tune query", 1_000)
     }
-
-    fn follow_up_is_recommended(
-        &self,
-        id: &str,
-        text: &str,
-        ts: i64,
-        reask: bool,
-    ) -> (PushOutcome, PushOutcome) {
-        let first = self.seed_scored_first_turn();
-        self.clock.set(u64::try_from(ts).unwrap_or(0));
-        let second = if reask {
-            self.send_reask(id, text, ts)
-        } else {
-            self.send(id, text, ts)
-        };
-        (first, second)
-    }
 }
 
 #[test]
@@ -185,16 +168,24 @@ fn assert_both_recommended(pair: (PushOutcome, PushOutcome), posts: usize) {
 #[test]
 fn explicit_reask_overrides_stable_ack() -> Result<(), String> {
     let h = PushHarness::new("s-reask", 1_000)?;
-    let pair = h.follow_up_is_recommended("p2", "ok", 5_000, true);
-    assert_both_recommended(pair, h.scorer.total_posts());
+    let first = h.seed_scored_first_turn();
+    h.clock.set(5_000);
+
+    let second = h.send_reask("p2", "ok", 5_000);
+
+    assert_both_recommended((first, second), h.scorer.total_posts());
     Ok(())
 }
 
 #[test]
 fn distinct_prompts_with_same_candidates_do_not_debounce() -> Result<(), String> {
     let h = PushHarness::new("s-deb", 1_000)?;
-    let pair = h.follow_up_is_recommended("p2", "completely different query", 1_200, false);
-    assert_both_recommended(pair, h.scorer.total_posts());
+    let first = h.seed_scored_first_turn();
+    h.clock.set(1_200);
+
+    let second = h.send("p2", "completely different query", 1_200);
+
+    assert_both_recommended((first, second), h.scorer.total_posts());
     Ok(())
 }
 
@@ -275,6 +266,10 @@ fn exact_cache_hit_serves_with_zero_debit_and_zero_posts() -> Result<(), String>
             none_bps: None,
         }],
     });
+
+    *h.store.fail_debounce.borrow_mut() = Some(
+        skill_issue_application::ApplicationError::StoreUnavailable("debounce unavailable".into()),
+    );
 
     let out = h.send("p1", "cached q", 2_000);
 
@@ -378,69 +373,6 @@ fn noul_unsupported_falls_back_to_choice_with_separate_permits() -> Result<(), S
     Ok(())
 }
 
-#[test]
-fn inflight_owner_skips_without_overwriting_active_turn() -> Result<(), String> {
-    let h = PushHarness::new("s-inf", 1_000)?;
-    h.store.inflight_owners.borrow_mut().insert(
-        (h.sref.key.clone(), h.sref.generation, "p1".into()),
-        "other-owner".into(),
-    );
-
-    let out = h.send("p1", "optimize query", 1_000);
-
-    assert_eq!(out, PushOutcome::Skipped(SkipReason::InFlight));
-    assert_eq!(h.scorer.total_posts(), 0);
-    Ok(())
-}
-
-#[test]
-fn partial_batch_preserves_focus_and_does_not_set_anchor() -> Result<(), String> {
-    let h = PushHarness::with_records("s-part", 1_000, make_many_records(31))?;
-    h.scorer.set_noul(
-        (0..31).collect(),
-        ScorerWireOutcome::Unsupported {
-            status: 404,
-            detail: "no noul".into(),
-        },
-    );
-    h.scorer.set_choice(
-        0,
-        (0..15).collect(),
-        MockScorer::choice_single(0, 8_000, 1_000),
-    );
-    h.scorer.set_choice(
-        1,
-        (15..30).collect(),
-        MockScorer::choice_single(15, 7_600, 1_000),
-    );
-    h.scorer.set_choice(
-        2,
-        vec![30],
-        ScorerWireOutcome::ParseError("bad chunk".into()),
-    );
-
-    let out = h.send("p1", "skill description", 1_000);
-
-    assert!(matches!(
-        out,
-        PushOutcome::Recommended(ref rec) if rec.partial_batch && rec.mode == "choice"
-    ));
-    assert!(h.store.anchors.borrow().get(&h.sref.key).is_none());
-    Ok(())
-}
-
-#[test]
-fn concurrent_touch_during_scoring_is_preserved_at_commit() -> Result<(), String> {
-    let h = PushHarness::new("s-conc", 1_000)?;
-    *h.store.on_reserve_hook.borrow_mut() = Some(TouchSet {
-        strong: 0b1000,
-        weak: 0,
-    });
-
-    let (first, second) = h.follow_up_is_recommended("p2", "ok", 5_000, false);
-
-    assert!(matches!(first, PushOutcome::Recommended(_)));
-    assert!(matches!(second, PushOutcome::Recommended(_)));
-    assert_eq!(h.scorer.total_posts(), 2);
-    Ok(())
-}
+mod authorization;
+mod batch;
+mod turns;

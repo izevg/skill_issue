@@ -7,8 +7,8 @@ use skill_issue_domain::safety::{
 
 use crate::ApplicationError;
 use crate::ports::{
-    BackupCreateRequest, GuardedReplaceRequest, LibraryFsPort, ReadFileResult, ScopedSkillRoot,
-    SkillFileTarget,
+    BackupCreateRequest, GuardedReplaceRequest, LibraryFsPort, ReadFileResult, RepairPlanId,
+    ScopedSkillRoot, SkillFileTarget,
 };
 
 /// Injected ports required for skill repair planning and opt-in apply.
@@ -38,7 +38,7 @@ pub struct RepairRequest {
     /// Directory slug used for fallback `name` proposal.
     pub dir_slug: String,
     /// Immutable operator-approved plan ID (MANDATORY on `RepairMode::Apply`).
-    pub plan_id: Option<String>,
+    pub plan_id: Option<RepairPlanId>,
     /// Operator-confirmed pre-image SHA-256 hash (MANDATORY on `RepairMode::Apply`).
     pub expected_sha256: Option<String>,
     /// Dry-run vs opt-in `--apply`.
@@ -52,8 +52,8 @@ pub enum RepairOutcome {
     NoRepairNeeded,
     /// Dry-run proposal generated without writing any file.
     Planned {
-        /// Deterministic plan identifier derived from pre- and post-image hashes.
-        plan_id: String,
+        /// Deterministic plan identifier bound to the target and exact image hashes.
+        plan_id: RepairPlanId,
         /// Pre-image SHA-256 digest.
         pre_image_sha256: String,
         /// Computed SHA-256 digest of the proposed post-image bytes.
@@ -64,7 +64,7 @@ pub enum RepairOutcome {
     /// Durable backup persisted outside cache and guarded replacement verified.
     Applied {
         /// Immutable plan ID executed.
-        plan_id: String,
+        plan_id: RepairPlanId,
         /// Durable backup ID created before modification.
         backup_id: String,
         /// Pre-image SHA-256 digest.
@@ -86,11 +86,18 @@ fn verify_walk(
         rel_path,
         &read.observations,
     );
-    if !matches!(walk, WalkOutcome::Ok { .. }) {
+    if !matches!(walk, WalkOutcome::Ok { identity }
+        if identity.root_id == read.root_obj_id && identity.file_handle == read.file_obj_id)
+    {
         return Err(ApplicationError::ContainmentDenied {
             code: "SYMLINK_ESCAPE",
             detail: format!("repair target rejected by containment walk: {rel_path}"),
         });
+    }
+    if fs.sha256_hex(read.content.as_bytes()) != read.sha256
+        || read.total_bytes != read.content.len() as u64
+    {
+        return Err(ApplicationError::PreImageMismatch(rel_path.to_string()));
     }
     Ok(read)
 }
@@ -115,11 +122,10 @@ fn check_apply_pre_image(
     req: &RepairRequest,
     read: &ReadFileResult,
     pre_snap: &GuardedTargetSnapshot,
-) -> Result<String, ApplicationError> {
-    let plan_id = req
-        .plan_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
+) -> Result<(), ApplicationError> {
+    req.plan_id
+        .as_ref()
+        .filter(|id| !id.as_str().trim().is_empty())
         .ok_or_else(|| {
             ApplicationError::InvalidArgs("plan_id is required for repair --apply".into())
         })?;
@@ -146,7 +152,38 @@ fn check_apply_pre_image(
             "staged read no longer matches live target identity or digest".into(),
         ));
     }
-    Ok(plan_id.to_string())
+    Ok(())
+}
+
+fn compute_plan_id(
+    fs: &dyn LibraryFsPort,
+    req: &RepairRequest,
+    read: &ReadFileResult,
+    post_sha256: &str,
+) -> RepairPlanId {
+    let identity = read.file_obj_id;
+    let fields = [
+        req.root.scope_root_id.as_str(),
+        req.root.root_path.as_str(),
+        req.rel_path.as_str(),
+        read.sha256.as_str(),
+        post_sha256,
+    ];
+    let mut input = format!("skill-repair-v1:{}:{}:", identity.dev, identity.ino);
+    for field in fields {
+        input.push_str(&format!("{}:{field}", field.len()));
+    }
+    fs.sha256_hex(input.as_bytes()).into()
+}
+
+fn check_proposed_document(proposed: &str, dir_slug: &str) -> Result<(), ApplicationError> {
+    let post_report = parse_and_validate_skill_md(proposed, dir_slug);
+    let post_parse_failed = post_report.diagnostics.iter().any(|d| {
+        d.code == SkillIssueCode::InvalidFrontmatter || d.code == SkillIssueCode::DuplicateKey
+    });
+    (!post_parse_failed).then_some(()).ok_or_else(|| {
+        ApplicationError::PostImageMismatch("proposed repair failed post-image validation".into())
+    })
 }
 
 fn apply_verified_repair(
@@ -156,19 +193,17 @@ fn apply_verified_repair(
     proposed: String,
     post_sha256: String,
 ) -> Result<RepairOutcome, ApplicationError> {
-    let post_report = parse_and_validate_skill_md(&proposed, &req.dir_slug);
-    let post_parse_failed = post_report.diagnostics.iter().any(|d| {
-        d.code == SkillIssueCode::InvalidFrontmatter || d.code == SkillIssueCode::DuplicateKey
-    });
-    if post_parse_failed {
-        return Err(ApplicationError::PostImageMismatch(
-            "proposed repair failed post-image validation".into(),
-        ));
-    }
+    check_proposed_document(&proposed, &req.dir_slug)?;
     let (pre_snap, capability) =
         deps.fs
             .probe_target(&req.root.scope_root_id, &req.skill_id, &req.rel_path)?;
-    let plan_id = check_apply_pre_image(req, &read, &pre_snap)?;
+    check_apply_pre_image(req, &read, &pre_snap)?;
+    let plan_id = compute_plan_id(deps.fs, req, &read, &post_sha256);
+    if req.plan_id.as_ref() != Some(&plan_id) {
+        return Err(ApplicationError::InvalidArgs(
+            "repair plan does not match the live target and proposed image".into(),
+        ));
+    }
     let expected_post = GuardedTargetSnapshot {
         parent_dir_identity: pre_snap.parent_dir_identity,
         image: match &pre_snap.image {
@@ -234,10 +269,9 @@ pub fn repair_skill(
         return Ok(RepairOutcome::NoRepairNeeded);
     };
     let post_sha256 = deps.fs.sha256_hex(proposed.as_bytes());
-    let computed_plan_id = format!("plan:{}:{}", read.sha256, post_sha256);
     if req.mode == RepairMode::DryRun {
         return Ok(RepairOutcome::Planned {
-            plan_id: computed_plan_id,
+            plan_id: compute_plan_id(deps.fs, req, &read, &post_sha256),
             pre_image_sha256: read.sha256,
             post_image_sha256: post_sha256,
             proposed_content: proposed,

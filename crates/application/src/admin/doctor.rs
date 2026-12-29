@@ -2,15 +2,20 @@
 
 use skill_issue_domain::breaker::{
     BreakerMode, BreakerParams, BreakerState, CompletionOutcome, TripOrigin, allow_request,
-    parse_retry_after,
 };
-use skill_issue_domain::governor::{GrantRequest, InvocationConfig, OperationScope, SkipReason};
+use skill_issue_domain::governor::{
+    CommittedPermit, GrantRequest, InvocationConfig, OperationScope, SkipReason,
+};
+
+mod wire;
+
+use wire::classify_probe_wire;
 
 use crate::ApplicationError;
 use crate::ports::{
     BreakerFence, BreakerFinalizeRequest, ClaimProbeRequest, ClockPort, ConfigPort,
-    DoctorProbeRequest, FenceResult, GlobalConfig, PermitAdmission, PostDebitRequest, ProbeFence,
-    ProbeMode, ScorerWireOutcome, StateStorePort, SystemOneEndpointConfig, SystemOneScorerPort,
+    DoctorProbeRequest, FenceResult, GlobalConfig, PermitAdmission, PostDebitRequest, ProbeMode,
+    ScorerWireOutcome, StateStorePort, SystemOneEndpointConfig, SystemOneScorerPort,
 };
 use crate::scoring::load_scoped_config;
 
@@ -92,8 +97,8 @@ pub struct DoctorReport {
 struct ProbeCtx<'a> {
     endpoint: &'a SystemOneEndpointConfig,
     breaker_params: BreakerParams,
-    owner: Option<&'a str>,
-    epoch: u64,
+    fence: BreakerFence,
+    permit: CommittedPermit,
     mode: ProbeMode,
     strict: bool,
 }
@@ -116,91 +121,11 @@ fn probe_degraded_or_err(
     }
 }
 
-fn classify_probe_wire(
-    wire: ScorerWireOutcome,
-    mode: ProbeMode,
-    strict: bool,
-    now_i64: i64,
-    cooldown_ms: i64,
-) -> (CompletionOutcome, Result<ProbeStatus, ApplicationError>) {
-    match wire {
-        ScorerWireOutcome::Scores(_) => (CompletionOutcome::Success, Ok(ProbeStatus::Ok(mode))),
-        ScorerWireOutcome::Unsupported { status, .. } if mode == ProbeMode::Noul => {
-            let res = if strict {
-                Err(ApplicationError::ScorerUnavailable {
-                    reason: "noul_unsupported".into(),
-                    detail: format!("HTTP {status}: noul primitive unsupported"),
-                })
-            } else {
-                Ok(ProbeStatus::NoulUnsupported { status })
-            };
-            (CompletionOutcome::Parse, res)
-        }
-        ScorerWireOutcome::Unsupported { status, detail } => (
-            CompletionOutcome::Parse,
-            probe_degraded_or_err(
-                strict,
-                "choice_unsupported",
-                &format!("HTTP {status}: {detail}"),
-            ),
-        ),
-        ScorerWireOutcome::AuthError { status, detail } => (
-            CompletionOutcome::Auth,
-            Err(ApplicationError::ScorerAuthFailed(format!(
-                "HTTP {status}: {detail}"
-            ))),
-        ),
-        ScorerWireOutcome::TransportPolicyDenied(detail) => (
-            CompletionOutcome::LocalPolicyDenied,
-            Err(ApplicationError::ScorerTransportPolicyDenied(detail)),
-        ),
-        ScorerWireOutcome::Http429 { retry_after_raw } => {
-            let delta = retry_after_raw
-                .as_deref()
-                .map(|h| parse_retry_after(h, now_i64, cooldown_ms).0);
-            (
-                CompletionOutcome::Http429 {
-                    retry_after_ms: delta,
-                },
-                probe_degraded_or_err(strict, "rate_limited", "HTTP 429 during doctor probe"),
-            )
-        }
-        other => classify_transient_probe_wire(other, strict),
-    }
-}
-
-fn classify_transient_probe_wire(
-    wire: ScorerWireOutcome,
-    strict: bool,
-) -> (CompletionOutcome, Result<ProbeStatus, ApplicationError>) {
-    match wire {
-        ScorerWireOutcome::Timeout => (
-            CompletionOutcome::Timeout,
-            probe_degraded_or_err(strict, "transport", "doctor probe timed out"),
-        ),
-        ScorerWireOutcome::Http5xx { status, detail } => (
-            CompletionOutcome::Http5xx,
-            probe_degraded_or_err(strict, "transport", &format!("HTTP {status}: {detail}")),
-        ),
-        ScorerWireOutcome::Transport(detail) => (
-            CompletionOutcome::Transport,
-            probe_degraded_or_err(strict, "transport", &detail),
-        ),
-        ScorerWireOutcome::ParseError(detail) => (
-            CompletionOutcome::Parse,
-            probe_degraded_or_err(strict, "bad_response", &detail),
-        ),
-        _ => (
-            CompletionOutcome::Parse,
-            probe_degraded_or_err(strict, "bad_response", "unexpected probe outcome"),
-        ),
-    }
-}
-
 fn finish_probe_wire(
     deps: &DoctorDeps<'_>,
     ctx: &ProbeCtx<'_>,
     wire: ScorerWireOutcome,
+    claim: &mut OpenClaim,
 ) -> Result<ProbeStatus, ApplicationError> {
     let now_i64 = i64::try_from(deps.clock.now_ms()).unwrap_or(i64::MAX);
     let (completion, result) = classify_probe_wire(
@@ -215,13 +140,12 @@ fn finish_probe_wire(
         .finalize_breaker_outcome(&BreakerFinalizeRequest {
             endpoint_key: ctx.endpoint.canonical_identity().to_string(),
             params: ctx.breaker_params,
-            fence: BreakerFence {
-                owner: ctx.owner.map(str::to_string),
-                epoch: ctx.epoch,
-            },
+            fence: ctx.fence.clone(),
+            permit: Some(ctx.permit.clone()),
             outcome: completion,
             now_ms: now_i64,
         })?;
+    claim.settled = true;
     if matches!(finalized, FenceResult::StaleFence) {
         return probe_degraded_or_err(ctx.strict, "stale_fence", "probe breaker fence invalidated");
     }
@@ -229,9 +153,11 @@ fn finish_probe_wire(
 }
 
 struct OpenClaim {
-    epoch: u64,
-    owner: Option<String>,
+    fence: BreakerFence,
     retry_until_ms: i64,
+    settled: bool,
+    /// The single absolute deadline used for admission and transport.
+    deadline_ms: u64,
 }
 
 fn claim_probe_if_open(
@@ -239,21 +165,19 @@ fn claim_probe_if_open(
     ep_key: &str,
     breaker: BreakerState,
     params: BreakerParams,
-    now_ms: u64,
+    cfg: &GlobalConfig,
     strict: bool,
 ) -> Result<Result<OpenClaim, ProbeStatus>, ApplicationError> {
+    let now_ms = deps.clock.now_ms();
     let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
     if breaker.trip_origin == Some(TripOrigin::Auth) && !allow_request(&breaker, now_i64) {
         return Err(ApplicationError::ScorerAuthFailed(
             "auth-origin breaker denial".into(),
         ));
     }
-    if !matches!(breaker.mode, BreakerMode::Open | BreakerMode::HalfOpen(_)) {
-        return Ok(Ok(OpenClaim {
-            epoch: breaker.epoch,
-            owner: None,
-            retry_until_ms: breaker.retry_until_ms,
-        }));
+    let operation_deadline = now_ms.saturating_add(cfg.timeout_pull_ms);
+    if breaker.mode == BreakerMode::Closed {
+        return Ok(Ok(OpenClaim::new(&breaker, operation_deadline)));
     }
     let tok = format!("doctor-{now_ms}-{}", breaker.epoch);
     let claimed = deps.store.claim_breaker_probe(&ClaimProbeRequest {
@@ -263,17 +187,28 @@ fn claim_probe_if_open(
         now_ms: now_i64,
     })?;
     match claimed {
-        Some(c) => Ok(Ok(OpenClaim {
-            epoch: c.epoch,
-            owner: Some(tok),
-            retry_until_ms: c.breaker.retry_until_ms,
-        })),
-        None => probe_degraded_or_err(
-            strict,
-            "breaker_open",
-            "circuit breaker denied doctor probe",
-        )
-        .map(Err),
+        Some(c) => Ok(Ok(OpenClaim::new(&c.breaker, operation_deadline))),
+        None => {
+            verify_auth_origin(deps, ep_key)?;
+            probe_degraded_or_err(
+                strict,
+                "breaker_open",
+                "circuit breaker denied doctor probe",
+            )
+            .map(Err)
+        }
+    }
+}
+
+impl OpenClaim {
+    fn new(state: &BreakerState, operation_deadline: u64) -> Self {
+        let fence = BreakerFence::capture(state);
+        Self {
+            deadline_ms: fence.deadline(operation_deadline),
+            fence,
+            retry_until_ms: state.retry_until_ms,
+            settled: false,
+        }
     }
 }
 
@@ -282,10 +217,8 @@ fn admit_probe_post(
     ep_key: &str,
     cfg: &GlobalConfig,
     req: &DoctorRequest,
-    fence: (u64, Option<&str>, i64),
-    now_ms: u64,
-) -> Result<Result<(), ProbeStatus>, ApplicationError> {
-    let (epoch, owner, retry_until_i64) = fence;
+    claim: &OpenClaim,
+) -> Result<Result<CommittedPermit, ProbeStatus>, ApplicationError> {
     let debit = deps
         .store
         .admit_and_consume_post_permit(&PostDebitRequest {
@@ -294,20 +227,22 @@ fn admit_probe_post(
                 scope: OperationScope::DoctorProbe {
                     operation_id: req.operation_id.clone(),
                 },
-                now_ms,
-                retry_until_ms: u64::try_from(retry_until_i64.max(0)).unwrap_or(0),
+                now_ms: deps.clock.now_ms(),
+                retry_until_ms: u64::try_from(claim.retry_until_ms.max(0)).unwrap_or(0),
                 breaker_allowed: true,
-                deadline_ms: now_ms.saturating_add(cfg.timeout_pull_ms),
+                deadline_ms: claim.deadline_ms,
                 durable_available: true,
                 config: cfg.invocation,
             },
-            probe_fence: owner.map(|o| ProbeFence {
-                owner: o.to_string(),
-                epoch,
-            }),
+            fence: claim.fence.clone(),
+            required_posts: 1,
+            debounce: None,
         })?;
     match debit {
-        PermitAdmission::Admitted(_) => Ok(Ok(())),
+        PermitAdmission::Admitted(permit) => Ok(Ok(permit)),
+        PermitAdmission::AuthOrigin => Err(ApplicationError::ScorerAuthFailed(
+            "auth-origin breaker denial".into(),
+        )),
         PermitAdmission::Denied(SkipReason::Budget) => {
             probe_degraded_or_err(req.strict, "invocation_budget", "probe budget exhausted")
                 .map(Err)
@@ -315,7 +250,7 @@ fn admit_probe_post(
         PermitAdmission::Denied(SkipReason::RetryAfter) => {
             probe_degraded_or_err(req.strict, "rate_limited", "HTTP 429 embargo active").map(Err)
         }
-        PermitAdmission::Denied(_) => {
+        PermitAdmission::Denied(_) | PermitAdmission::TransportOrigin => {
             probe_degraded_or_err(req.strict, "breaker_open", "probe denied by gate").map(Err)
         }
     }
@@ -337,34 +272,57 @@ fn run_single_probe(
             "doctor probe denied by endpoint privacy policy".into(),
         ));
     }
-    let now_ms = deps.clock.now_ms();
-    let claim = match claim_probe_if_open(
+    let mut claim = match claim_probe_if_open(
         deps,
         ep_key,
         deps.store.load_breaker(ep_key)?,
         cfg.breaker,
-        now_ms,
+        cfg,
         req.strict,
     )? {
         Ok(f) => f,
         Err(status) => return Ok((status, 0)),
     };
-    let (epoch, owner, retry_until_ms) = (claim.epoch, claim.owner, claim.retry_until_ms);
-    if let Err(status) = admit_probe_post(
-        deps,
-        ep_key,
-        cfg,
-        req,
-        (epoch, owner.as_deref(), retry_until_ms),
-        now_ms,
-    )? {
-        return Ok((status, 0));
+    let result = dispatch_probe(deps, endpoint, cfg, req, &mut claim);
+    if claim.fence.owner.is_some() && !claim.settled {
+        deps.store
+            .finalize_breaker_outcome(&BreakerFinalizeRequest {
+                endpoint_key: ep_key.to_string(),
+                params: cfg.breaker,
+                fence: claim.fence,
+                permit: None,
+                outcome: CompletionOutcome::LocalPolicyDenied,
+                now_ms: i64::try_from(deps.clock.now_ms()).unwrap_or(i64::MAX),
+            })?;
     }
+    result
+}
+
+fn dispatch_probe(
+    deps: &DoctorDeps<'_>,
+    endpoint: &SystemOneEndpointConfig,
+    cfg: &GlobalConfig,
+    req: &DoctorRequest,
+    claim: &mut OpenClaim,
+) -> Result<(ProbeStatus, u32), ApplicationError> {
+    let ep_key = endpoint.canonical_identity();
+    let privacy = deps.config.load_endpoint_privacy(ep_key)?;
+    if !privacy.allow_doctor_probe || deps.config.load_endpoint_config()? != *endpoint {
+        return Err(ApplicationError::PrivacyPolicyBlocked(
+            "doctor probe authorization changed".into(),
+        ));
+    }
+    let permit = match admit_probe_post(deps, ep_key, cfg, req, claim)? {
+        Ok(permit) => permit,
+        Err(status) => return Ok((status, 0)),
+    };
     let mode = req.probe_mode.unwrap_or(ProbeMode::Noul);
     let wire = deps.scorer.probe_endpoint(&DoctorProbeRequest {
         endpoint: endpoint.clone(),
         mode,
-        deadline_ms: now_ms.saturating_add(cfg.timeout_pull_ms),
+        deadline_ms: claim.deadline_ms,
+        permit: permit.clone(),
+        fence: claim.fence.clone(),
         allow_auth: privacy.allow_auth,
     });
     let status = finish_probe_wire(
@@ -372,21 +330,19 @@ fn run_single_probe(
         &ProbeCtx {
             endpoint,
             breaker_params: cfg.breaker,
-            owner: owner.as_deref(),
-            epoch,
+            fence: claim.fence.clone(),
+            permit,
             mode,
             strict: req.strict,
         },
         wire,
+        claim,
     )?;
     Ok((status, 1))
 }
 
-fn check_stored_auth_denial(
-    deps: &DoctorDeps<'_>,
-    endpoint: &SystemOneEndpointConfig,
-) -> Result<(), ApplicationError> {
-    let breaker = deps.store.load_breaker(endpoint.canonical_identity())?;
+fn verify_auth_origin(deps: &DoctorDeps<'_>, endpoint_key: &str) -> Result<(), ApplicationError> {
+    let breaker = deps.store.load_breaker(endpoint_key)?;
     let now_i64 = i64::try_from(deps.clock.now_ms()).unwrap_or(i64::MAX);
     if breaker.trip_origin == Some(TripOrigin::Auth) && !allow_request(&breaker, now_i64) {
         return Err(ApplicationError::ScorerAuthFailed(
@@ -415,7 +371,7 @@ fn dispatch_doctor_probe(
     if should_probe {
         run_single_probe(deps, endpoint, cfg, req)
     } else {
-        check_stored_auth_denial(deps, endpoint)?;
+        verify_auth_origin(deps, endpoint.canonical_identity())?;
         Ok((ProbeStatus::NotRun, 0))
     }
 }

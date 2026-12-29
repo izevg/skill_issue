@@ -1,5 +1,7 @@
 //! Deterministic fakes for `ClockPort`, `ConfigPort`, `LibraryFsPort`, and lock-scoped `UpdatePort`.
 
+mod sha256;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -78,7 +80,7 @@ impl ConfigPort for StaticConfig {
 pub enum FsOpEvent {
     Backup(String),
     Replace {
-        plan_id: String,
+        plan_id: skill_issue_application::ports::RepairPlanId,
         backup_id: String,
         post_sha256: String,
     },
@@ -90,14 +92,20 @@ pub struct MemoryFs {
     pub files: RefCell<BTreeMap<String, ReadFileResult>>,
     pub resources: RefCell<BTreeMap<(String, String), ReadFileResult>>,
     pub targets: RefCell<BTreeMap<String, (GuardedTargetSnapshot, ReplacementCapability)>>,
-    pub stats: RefCell<BTreeMap<String, ArtifactStat>>,
+    pub stats: RefCell<BTreeMap<(String, String), ArtifactStat>>,
     pub events: RefCell<Vec<FsOpEvent>>,
     pub fail_backup: RefCell<bool>,
 }
 
 impl LibraryFsPort for MemoryFs {
-    fn scan_root(&self, _root: &ScopedSkillRoot) -> Result<Vec<RawSkillFile>, ApplicationError> {
-        Ok(self.scanned.borrow().clone())
+    fn scan_root(&self, root: &ScopedSkillRoot) -> Result<Vec<RawSkillFile>, ApplicationError> {
+        Ok(self
+            .scanned
+            .borrow()
+            .iter()
+            .filter(|file| file.root_id == root.scope_root_id)
+            .cloned()
+            .collect())
     }
 
     fn read_contained_file(
@@ -141,18 +149,13 @@ impl LibraryFsPort for MemoryFs {
     }
 
     fn sha256_hex(&self, bytes: &[u8]) -> String {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        format!("sha256:fnv-{h:016x}")
+        sha256::hex_digest(bytes)
     }
 
     fn create_durable_backup(&self, req: &BackupCreateRequest) -> Result<String, ApplicationError> {
-        if *self.fail_backup.borrow() {
-            return Err(ApplicationError::IoError("backup failed".into()));
-        }
+        (!*self.fail_backup.borrow())
+            .then_some(())
+            .ok_or_else(|| ApplicationError::IoError("backup failed".into()))?;
         let id = format!("bkp-{}", req.backup_dir_label);
         self.events.borrow_mut().push(FsOpEvent::Backup(id.clone()));
         Ok(id)
@@ -162,10 +165,26 @@ impl LibraryFsPort for MemoryFs {
         &self,
         req: &GuardedReplaceRequest,
     ) -> Result<PatchOutcome, ApplicationError> {
-        let post_sha256 = match &req.expected_post.image {
-            skill_issue_domain::safety::FileImage::Present { sha256, .. } => sha256.clone(),
-            skill_issue_domain::safety::FileImage::Absent => String::new(),
+        let mut files = self.files.borrow_mut();
+        let key = &req.target.target_rel_path;
+        let file = files
+            .get_mut(key)
+            .ok_or_else(|| ApplicationError::ResourceNotFound(key.clone()))?;
+        file.content.clone_from(&req.proposed_content);
+        file.total_bytes = file.content.len() as u64;
+        let post_sha256 = self.sha256_hex(files[key].content.as_bytes());
+        let expected = skill_issue_domain::safety::FileImage::Present {
+            identity: files[key].file_obj_id,
+            sha256: post_sha256.clone(),
         };
+        files
+            .get_mut(key)
+            .ok_or_else(|| ApplicationError::ResourceNotFound(key.clone()))?
+            .sha256
+            .clone_from(&post_sha256);
+        (req.expected_post.image == expected)
+            .then_some(())
+            .ok_or_else(|| ApplicationError::PostImageMismatch(key.clone()))?;
         self.events.borrow_mut().push(FsOpEvent::Replace {
             plan_id: req.plan_id.clone(),
             backup_id: req.backup_id.clone(),
@@ -174,11 +193,34 @@ impl LibraryFsPort for MemoryFs {
         Ok(PatchOutcome::Applied)
     }
 
+    fn resolve_workspace_operand(
+        &self,
+        workspace_root: &str,
+        literal_operand: &str,
+    ) -> Result<Option<String>, ApplicationError> {
+        let path = std::path::Path::new(literal_operand);
+        let relative = path
+            .strip_prefix(workspace_root)
+            .map_or_else(|_| (!path.is_absolute()).then_some(path), Some);
+        Ok(relative
+            .filter(|p| {
+                p.components()
+                    .all(|seg| matches!(seg, std::path::Component::Normal(_)))
+            })
+            .and_then(std::path::Path::to_str)
+            .map(str::to_string))
+    }
+
     fn stat_skill_artifact(
         &self,
+        scope_root_id: &str,
         canonical_path: &str,
     ) -> Result<Option<ArtifactStat>, ApplicationError> {
-        Ok(self.stats.borrow().get(canonical_path).cloned())
+        Ok(self
+            .stats
+            .borrow()
+            .get(&(scope_root_id.to_string(), canonical_path.to_string()))
+            .cloned())
     }
 }
 
@@ -197,6 +239,7 @@ pub struct MockUpdate {
     pub smoke_calls: RefCell<usize>,
     pub install_calls: RefCell<Vec<UpdateInstallRequest>>,
     pub claimed_keys: RefCell<Vec<String>>,
+    pub notice_error: RefCell<Option<ApplicationError>>,
 }
 
 struct MockLockedHandle<'a>(&'a MockUpdate);
@@ -275,11 +318,14 @@ impl UpdatePort for MockUpdate {
         &self,
         claim_key: &str,
     ) -> Result<Option<UpdateEvent>, ApplicationError> {
-        if self.claimed_keys.borrow().contains(&claim_key.to_string()) {
-            return Ok(None);
-        }
-        self.claimed_keys.borrow_mut().push(claim_key.to_string());
-        Ok(self.state.borrow_mut().take_pending())
+        self.notice_error.borrow_mut().take().map_or(Ok(()), Err)?;
+        let mut keys = self.claimed_keys.borrow_mut();
+        Ok((!keys.iter().any(|key| key == claim_key))
+            .then(|| {
+                keys.push(claim_key.to_string());
+                self.state.borrow_mut().take_pending()
+            })
+            .flatten())
     }
 }
 
@@ -291,9 +337,7 @@ pub fn build_snapshot(
     covered: u64,
 ) -> Option<skill_issue_application::ports::SessionSnapshot> {
     let state = reg.sessions.get(&session.key)?;
-    if state.session_ref() != session {
-        return None;
-    }
+    (state.session_ref() == session).then_some(())?;
     let focus = reg.snapshot_focus(session, now_ms);
     let bindings = state
         .bindings
@@ -316,30 +360,10 @@ pub fn build_snapshot(
         focus,
         has_material_delta,
         weak_touch_mask: 0,
+        reset_pending: false,
         anchor,
         bindings,
     })
-}
-
-pub fn breaker_allows_debit(
-    breakers: &BTreeMap<String, skill_issue_domain::breaker::BreakerState>,
-    req: &skill_issue_application::ports::PostDebitRequest,
-) -> bool {
-    let Some(br) = breakers.get(&req.endpoint_key) else {
-        return true;
-    };
-    let now_i64 = i64::try_from(req.grant.now_ms).unwrap_or(i64::MAX);
-    match (&req.probe_fence, &br.mode) {
-        (Some(fence), skill_issue_domain::breaker::BreakerMode::HalfOpen(lease)) => {
-            fence.owner == lease.owner
-                && fence.epoch == lease.epoch
-                && now_i64 <= lease.lease_until_ms
-        }
-        (None, skill_issue_domain::breaker::BreakerMode::Closed) => {
-            skill_issue_domain::breaker::allow_request(br, now_i64)
-        }
-        _ => false,
-    }
 }
 
 pub fn record_commit_effects(
@@ -351,34 +375,22 @@ pub fn record_commit_effects(
         >,
     >,
     covered_bits: &RefCell<BTreeMap<skill_issue_domain::session::SessionKey, u64>>,
-    debounce: &RefCell<
-        BTreeMap<
-            skill_issue_domain::session::SessionKey,
-            skill_issue_application::ports::DebounceMark,
-        >,
-    >,
 ) {
-    if let Some(anchor) = commit.new_anchor.clone() {
+    commit.new_anchor.clone().into_iter().for_each(|anchor| {
         anchors
             .borrow_mut()
             .insert(commit.session.key.clone(), anchor);
-    }
-    if commit.consume_focus
-        && let Some(focus) = commit.focus.as_ref()
-    {
-        let mut cov = covered_bits.borrow_mut();
-        let entry = cov.entry(commit.session.key.clone()).or_insert(0);
-        *entry = if commit.reset_covered {
-            focus.strong()
-        } else {
-            *entry | focus.strong()
-        };
-    }
-    if let Some(mark) = commit.debounce_mark.clone() {
-        debounce
-            .borrow_mut()
-            .insert(commit.session.key.clone(), mark);
-    }
+    });
+    commit
+        .focus
+        .as_ref()
+        .filter(|_| commit.consume_focus)
+        .into_iter()
+        .for_each(|focus| {
+            let mut cov = covered_bits.borrow_mut();
+            let entry = cov.entry(commit.session.key.clone()).or_insert(0);
+            *entry = (*entry * u64::from(!commit.reset_covered)) | focus.strong();
+        });
 }
 
 pub fn apply_scored_in_reg(
@@ -393,11 +405,7 @@ pub fn apply_scored_in_reg(
             catalog_revision: commit.catalog_revision,
             observations: &commit.observations,
             final_list: &commit.final_list,
-            focus: if commit.consume_focus {
-                commit.focus.as_ref()
-            } else {
-                None
-            },
+            focus: commit.focus.as_ref().filter(|_| commit.consume_focus),
             reset_covered: commit.reset_covered,
             required_exit_bps: commit.required_exit_bps,
         },

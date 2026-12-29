@@ -5,7 +5,7 @@ use skill_issue_domain::governor::InvocationConfig;
 use skill_issue_domain::session::{BindingStatus, DeliveryChannel, SessionRef};
 
 use crate::ApplicationError;
-use crate::ports::{ClockPort, ConfigPort, IndexedSkillRecord, StateStorePort};
+use crate::ports::{ClockPort, ConfigPort, IndexedSkillRecord, SessionSnapshot, StateStorePort};
 use crate::scoring::load_scoped_config;
 
 /// Injected ports for status and catalog inspection.
@@ -75,18 +75,28 @@ fn binding_label(status: &BindingStatus) -> &'static str {
     }
 }
 
-fn load_binding_entries(
+pub(super) fn verified_pull_scope(
     store: &dyn StateStorePort,
     session: Option<&SessionRef>,
+    project_root: &str,
     now_ms: u64,
-) -> Result<Vec<BindingStatusEntry>, ApplicationError> {
+) -> Result<Option<SessionSnapshot>, ApplicationError> {
     let Some(sref) = session else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    let snapshot = store.load_session_snapshot(sref, now_ms)?.ok_or_else(|| {
-        ApplicationError::SessionBindingConflict("session scope or generation mismatch".into())
-    })?;
-    Ok(snapshot
+    let snapshot = store
+        .load_session_snapshot(sref, now_ms)?
+        .filter(|snap| snap.session == *sref && snap.session.scope.project_root == project_root)
+        .ok_or_else(|| {
+            ApplicationError::SessionBindingConflict(
+                "session project, scope, or generation mismatch".into(),
+            )
+        })?;
+    Ok(Some(snapshot))
+}
+
+fn binding_entries(snapshot: SessionSnapshot) -> Vec<BindingStatusEntry> {
+    snapshot
         .bindings
         .into_iter()
         .map(|b| BindingStatusEntry {
@@ -95,7 +105,7 @@ fn load_binding_entries(
             state: binding_label(&b.status),
             delivered_via: b.delivered_via,
         })
-        .collect())
+        .collect()
 }
 
 /// Inspects store health, effective limits, breaker state, and verified current-generation bindings.
@@ -103,7 +113,16 @@ pub fn get_skill_status(
     deps: &StatusDeps<'_>,
     req: &SkillStatusRequest,
 ) -> Result<SkillStatusOutput, ApplicationError> {
-    let cfg = load_scoped_config(deps.config, &req.project_root)?;
+    let scope = verified_pull_scope(
+        deps.store,
+        req.session.as_ref(),
+        &req.project_root,
+        deps.clock.now_ms(),
+    )?;
+    let project = scope.as_ref().map_or(req.project_root.as_str(), |snap| {
+        snap.session.scope.project_root.as_str()
+    });
+    let cfg = load_scoped_config(deps.config, project)?;
     let health = deps.store.health_check()?;
     let endpoint = deps.config.load_endpoint_config()?;
     let breaker = deps.store.load_breaker(endpoint.canonical_identity())?;
@@ -112,10 +131,18 @@ pub fn get_skill_status(
         BreakerMode::Open => "open",
         BreakerMode::HalfOpen(_) => "half_open",
     };
-    let bindings = load_binding_entries(deps.store, req.session.as_ref(), deps.clock.now_ms())?;
+    let revision = scope
+        .as_ref()
+        .map_or(health.catalog_revision, |snap| snap.catalog_revision);
+    if revision != health.catalog_revision {
+        return Err(ApplicationError::SessionBindingConflict(
+            "active catalog changed during status read".into(),
+        ));
+    }
+    let bindings = scope.map(binding_entries).unwrap_or_default();
     Ok(SkillStatusOutput {
         store_healthy: health.wal_and_fts_ok,
-        catalog_revision: health.catalog_revision,
+        catalog_revision: revision,
         indexed_skills: health.indexed_skills,
         issue_count: health.issue_count,
         effective_invocation: cfg.invocation,

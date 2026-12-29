@@ -297,6 +297,27 @@ pub fn score_lexical_candidates(
     Ok(normalize_lexical_scores(query, &pairs, false)?)
 }
 
+/// Judge state produced by the domain privacy projection.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApprovedJudgeState {
+    rendered: String,
+    policy: EndpointPrivacyPolicy,
+}
+
+impl ApprovedJudgeState {
+    pub(super) fn authorized_by(&self, policy: &EndpointPrivacyPolicy) -> bool {
+        self.policy == *policy
+    }
+}
+
+impl std::ops::Deref for ApprovedJudgeState {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.rendered
+    }
+}
+
 /// Redacts and packs policy-approved context fields strictly honoring per-section allow flags.
 pub fn pack_approved_state(
     query: &str,
@@ -305,7 +326,7 @@ pub fn pack_approved_state(
     read_mask: u64,
     privacy: &EndpointPrivacyPolicy,
     max_chars: usize,
-) -> Result<String, JudgeStateError> {
+) -> Result<ApprovedJudgeState, JudgeStateError> {
     let extra_refs: Vec<&str> = privacy.extra_secrets.iter().map(String::as_str).collect();
     let req_field = privacy.allow_current_request.then_some(query);
     let instr_field = privacy
@@ -332,4 +353,39 @@ pub fn pack_approved_state(
         },
         state_max_chars: max_chars,
     })
+    .map(|rendered| ApprovedJudgeState {
+        rendered,
+        policy: privacy.clone(),
+    })
+}
+
+/// Selects the real Stage 1 workload for an online semantic batch.
+pub(crate) fn select_semantic_shortlist(
+    store: &dyn StateStorePort,
+    project_root: &str,
+    query: &str,
+    shortlist_max: usize,
+    records: Vec<IndexedSkillRecord>,
+) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+    use skill_issue_domain::retrieval::{ShortlistOutcome, Stage1Mode, select_shortlist};
+
+    let inputs = if records.len() <= NOUL_CHUNK_SIZE {
+        records.iter().map(record_to_shortlist).collect()
+    } else {
+        score_lexical_candidates(store, project_root, query, &records)?
+    };
+    let chosen = match select_shortlist(query, &inputs, shortlist_max, Stage1Mode::OnlineSemantic) {
+        ShortlistOutcome::FullPassThrough(items)
+        | ShortlistOutcome::Shortlisted(items)
+        | ShortlistOutcome::LexicalHits(items) => items,
+        ShortlistOutcome::EmptyLexical => Vec::new(),
+    };
+    let mut records: BTreeMap<_, _> = records
+        .into_iter()
+        .map(|rec| (rec.key.slot_id(), rec))
+        .collect();
+    Ok(chosen
+        .into_iter()
+        .filter_map(|candidate| records.remove(&(candidate.scope_root_id, candidate.skill_id)))
+        .collect())
 }

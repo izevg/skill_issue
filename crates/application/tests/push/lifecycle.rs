@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use skill_issue_application::ApplicationError;
 use skill_issue_application::push::{LifecycleDeps, LifecycleEvent, handle_lifecycle_event};
 use skill_issue_domain::governor::{CommittedPermit, DebitLedger, OperationScope};
-use skill_issue_domain::session::{SessionRef, SessionRegistry, TransitionOutcome};
+use skill_issue_domain::session::{SessionRef, SessionRegistry};
 use skill_issue_domain::update::{Event as UpdateEvent, Target, UpdateState, Version};
 
 use crate::fixtures::memory_store::MemoryStore;
@@ -30,6 +30,7 @@ fn mock_update_with_notice() -> Result<MockUpdate, String> {
         smoke_calls: RefCell::new(0),
         install_calls: RefCell::new(Vec::new()),
         claimed_keys: RefCell::new(Vec::new()),
+        notice_error: RefCell::new(None),
     })
 }
 
@@ -43,9 +44,43 @@ fn start_ok(deps: &LifecycleDeps<'_>, session: &SessionRef, src: &str) -> Result
         },
     )
     .map_err(|e| e.to_string())?;
-    if out.transition != TransitionOutcome::Applied {
-        return Err(format!("expected Applied, got {:?}", out.transition));
-    }
+    (out.transition == skill_issue_application::ports::LifecycleCommitOutcome::Applied)
+        .then_some(())
+        .ok_or_else(|| format!("start returned {:?}", out.transition))
+}
+
+#[test]
+fn committed_start_replay_retries_a_failed_notice_claim() -> Result<(), String> {
+    use skill_issue_application::ports::LifecycleCommitOutcome;
+
+    let store = MemoryStore::default();
+    let updater = mock_update_with_notice()?;
+    let error = ApplicationError::UpdateFailed("notice claim unavailable".into());
+    *updater.notice_error.borrow_mut() = Some(error.clone());
+    let deps = LifecycleDeps {
+        store: &store,
+        update: Some(&updater),
+    };
+    let request = LifecycleEvent::SessionStart {
+        session: root_session("notice-replay")?,
+        source_id: "start-1".into(),
+        event_ts_ms: 100,
+    };
+    let first = handle_lifecycle_event(&deps, request.clone()).map_err(|err| err.to_string())?;
+
+    let replay = handle_lifecycle_event(&deps, request).map_err(|err| err.to_string())?;
+
+    assert_eq!(first.transition, LifecycleCommitOutcome::Applied);
+    assert_eq!(first.update_notice_error, Some(error));
+    assert_eq!(replay.transition, LifecycleCommitOutcome::CommittedReplay);
+    assert_eq!(
+        replay.update_notice,
+        Some(UpdateEvent::Updated {
+            from: "0.1.0".into(),
+            to: "0.2.0".into(),
+        })
+    );
+    assert_eq!(updater.claimed_keys.borrow().len(), 1);
     Ok(())
 }
 
@@ -79,7 +114,10 @@ fn session_start_pops_pending_update_notice_once() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    assert_eq!(first.transition, TransitionOutcome::Applied);
+    assert_eq!(
+        first.transition,
+        skill_issue_application::ports::LifecycleCommitOutcome::Applied
+    );
     assert_eq!(
         first.update_notice,
         Some(UpdateEvent::Updated {
@@ -138,7 +176,10 @@ fn compact_generation_increments_generation() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    assert_eq!(out.transition, TransitionOutcome::Applied);
+    assert_eq!(
+        out.transition,
+        skill_issue_application::ports::LifecycleCommitOutcome::Applied
+    );
     let generation = store
         .registry
         .borrow()
@@ -170,7 +211,10 @@ fn fork_creates_fresh_child_session() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    assert_eq!(out.transition, TransitionOutcome::Applied);
+    assert_eq!(
+        out.transition,
+        skill_issue_application::ports::LifecycleCommitOutcome::Applied
+    );
     assert!(store.registry.borrow().sessions.contains_key(&child.key));
     Ok(())
 }
@@ -188,10 +232,8 @@ fn retire_tombstones_session_and_preserves_rolling_debits() -> Result<(), String
         charged_ms: 5_000,
         consumed: true,
     });
-    store
-        .ledgers_by_endpoint
-        .borrow_mut()
-        .insert("ep-1".into(), ledger);
+    *store.permit_ledger.borrow_mut() = ledger;
+    store.permit_endpoints.borrow_mut().insert(1, "ep-1".into());
     let deps = LifecycleDeps {
         store: &store,
         update: None,
@@ -209,7 +251,10 @@ fn retire_tombstones_session_and_preserves_rolling_debits() -> Result<(), String
     )
     .map_err(|e| e.to_string())?;
 
-    assert_eq!(out.transition, TransitionOutcome::Applied);
+    assert_eq!(
+        out.transition,
+        skill_issue_application::ports::LifecycleCommitOutcome::Applied
+    );
     let reg: SessionRegistry = store.registry.borrow().clone();
     assert!(reg.tombstones.contains(&s1.key));
     assert_eq!(store.permit_count_for("ep-1"), 1);

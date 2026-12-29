@@ -7,16 +7,30 @@ use skill_issue_application::pull::{
 use skill_issue_application::push::{PushDeps, PushOutcome, handle_user_prompt};
 use skill_issue_domain::governor::SkipReason;
 use skill_issue_domain::safety::{ObjId, PinnedFileIdentity, WalkEntry, WalkStepObservation};
-use skill_issue_domain::session::{
-    BindingStatus, DeliveryChannel, SessionRef, SkillKey, TransitionOutcome,
-};
+use skill_issue_domain::session::{BindingStatus, DeliveryChannel, SessionRef, TransitionOutcome};
 
 use crate::fixtures::mock_scorer::{MemoryCache, MockScorer};
 use crate::fixtures::system_fakes::{FixedClock, MemoryFs, StaticConfig};
 use crate::fixtures::{
-    PROJECT_ROOT, ROOT_ID, contained_walk, global_root, make_skill_record, prompt_req,
-    root_session, started_store,
+    PROJECT_ROOT, contained_walk, global_root, make_skill_record, prompt_req, root_session,
+    started_store,
 };
+
+const BODY: &str = "---\nname: sql-opt\n---\nBody";
+const FILE_SHA: &str = "sha256:a6cb6e452bcefa1079546f569ce09922fce920da19ed3177a03e4e16d16a3a19";
+const CATALOG_SHA: &str = "sha256:63d8ba7220c32b37a84bb6e09c5b9d125b311e4bbdd1e077e37f37c0e4d97ee3";
+const DIRECTORY: ObjId = ObjId { dev: 1, ino: 10 };
+
+mod binding;
+
+fn canonical_record() -> skill_issue_application::ports::IndexedSkillRecord {
+    let mut record = make_skill_record("sql-opt", "SQL tuning");
+    record.digest = FILE_SHA.into();
+    record.key.version_hash = CATALOG_SHA.into();
+    record.bytes = BODY.len() as u64;
+    record.resource_count = 0;
+    record
+}
 
 fn seed_skill_file(fs: &MemoryFs) {
     let root_id = ObjId { dev: 1, ino: 1 };
@@ -27,10 +41,10 @@ fn seed_skill_file(fs: &MemoryFs) {
             root_obj_id: root_id,
             root_name: "agents".into(),
             file_obj_id: file_id,
-            observations: contained_walk(root_id, ObjId { dev: 1, ino: 10 }, file_id, "sql-opt"),
-            content: "---\nname: sql-opt\n---\nBody".into(),
-            sha256: "sha256:file-sql-opt".into(),
-            total_bytes: 64,
+            observations: contained_walk(root_id, DIRECTORY, file_id, "sql-opt"),
+            content: BODY.into(),
+            sha256: FILE_SHA.into(),
+            total_bytes: BODY.len() as u64,
         },
     );
 }
@@ -41,26 +55,30 @@ fn stage_sql_opt(
     channel: DeliveryChannel,
     invocation_id: u64,
 ) -> Result<LoadSkillOutput, String> {
-    stage_skill_load(
-        deps,
-        &LoadSkillRequest {
-            skill_id: "sql-opt".into(),
-            project_root: PROJECT_ROOT.into(),
-            root: global_root(),
-            channel,
-            expected_fingerprint: None,
-            session: Some(sref.clone()),
-            invocation_id,
-            deadline_ms: 10_000,
-        },
-    )
-    .map_err(|e| e.to_string())
+    stage_skill_load(deps, &load_request(sref, channel, invocation_id)).map_err(|e| e.to_string())
+}
+
+fn load_request(
+    session: &SessionRef,
+    channel: DeliveryChannel,
+    invocation_id: u64,
+) -> LoadSkillRequest {
+    LoadSkillRequest {
+        skill_id: "sql-opt".into(),
+        project_root: PROJECT_ROOT.into(),
+        root: global_root(),
+        channel,
+        expected_fingerprint: None,
+        session: Some(session.clone()),
+        invocation_id,
+        deadline_ms: 10_000,
+    }
 }
 
 #[test]
 fn two_phase_stage_then_confirm_suppresses_push() -> Result<(), String> {
     let sref = root_session("ld-1")?;
-    let store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &sref)?;
+    let store = started_store(vec![canonical_record()], &sref)?;
     let (fs, cache, scorer, clock) = (
         MemoryFs::default(),
         MemoryCache::default(),
@@ -78,10 +96,10 @@ fn two_phase_stage_then_confirm_suppresses_push() -> Result<(), String> {
         &load_deps,
         &ConfirmLoadRequest {
             session: sref.clone(),
-            skill_key: SkillKey::new(ROOT_ID, "sql-opt", "sha256:fp-sql-opt"),
+            skill_key: canonical_record().key,
             invocation_id: 7,
             channel: DeliveryChannel::Mcp,
-            model_visible_bytes: 64,
+            model_visible_bytes: BODY.len() as u64,
             model_visible_sha256: staged.file_sha256.clone(),
             receipt_ts_ms: 1_500,
             whole_untransformed: true,
@@ -116,7 +134,7 @@ fn two_phase_stage_then_confirm_suppresses_push() -> Result<(), String> {
 #[test]
 fn unconfirmed_stage_never_marks_delivered() -> Result<(), String> {
     let sref = root_session("ld-unconf")?;
-    let store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &sref)?;
+    let store = started_store(vec![canonical_record()], &sref)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
     seed_skill_file(&fs);
     let deps = LoadDeps {
@@ -142,76 +160,68 @@ fn unconfirmed_stage_never_marks_delivered() -> Result<(), String> {
     Ok(())
 }
 
+fn guide(body: &str) -> ReadFileResult {
+    let file_id = ObjId { dev: 1, ino: 22 };
+    ReadFileResult {
+        root_obj_id: DIRECTORY,
+        root_name: "sql-opt".into(),
+        file_obj_id: file_id,
+        observations: vec![WalkStepObservation {
+            parent_id: DIRECTORY,
+            component: "guide.md".into(),
+            entry: WalkEntry::ResolvedFile {
+                identity: PinnedFileIdentity {
+                    root_id: DIRECTORY,
+                    file_handle: file_id,
+                    display_path: vec!["sql-opt".into(), "guide.md".into()],
+                },
+            },
+        }],
+        content: body.into(),
+        sha256: String::new(),
+        total_bytes: body.len() as u64,
+    }
+}
+
+fn guide_request() -> ReadResourceRequest {
+    ReadResourceRequest {
+        skill_id: "sql-opt".into(),
+        project_root: PROJECT_ROOT.into(),
+        root: global_root(),
+        rel_path: "guide.md".into(),
+        section: None,
+        expected_fingerprint: None,
+        offset_bytes: 0,
+        max_bytes: Some(6),
+    }
+}
+
 #[test]
 fn resource_read_anchored_in_skill_dir_slices_utf8_window() -> Result<(), String> {
     let sref = root_session("ld-res")?;
-    let store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &sref)?;
+    let store = started_store(vec![canonical_record()], &sref)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    let root_id = ObjId { dev: 1, ino: 1 };
-    let file_id = ObjId { dev: 1, ino: 22 };
-    let body = "alpha-beta-gamma";
+    seed_skill_file(&fs);
     fs.resources.borrow_mut().insert(
         ("skills/sql-opt".into(), "guide.md".into()),
-        ReadFileResult {
-            root_obj_id: root_id,
-            root_name: "agents".into(),
-            file_obj_id: file_id,
-            observations: vec![
-                WalkStepObservation {
-                    parent_id: root_id,
-                    component: "skills".into(),
-                    entry: WalkEntry::DirEntry {
-                        dir_id: ObjId { dev: 1, ino: 2 },
-                    },
-                },
-                WalkStepObservation {
-                    parent_id: ObjId { dev: 1, ino: 2 },
-                    component: "sql-opt".into(),
-                    entry: WalkEntry::DirEntry {
-                        dir_id: ObjId { dev: 1, ino: 10 },
-                    },
-                },
-                WalkStepObservation {
-                    parent_id: ObjId { dev: 1, ino: 10 },
-                    component: "guide.md".into(),
-                    entry: WalkEntry::ResolvedFile {
-                        identity: PinnedFileIdentity {
-                            root_id,
-                            file_handle: file_id,
-                            display_path: vec![
-                                "agents".into(),
-                                "skills".into(),
-                                "sql-opt".into(),
-                                "guide.md".into(),
-                            ],
-                        },
-                    },
-                },
-            ],
-            content: body.into(),
-            sha256: "sha256:guide".into(),
-            total_bytes: u64::try_from(body.len()).unwrap_or(0),
-        },
+        guide("alpha-beta-gamma"),
     );
     let deps = LoadDeps {
         store: &store,
         fs: &fs,
         clock: &clock,
     };
+    let first = read_skill_resource(&deps, &guide_request()).map_err(|err| err.to_string())?;
+    let continuation = ReadResourceRequest {
+        offset_bytes: first
+            .next_offset
+            .ok_or_else(|| "missing continuation offset".to_string())?,
+        expected_fingerprint: Some(first.resource_fingerprint),
+        max_bytes: Some(4),
+        ..guide_request()
+    };
 
-    let out = read_skill_resource(
-        &deps,
-        &ReadResourceRequest {
-            skill_id: "sql-opt".into(),
-            project_root: PROJECT_ROOT.into(),
-            root: global_root(),
-            rel_path: "guide.md".into(),
-            expected_fingerprint: Some("sha256:fp-sql-opt".into()),
-            offset_bytes: 6,
-            max_bytes: Some(4),
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let out = read_skill_resource(&deps, &continuation).map_err(|err| err.to_string())?;
 
     assert_eq!(out.content, "beta");
     assert_eq!(out.next_offset, Some(10));
@@ -220,16 +230,54 @@ fn resource_read_anchored_in_skill_dir_slices_utf8_window() -> Result<(), String
 }
 
 #[test]
+fn audit_resource_continuation_rejects_changed_bytes_at_same_catalog_revision() -> Result<(), String>
+{
+    let sref = root_session("ld-resource-drift")?;
+    let store = started_store(vec![canonical_record()], &sref)?;
+    let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
+    seed_skill_file(&fs);
+    let key = ("skills/sql-opt".into(), "guide.md".into());
+    fs.resources
+        .borrow_mut()
+        .insert(key.clone(), guide("alpha-beta-gamma"));
+    let deps = LoadDeps {
+        store: &store,
+        fs: &fs,
+        clock: &clock,
+    };
+    let first = read_skill_resource(&deps, &guide_request()).map_err(|err| err.to_string())?;
+    fs.resources
+        .borrow_mut()
+        .insert(key, guide("wholly different bytes"));
+    let continuation = ReadResourceRequest {
+        offset_bytes: first
+            .next_offset
+            .ok_or_else(|| "missing continuation offset".to_string())?,
+        expected_fingerprint: Some(first.resource_fingerprint),
+        ..guide_request()
+    };
+
+    let out = read_skill_resource(&deps, &continuation);
+
+    assert_eq!(
+        out,
+        Err(ApplicationError::FingerprintMismatch("guide.md".into()))
+    );
+    Ok(())
+}
+
+#[test]
 fn contained_resource_read_rejects_symlink_escape() -> Result<(), String> {
     let sref = root_session("ld-2")?;
-    let store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &sref)?;
+    let store = started_store(vec![canonical_record()], &sref)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    let root_id = ObjId { dev: 1, ino: 1 };
+    seed_skill_file(&fs);
+    let root_id = DIRECTORY;
     fs.resources.borrow_mut().insert(
         ("skills/sql-opt".into(), "escape.md".into()),
         ReadFileResult {
             root_obj_id: root_id,
-            root_name: "agents".into(),
+            root_name: "sql-opt".into(),
             file_obj_id: ObjId { dev: 1, ino: 99 },
             observations: vec![WalkStepObservation {
                 parent_id: root_id,
@@ -257,6 +305,7 @@ fn contained_resource_read_rejects_symlink_escape() -> Result<(), String> {
             project_root: PROJECT_ROOT.into(),
             root: global_root(),
             rel_path: "escape.md".into(),
+            section: None,
             expected_fingerprint: None,
             offset_bytes: 0,
             max_bytes: None,

@@ -1,14 +1,11 @@
 //! Read-only `SKILL.md` validation emitting diagnostics, duplicates, and proposed surgical patches.
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
-
 use skill_issue_domain::safety::{
     SkillDiagnostic, SkillIssueCode, SkillIssueSeverity, WalkOutcome, parse_and_validate_skill_md,
     walk_observations,
 };
 
-use super::compare_shadowing;
+use super::{duplicate_indices, duplicate_message};
 use crate::ApplicationError;
 use crate::ports::{LibraryFsPort, ScopedSkillRoot};
 
@@ -53,37 +50,34 @@ pub struct ValidateSummary {
 }
 
 fn mark_duplicates(entries: &mut [ValidatedSkillEntry]) -> usize {
-    let mut winner_idx: BTreeMap<String, usize> = BTreeMap::new();
-    let mut added = 0_usize;
-    for idx in 0..entries.len() {
-        let skill_id = entries[idx].skill_id.clone();
-        let Some(&prev_idx) = winner_idx.get(&skill_id) else {
-            winner_idx.insert(skill_id, idx);
-            continue;
-        };
-        let cmp = compare_shadowing(
-            entries[idx].scope_priority,
-            &entries[idx].scope_root_id,
-            &entries[idx].rel_path,
-            entries[prev_idx].scope_priority,
-            &entries[prev_idx].scope_root_id,
-            &entries[prev_idx].rel_path,
-        );
-        let (win_i, lose_i) = if cmp == Ordering::Less {
-            winner_idx.insert(skill_id.clone(), idx);
-            (idx, prev_idx)
-        } else {
-            (prev_idx, idx)
-        };
-        let win_path = entries[win_i].rel_path.clone();
-        entries[lose_i].diagnostics.push(SkillDiagnostic {
+    let duplicates = duplicate_indices(
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                !entry
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == SkillIssueSeverity::Error)
+            })
+            .map(|(i, entry)| {
+                (
+                    i,
+                    entry.scope_root_id.as_str(),
+                    entry.skill_id.as_str(),
+                    entry.rel_path.as_str(),
+                )
+            }),
+    );
+    for &(loser, winner) in &duplicates {
+        let message = duplicate_message(&entries[loser].skill_id, &entries[winner].rel_path);
+        entries[loser].diagnostics.push(SkillDiagnostic {
             code: SkillIssueCode::DuplicateKey,
             severity: SkillIssueSeverity::Warning,
-            message: format!("duplicate skill_id '{skill_id}' shadowed by {win_path}"),
+            message,
         });
-        added += 1;
     }
-    added
+    duplicates.len()
 }
 
 /// Validates all `SKILL.md` files across `roots` strictly read-only, including duplicate detection.

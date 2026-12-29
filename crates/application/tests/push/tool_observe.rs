@@ -4,13 +4,15 @@ use skill_issue_application::push::{
     ToolObserveRequest, handle_tool_observed, handle_user_prompt,
 };
 use skill_issue_domain::governor::{NativeOrigin, Visibility};
-use skill_issue_domain::session::{BindingStatus, DeliveryChannel, SkillKey};
+use skill_issue_domain::session::{BindingStatus, DeliveryChannel, SessionRef, SkillKey};
 
 use crate::fixtures::mock_scorer::{MemoryCache, MockScorer};
 use crate::fixtures::system_fakes::{FixedClock, MemoryFs, StaticConfig};
 use crate::fixtures::{ROOT_ID, make_skill_record, prompt_req, root_session, started_store};
 
 const SKILL_PATH: &str = "/home/dev/.agents/skills/sql-opt/SKILL.md";
+
+mod receipts;
 
 fn receipt_with_digest(digest: &str, ts: i64) -> HostReceiptEvidence {
     HostReceiptEvidence {
@@ -29,7 +31,7 @@ fn receipt_with_digest(digest: &str, ts: i64) -> HostReceiptEvidence {
 
 fn seed_artifact(fs: &MemoryFs) {
     fs.stats.borrow_mut().insert(
-        "skills/sql-opt/SKILL.md".into(),
+        (ROOT_ID.into(), SKILL_PATH.into()),
         ArtifactStat {
             canonical_path: SKILL_PATH.into(),
             file_handle: 42,
@@ -37,6 +39,25 @@ fn seed_artifact(fs: &MemoryFs) {
             digest: "sha256:file-sql-opt".into(),
         },
     );
+}
+
+fn artifact_read(
+    session: SessionRef,
+    id: &str,
+    receipt: HostReceiptEvidence,
+) -> ToolObserveRequest {
+    ToolObserveRequest {
+        session,
+        tool_id: id.into(),
+        input: ToolInput::ShellCommand {
+            command: format!("cat {SKILL_PATH}"),
+            success: Some(true),
+            visible: Visibility::Complete,
+        },
+        workspace_rel_path: None,
+        event_ts_ms: receipt.receipt_ts_ms,
+        host_receipt: Some(receipt),
+    }
 }
 
 #[test]
@@ -132,10 +153,7 @@ fn failed_workspace_read_never_records_touch() -> Result<(), String> {
 
 #[test]
 fn filtered_head_never_promotes_even_with_promotable_artifact() -> Result<(), String> {
-    let sref = root_session("t2")?;
-    let store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &sref)?;
-    let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    seed_artifact(&fs);
+    let (sref, store, fs, clock) = native_fixture("t2", 1_000)?;
     let deps = ToolObserveDeps {
         store: &store,
         fs: &fs,
@@ -164,10 +182,7 @@ fn filtered_head_never_promotes_even_with_promotable_artifact() -> Result<(), St
 
 #[test]
 fn full_cat_with_authenticated_receipt_promotes_native_delivery() -> Result<(), String> {
-    let sref = root_session("t3")?;
-    let store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &sref)?;
-    let (fs, clock) = (MemoryFs::default(), FixedClock::at(2_000));
-    seed_artifact(&fs);
+    let (sref, store, fs, clock) = native_fixture("t3", 2_000)?;
     let deps = ToolObserveDeps {
         store: &store,
         fs: &fs,
@@ -177,18 +192,11 @@ fn full_cat_with_authenticated_receipt_promotes_native_delivery() -> Result<(), 
 
     let out = handle_tool_observed(
         &deps,
-        &ToolObserveRequest {
-            session: sref.clone(),
-            tool_id: "call-full".into(),
-            input: ToolInput::ShellCommand {
-                command: format!("cat {SKILL_PATH}"),
-                success: Some(true),
-                visible: Visibility::Complete,
-            },
-            workspace_rel_path: None,
-            host_receipt: Some(receipt_with_digest("sha256:file-sql-opt", 2_000)),
-            event_ts_ms: 2_000,
-        },
+        &artifact_read(
+            sref.clone(),
+            "call-full",
+            receipt_with_digest("sha256:file-sql-opt", 2_000),
+        ),
     );
 
     assert_eq!(out, ToolObserveOutcome::DeliveredUnsolicited);
@@ -212,10 +220,7 @@ fn full_cat_with_authenticated_receipt_promotes_native_delivery() -> Result<(), 
 
 #[test]
 fn native_receipt_with_mismatched_catalog_digest_is_rejected() -> Result<(), String> {
-    let sref = root_session("t4")?;
-    let store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &sref)?;
-    let (fs, clock) = (MemoryFs::default(), FixedClock::at(2_000));
-    seed_artifact(&fs);
+    let (sref, store, fs, clock) = native_fixture("t4", 2_000)?;
     let deps = ToolObserveDeps {
         store: &store,
         fs: &fs,
@@ -224,20 +229,32 @@ fn native_receipt_with_mismatched_catalog_digest_is_rejected() -> Result<(), Str
 
     let out = handle_tool_observed(
         &deps,
-        &ToolObserveRequest {
-            session: sref,
-            tool_id: "call-bad".into(),
-            input: ToolInput::ShellCommand {
-                command: format!("cat {SKILL_PATH}"),
-                success: Some(true),
-                visible: Visibility::Complete,
-            },
-            workspace_rel_path: None,
-            host_receipt: Some(receipt_with_digest("sha256:tampered-digest", 2_000)),
-            event_ts_ms: 2_000,
-        },
+        &artifact_read(
+            sref,
+            "call-bad",
+            receipt_with_digest("sha256:tampered-digest", 2_000),
+        ),
     );
 
     assert_eq!(out, ToolObserveOutcome::NoOp);
     Ok(())
+}
+
+fn native_fixture(
+    id: &str,
+    now: u64,
+) -> Result<
+    (
+        SessionRef,
+        crate::fixtures::memory_store::MemoryStore,
+        MemoryFs,
+        FixedClock,
+    ),
+    String,
+> {
+    let session = root_session(id)?;
+    let store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &session)?;
+    let fs = MemoryFs::default();
+    seed_artifact(&fs);
+    Ok((session, store, fs, FixedClock::at(now)))
 }

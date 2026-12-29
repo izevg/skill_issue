@@ -27,10 +27,7 @@ pub const MODEL_PIN: &str = "systemone-2026-10";
 pub const SYNTHETIC_SECRET: &str = "sk-synthetic-secret-marker-999";
 
 pub fn nonzero(val: u32) -> NonZeroU32 {
-    match NonZeroU32::new(val) {
-        Some(n) => n,
-        None => NonZeroU32::MIN,
-    }
+    NonZeroU32::new(val).unwrap_or(NonZeroU32::MIN)
 }
 
 pub fn test_endpoint() -> Result<SystemOneEndpointConfig, String> {
@@ -113,6 +110,7 @@ pub fn make_skill_record(id: &str, desc: &str) -> IndexedSkillRecord {
         available: true,
         token_estimate: 16,
         resource_count: 1,
+        resources: Vec::new(),
     }
 }
 
@@ -222,9 +220,9 @@ pub fn started_store(
             100,
         )
         .map_err(|e| e.to_string())?;
-    if started != TransitionOutcome::Applied {
-        return Err(format!("expected Applied start_session, got {started:?}"));
-    }
+    (started == TransitionOutcome::Applied)
+        .then_some(())
+        .ok_or_else(|| format!("expected Applied start_session, got {started:?}"))?;
     let store = memory_store::MemoryStore::with_catalog(records, reg.catalog.clone());
     *store.registry.borrow_mut() = reg;
     Ok(store)
