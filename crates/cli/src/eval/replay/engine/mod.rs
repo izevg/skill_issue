@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::{args::ReplayMode, output::Failure, runtime::Local};
 
 use super::super::fixtures::array;
+use super::assertions::{ARMS, enabled};
 
 pub(super) struct Replay {
     pub events: Vec<Value>,
@@ -24,30 +25,57 @@ pub(super) fn replay(
     offline: bool,
 ) -> Result<Replay, Failure> {
     let events = array(row, "events")?;
-    let mut engine = data::Engine::new(local, row, offline)?;
     if let Some(schedule) = row.get("concurrency_plan") {
-        return wal::replay(&mut engine, schedule, events);
+        let mut engine = data::Engine::new(local, row, offline)?;
+        return wal::replay(&mut engine, row, schedule, events, mode);
     }
-    let mut observations = Vec::with_capacity(events.len());
-    let mut context = context::ContextReplay::new(engine.dir.path());
-    let mut delivery = super::delivery::DeliveryReplay::default();
-    for event in events {
-        let mut observed = match engine.event(event, mode) {
-            Ok(value) => value,
-            Err(error) => json!({"event_error":error.envelope["error"]}),
+    let mut observations = vec![json!({}); events.len()];
+    let arms = ARMS.into_iter().filter(|arm| enabled(row, mode, arm));
+    let primary = arms
+        .clone()
+        .find(|arm| *arm == "E5")
+        .or_else(|| arms.clone().next());
+    for arm in arms {
+        let arm_events = if offline {
+            experiments::run(local, row, events, arm)?
+        } else {
+            live_events(local, row, events, mode)?
         };
-        if offline {
-            experiments::observe(row, event, &observations, &mut observed, &engine)?;
-            context.observe(&engine, event, &mut observed)?;
-            delivery.observe(row, event, &mut observed)?;
-        }
-        observations.push(observed);
+        record_arm(&mut observations, arm_events, arm, primary == Some(arm));
     }
     let metrics = metrics(&observations, row);
     Ok(Replay {
         events: observations,
         metrics,
     })
+}
+
+fn record_arm(events: &mut [Value], measured: Vec<Value>, arm: &str, primary: bool) {
+    for (event, observed) in events.iter_mut().zip(measured) {
+        if primary {
+            expose_primary(event, &observed);
+        }
+        event[arm] = observed;
+    }
+}
+
+fn expose_primary(event: &mut Value, arm: &Value) {
+    if let (Some(event), Some(arm)) = (event.as_object_mut(), arm.as_object()) {
+        event.extend(arm.clone());
+    }
+}
+
+fn live_events(
+    local: &Local,
+    row: &Value,
+    events: &[Value],
+    mode: ReplayMode,
+) -> Result<Vec<Value>, Failure> {
+    let mut engine = data::Engine::new(local, row, false)?;
+    events
+        .iter()
+        .map(|event| engine.event(event, mode))
+        .collect()
 }
 
 fn metrics(observations: &[Value], row: &Value) -> Value {

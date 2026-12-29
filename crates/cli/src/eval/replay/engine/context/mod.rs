@@ -104,6 +104,17 @@ impl ContextReplay {
         );
         let path = project(engine.dir.path(), event)?.join("AGENTS.md");
         let (text, entry) = self.project_entry(&key, seq, &path)?;
+        let request = optional_array(result, "scorer_request_bodies").first();
+        let sent_state = request
+            .and_then(Value::as_str)
+            .map(serde_json::from_str::<Value>)
+            .transpose()
+            .map_err(|_| invalid())?;
+        let text = sent_state
+            .as_ref()
+            .and_then(|body| body["state"].as_str())
+            .or_else(|| (event["type"] == "project_mutation").then_some(text.as_str()))
+            .unwrap_or_default();
         let counts: serde_json::Map<_, _> = self
             .markers
             .iter()

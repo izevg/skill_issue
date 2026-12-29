@@ -1,0 +1,131 @@
+use serde_json::{Value, json};
+use skill_issue_application::{
+    ApplicationError,
+    ports::StateStorePort,
+    push::{LifecycleDeps, ToolObserveDeps},
+};
+use skill_issue_domain::session::SessionRef;
+use skill_issue_harness::{
+    HarnessId, SkillEvent, adapter_for,
+    protocol::{HookBinding, HookDeps, HookEventEvidence, run_hook},
+};
+
+use super::{Engine, Failure, field};
+
+impl Engine<'_> {
+    pub(super) fn native_session_start(&mut self, event: &Value) -> Result<Value, Failure> {
+        let session_id = field(event, "session_id")?;
+        let payload = native_payload(event, session_id)?;
+        let (mut observed, source) = match parse_start(&payload, session_id)? {
+            NativeStart::Resume { host } => {
+                // The replay has no verified transcript continuity for this resume.
+                let current = self.sessions.get(&host).cloned().ok_or_else(invalid)?;
+                (self.invalidate_context(event, current)?, "resume")
+            }
+            NativeStart::Fork { host, child } => {
+                (self.native_fork(event, &payload, &host, &child)?, "fork")
+            }
+        };
+        observed["native_session_start_source"] = json!(source);
+        Ok(observed)
+    }
+
+    fn native_fork(
+        &mut self,
+        event: &Value,
+        payload: &str,
+        host: &str,
+        child_id: &str,
+    ) -> Result<Value, Failure> {
+        let parent = self.sessions.get(host).cloned().ok_or_else(invalid)?;
+        let child = SessionRef::try_child(
+            parent.key.harness.clone(),
+            parent.scope.clone(),
+            match HookBinding::child_identity(host, child_id) {
+                skill_issue_domain::session::HostIdentity::Child(id) => id,
+                _ => return Err(invalid()),
+            },
+        )
+        .map_err(ApplicationError::from)?;
+        let binding =
+            HookBinding::from_verified_launcher(child.clone(), host.into(), Some(child_id.into()))
+                .ok_or_else(invalid)?;
+        let deps = HookDeps {
+            push: self.search(),
+            tool_observe: ToolObserveDeps {
+                store: &self.store,
+                fs: &self.fs,
+                clock: self.clock.as_ref(),
+            },
+            lifecycle: LifecycleDeps {
+                store: &self.store,
+                update: None,
+            },
+        };
+        let evidence = HookEventEvidence {
+            binding,
+            parent: Some(parent.clone()),
+            event_id: field(event, "event_id")?.into(),
+            host_turn_id: None,
+            event_ts_ms: self.time(),
+        };
+        let response = run_hook(
+            adapter_for(HarnessId::Codex).as_ref(),
+            payload,
+            &deps,
+            |_| Some(evidence),
+        );
+        if !response.stderr.is_empty() {
+            return Err(Failure::unavailable(&response.stderr));
+        }
+        let registry = self.store.load_registry()?;
+        let state = registry
+            .sessions
+            .get(&child.key)
+            .filter(|state| state.parent_key.as_ref() == Some(&parent.key))
+            .ok_or_else(invalid)?;
+        self.sessions
+            .insert(child_id.into(), state.session_ref().clone());
+        Ok(json!({"session_generation":state.session_ref().generation,"parent_session_id":host}))
+    }
+}
+
+enum NativeStart {
+    Resume { host: String },
+    Fork { host: String, child: String },
+}
+
+fn parse_start(payload: &str, session_id: &str) -> Result<NativeStart, Failure> {
+    let event = adapter_for(HarnessId::Codex)
+        .parse_event(payload)
+        .map_err(|_| invalid())?;
+    let SkillEvent::SessionStart { hint, source } = event else {
+        return Err(invalid());
+    };
+    match (source.as_deref(), hint.host_session_id, hint.child_id_opt) {
+        (Some("resume"), Some(host), None) if host == session_id => {
+            Ok(NativeStart::Resume { host })
+        }
+        (Some("fork"), Some(host), Some(child)) if child == session_id => {
+            Ok(NativeStart::Fork { host, child })
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn native_payload(event: &Value, session_id: &str) -> Result<String, Failure> {
+    let parent_id = event["parent_session_id"].as_str();
+    Ok(json!({
+        "hook_event_name": field(event, "event_name")?,
+        "session_id": parent_id.unwrap_or(session_id),
+        "child_id": parent_id.map(|_| session_id),
+        "source": field(event, "source")?,
+    })
+    .to_string())
+}
+
+fn invalid() -> Failure {
+    Failure::usage(
+        "Native Codex SessionStart did not provide the expected replay identity and source",
+    )
+}

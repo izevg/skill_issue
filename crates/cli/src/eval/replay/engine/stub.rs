@@ -1,6 +1,6 @@
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeMap};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use skill_issue_application::ports::{
     ChoiceGroupRequest, DoctorProbeRequest, NoulChunkRequest, ScoredCandidateItem,
     ScorerChunkResult, ScorerWireOutcome, SystemOneScorerPort,
@@ -9,14 +9,43 @@ use skill_issue_application::{
     ApplicationError,
     admin::parity::{Probability, Score, Thresholds},
 };
-use skill_issue_domain::{activation::quantize_json_decimal_bps, governor::CachedObservation};
+use skill_issue_domain::governor::CachedObservation;
 
 #[derive(Default)]
 pub(super) struct Trace {
     pub calls: Vec<String>,
-    pub asked: Vec<String>,
+    pub chunks: Vec<Vec<String>>,
+    pub request_bodies: Vec<String>,
+    pub scores: BTreeMap<String, ReplyScore>,
     pub latency: f64,
     pub tokens: usize,
+}
+
+impl Trace {
+    pub fn report(&self, result: &mut Value) {
+        result["scorer_calls_delta"] = json!(self.calls.len());
+        result["call_sequence"] = json!(self.calls);
+        result["asked_keys"] = json!(self.chunks.iter().flatten().collect::<Vec<_>>());
+        result["scorer_request_chunks_exact"] = json!(self.chunks);
+        result["scorer_request_bodies"] = json!(self.request_bodies);
+        result["latency_ms"] = json!(self.latency);
+        result["scorer_tokens"] = json!(self.tokens);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReplyScore {
+    pub raw: Probability,
+    pub none: Option<Probability>,
+}
+
+impl ReplyScore {
+    pub fn score(self, relative: bool, thresholds: Thresholds) -> Score {
+        match self.none.filter(|_| relative) {
+            Some(none) => Score::choice(self.raw, none, thresholds),
+            None => Score::noul(self.raw),
+        }
+    }
 }
 
 pub(super) struct Stub<'a> {
@@ -49,7 +78,7 @@ impl<'a> Stub<'a> {
             .filter(|row| row["turn_id"] == self.active.borrow().as_str())
     }
 
-    fn send(
+    pub fn send(
         &self,
         kind: &str,
         candidates: &[ScoredCandidateItem],
@@ -57,28 +86,53 @@ impl<'a> Stub<'a> {
         body: &str,
     ) -> ScorerWireOutcome {
         let response = self.responses().find(|row| valid_stage(row, kind));
+        self.reply(response, kind, candidates, group, body)
+    }
+
+    pub fn reply(
+        &self,
+        response: Option<&Value>,
+        kind: &str,
+        candidates: &[ScoredCandidateItem],
+        group: u32,
+        body: &str,
+    ) -> ScorerWireOutcome {
+        let mut trace = self.trace.borrow_mut();
+        trace.chunks.push(
+            candidates
+                .iter()
+                .map(|item| item.skill_id.clone())
+                .collect(),
+        );
+        trace.request_bodies.push(body.into());
+        trace.tokens += body.len().div_ceil(4);
         let Some(response) = response else {
+            trace.calls.push(format!("{kind}_missing"));
             return parse_error();
         };
         let status = response["http_status"].as_u64().unwrap_or(200) as u16;
-        let mut trace = self.trace.borrow_mut();
-        trace.calls.push(format!("{kind}_{status}"));
-        trace
-            .asked
-            .extend(candidates.iter().map(|item| item.skill_id.clone()));
         trace.latency += response["latency_ms"].as_f64().unwrap_or_default();
-        trace.tokens += body.len().div_ceil(4);
-        match (response["error_kind"].as_str(), status) {
-            (Some("transport"), _) => ScorerWireOutcome::Timeout,
-            (_, 400 | 404 | 405 | 415 | 422) => ScorerWireOutcome::Unsupported {
+        if response["error_kind"] == "transport" {
+            trace.calls.push(format!("{kind}_transport"));
+            return ScorerWireOutcome::Timeout;
+        }
+        trace.calls.push(format!("{kind}_{status}"));
+        match status {
+            400 | 404 | 405 | 415 | 422 => ScorerWireOutcome::Unsupported {
                 status,
                 detail: "fixture rejected primitive".into(),
             },
-            (_, 408 | 500..=599) => ScorerWireOutcome::Http5xx {
+            408 | 500..=599 => ScorerWireOutcome::Http5xx {
                 status,
                 detail: "fixture HTTP failure".into(),
             },
-            (_, 200) => numeric(response, kind, candidates, group),
+            200 => match numeric(response, kind, candidates, group) {
+                Ok((observations, scores)) => {
+                    trace.scores.extend(scores);
+                    ScorerWireOutcome::Scores(ScorerChunkResult { observations })
+                }
+                Err(_) => parse_error(),
+            },
             _ => parse_error(),
         }
     }
@@ -95,30 +149,30 @@ fn valid_stage(row: &Value, kind: &str) -> bool {
     }
 }
 
+type NumericReply = (Vec<CachedObservation>, BTreeMap<String, ReplyScore>);
+
 fn numeric(
     response: &Value,
     kind: &str,
     candidates: &[ScoredCandidateItem],
     group: u32,
-) -> ScorerWireOutcome {
-    let Ok((scores, none)) = score_map(response, kind, group) else {
-        return parse_error();
-    };
-    let observations = candidates
-        .iter()
-        .map(|candidate| {
-            Ok(CachedObservation {
-                handle: candidate.handle,
-                group_id: group,
-                none_bps: none.map(|_| 0),
-                score_bps: number(&scores[&candidate.skill_id], none)?,
-            })
-        })
-        .collect::<Result<Vec<_>, ApplicationError>>();
-    match observations {
-        Ok(observations) => ScorerWireOutcome::Scores(ScorerChunkResult { observations }),
-        Err(_) => parse_error(),
+) -> Result<NumericReply, ApplicationError> {
+    let (scores, none) = score_map(response, kind, group)?;
+    let mut observations = Vec::with_capacity(candidates.len());
+    let mut projected = BTreeMap::new();
+    for candidate in candidates {
+        let value = &scores[&candidate.skill_id];
+        let raw = Probability::parse(&value.to_string())?;
+        let reply = ReplyScore { raw, none };
+        observations.push(CachedObservation {
+            handle: candidate.handle,
+            group_id: group,
+            none_bps: none.map(|_| 0),
+            score_bps: reply.score(true, Thresholds::default()).activation_bps()?,
+        });
+        projected.insert(candidate.skill_id.clone(), reply);
     }
+    Ok((observations, projected))
 }
 
 fn score_map<'a>(
@@ -145,16 +199,6 @@ fn score_map<'a>(
         &group["scores"],
         Some(Probability::parse(&group["p_none"].to_string())?),
     ))
-}
-
-fn number(value: &Value, none: Option<Probability>) -> Result<u16, ApplicationError> {
-    let raw = value.to_string();
-    match none {
-        Some(none) => {
-            Score::choice(Probability::parse(&raw)?, none, Thresholds::default()).activation_bps()
-        }
-        None => Ok(quantize_json_decimal_bps(&raw)?),
-    }
 }
 
 fn parse_error() -> ScorerWireOutcome {
