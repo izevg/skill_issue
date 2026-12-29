@@ -29,11 +29,14 @@ fn observations(
             quantize(answer.get("noul"))
         }),
         ProbeMode::Choice => {
-            let choice = answers
+            let answer = answers
                 .get("skills")
                 .filter(|answer| answer.get("type").and_then(Value::as_str) == Some("choice"))
-                .and_then(|answer| answer.get("choice"))
+                .ok_or_else(|| parse_error("SystemOne choice answer is missing or malformed"))?;
+            let choice = answer
+                .get("probabilities")
                 .and_then(Value::as_object)
+                .or_else(|| answer.get("choice").and_then(Value::as_object))
                 .ok_or_else(|| parse_error("SystemOne choice answer is missing or malformed"))?;
             let sentinel = quantize(choice.get("__none__")).ok_or_else(|| {
                 eprintln!("choice_sentinel_invalid group_id={group_id}");

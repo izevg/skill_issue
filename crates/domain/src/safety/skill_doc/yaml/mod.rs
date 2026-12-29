@@ -1,5 +1,6 @@
 //! Bounded subset of YAML 1.2 block mappings, block sequences and inline values.
 
+mod block_scalar;
 mod inline;
 
 use std::collections::BTreeMap;
@@ -32,6 +33,7 @@ struct Line<'a> {
     content: &'a str,
     indent: usize,
     offset: usize,
+    end: usize,
 }
 
 fn block_lines(text: &str) -> Result<Vec<Line<'_>>, ParseError> {
@@ -46,14 +48,16 @@ fn block_lines(text: &str) -> Result<Vec<Line<'_>>, ParseError> {
         if content.starts_with('\t') || row.chars().any(|ch| ch.is_control() && ch != '\t') {
             return Err(INVALID_YAML);
         }
+        let end = offset + raw.len();
         if !content.is_empty() && !content.starts_with('#') {
             lines.push(Line {
                 content,
                 indent: row.len() - content.len(),
                 offset,
+                end,
             });
         }
-        offset += raw.len();
+        offset = end;
     }
     Ok(lines)
 }
@@ -65,6 +69,7 @@ fn sequence_rest(line: &str) -> Option<&str> {
 
 #[derive(Default)]
 struct Block<'a> {
+    source: &'a str,
     lines: &'a [Line<'a>],
     spans: ValueSpans,
 }
@@ -74,6 +79,8 @@ impl Block<'_> {
         &mut self,
         raw: &str,
         indent: usize,
+        line_end: usize,
+        value_start: usize,
         depth: usize,
     ) -> Result<(YamlValue, usize), ParseError> {
         if depth > MAX_DEPTH {
@@ -82,6 +89,19 @@ impl Block<'_> {
         let raw = raw.trim_start_matches([' ', '\t']);
         if raw.is_empty() || raw.starts_with('#') {
             return self.nested_block(indent, depth).map(|value| (value, 0));
+        }
+        if let Some(header) = block_scalar::parse_header(raw)? {
+            let (text, end) = block_scalar::parse_body(self.source, line_end, indent, header)?;
+            let skip = self
+                .lines
+                .iter()
+                .take_while(|line| line.offset < end)
+                .count();
+            self.lines = &self.lines[skip..];
+            let span_len = end
+                .saturating_sub(value_start)
+                .min(self.source.len().saturating_sub(value_start));
+            return Ok((YamlValue::Str(text), span_len));
         }
         let mut remaining = raw;
         let parsed = value(&mut remaining, false, depth)?;
@@ -118,7 +138,8 @@ impl Block<'_> {
             {
                 (YamlValue::Null, 0)
             } else {
-                self.parse_value(rest, indent, depth + 1)?
+                let value_start = line.offset + indent + line.content.len() - text.len();
+                self.parse_value(rest, indent, line.end, value_start, depth + 1)?
             };
             items.push(item);
         }
@@ -135,9 +156,9 @@ impl Block<'_> {
             let mut rest = line.content;
             let field = key(&mut rest, false)?;
             let text = rest.trim_start_matches([' ', '\t']);
-            let (item, consumed) = self.parse_value(rest, indent, depth + 1)?;
+            let start = line.offset + indent + line.content.len() - text.len();
+            let (item, consumed) = self.parse_value(rest, indent, line.end, start, depth + 1)?;
             if depth == 0 && matches!(item, YamlValue::Str(_)) {
-                let start = line.offset + indent + line.content.len() - text.len();
                 self.spans.insert(field.clone(), start..start + consumed);
             }
             if fields.insert(field, item).is_some() {
@@ -151,6 +172,7 @@ impl Block<'_> {
 pub(super) fn parse(text: &str) -> Result<(ParsedFrontmatter, ValueSpans), ParseError> {
     let lines = block_lines(text)?;
     let mut block = Block {
+        source: text,
         lines: &lines,
         ..Block::default()
     };

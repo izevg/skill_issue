@@ -327,7 +327,7 @@ fn live_doctor_control_probes_loopback_and_records_the_operation_result() -> Tes
 
     // Assert
     assert_eq!(accepted.status, 202);
-    assert_eq!(request, "POST /v1/systemone HTTP/1.1\r\n");
+    assert_eq!(request, "POST /api/v1/decisions HTTP/1.1\r\n");
     assert_eq!(result["status"], "succeeded");
     assert_eq!(result["result"]["posts_sent"], 1);
     assert_eq!(result["result"]["probe"]["status"], "ok");

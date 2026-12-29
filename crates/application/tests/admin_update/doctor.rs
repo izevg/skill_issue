@@ -104,7 +104,7 @@ fn equivalent_ipv6_forms_share_endpoint_identity() -> Result<(), String> {
         expanded.canonical_identity(),
         compressed.canonical_identity()
     );
-    assert_eq!(expanded.request_url(), "https://[2001:db8::1]/v1/systemone");
+    assert_eq!(expanded.request_url(), "https://[2001:db8::1]");
     Ok(())
 }
 

@@ -5,8 +5,8 @@ use skill_issue_domain::governor::{CommittedPermit, OperationScope};
 use skill_issue_domain::session::SessionRef;
 use std::cell::RefCell;
 
-pub const FIRST: &str = "39:https://scorer.example.com/v1/systemone|17:systemone-2026-10";
-pub const SECOND: &str = "35:https://second.example/v1/systemone|17:systemone-2026-10";
+pub const FIRST: &str = "26:https://scorer.example.com|17:systemone-2026-10";
+pub const SECOND: &str = "22:https://second.example|17:systemone-2026-10";
 
 pub struct Routes<K, V>(RefCell<Vec<(K, V)>>);
 

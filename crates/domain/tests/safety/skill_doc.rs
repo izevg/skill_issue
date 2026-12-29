@@ -336,3 +336,50 @@ fn used_reference_links_resolve_normalized_labels_and_skip_code_and_remote_targe
         ]
     );
 }
+
+#[test]
+fn folded_and_literal_block_scalars_parse_into_skill_frontmatter() -> Result<(), &'static str> {
+    // Arrange
+    let md = "---\nname: motion-router\ndescription: >-\n  Use for UI/UX motion design,\n  transitions, and SVG graphics.\nkeywords:\n  - motion\n  - svg\n---\n\n# Motion\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(md, "motion-router");
+    let fm = report.frontmatter.as_ref().ok_or("expected frontmatter")?;
+
+    // Assert
+    assert!(report.recommendable);
+    assert_eq!(fm.name.as_deref(), Some("motion-router"));
+    assert_eq!(
+        fm.description.as_deref(),
+        Some("Use for UI/UX motion design, transitions, and SVG graphics.")
+    );
+    assert_eq!(fm.keywords, ["motion", "svg"]);
+    Ok(())
+}
+
+#[test]
+fn literal_block_scalar_preserves_newlines_and_rejects_malformed_header() -> Result<(), &'static str>
+{
+    // Arrange
+    let valid = "---\nname: demo\ndescription: |\n  Line one.\n  Line two.\n---\nBody\n";
+    let invalid = "---\nname: demo\ndescription: >-- bad\n  Line one.\n---\nBody\n";
+
+    // Act
+    let ok_report = parse_and_validate_skill_md(valid, "demo");
+    let bad_report = parse_and_validate_skill_md(invalid, "demo");
+    let fm = ok_report
+        .frontmatter
+        .as_ref()
+        .ok_or("expected frontmatter")?;
+
+    // Assert
+    assert!(ok_report.recommendable);
+    assert_eq!(fm.description.as_deref(), Some("Line one.\nLine two.\n"));
+    assert!(
+        bad_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == SkillIssueCode::InvalidFrontmatter)
+    );
+    Ok(())
+}

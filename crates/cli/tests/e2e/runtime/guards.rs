@@ -76,7 +76,7 @@ fn strict_doctor_returns_the_single_failed_probe_report() -> TestResult {
     let report = &payload["error"]["details"]["report"];
 
     // Assert
-    assert_eq!(request, "POST /v1/systemone HTTP/1.1\r\n");
+    assert_eq!(request, "POST /api/v1/decisions HTTP/1.1\r\n");
     assert_eq!(output.status.code(), Some(7));
     assert_eq!(payload["error"]["code"], "SCORER_UNAVAILABLE");
     assert_eq!(report["schema_version"], "1");

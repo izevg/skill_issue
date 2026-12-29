@@ -3,14 +3,14 @@
 `skill-issue` speaks exactly **one** semantic scoring wire protocol:
 
 ```text
-POST {SYSTEMONE_MODEL_URL}/v1/systemone
+POST {SYSTEMONE_MODEL_URL}
 ```
 
 There is no second scoring API, no vendor-specific SDK, and no hardcoded endpoint or model default in `skill-issue`. Both `SYSTEMONE_MODEL_URL` and `SYSTEMONE_MODEL_PIN` are mandatory explicit operator settings.
 
 ## Mandatory Startup Configuration Contract
 
-Validate effective `SYSTEMONE_MODEL_URL` first, then `SYSTEMONE_MODEL_PIN`, then the optional `SYSTEMONE_API_KEY`. Only operator-controlled user or launch configuration can approve endpoint identities and attach credentials. A project setting can select only from the approved endpoint identities and cannot attach, inherit or forward a key allocated to a different identity. A URL is absolute with an explicit HTTP(S) scheme and host. Reject embedded credentials, query, fragment, whitespace, control characters, path traversal and a preexisting `/v1/systemone` suffix. Normalize scheme, IDNA host, default port and base path once and append `/v1/systemone`. The endpoint identity is that canonical request URL plus the exact trimmed nonempty model pin (reject control characters). Its storage key is the SHA-256 of the length-prefixed tuple. CLI/MCP/hook/doctor outcomes and offline precedence are defined in [the interface contract](../specs/interfaces/mcp-and-cli.md#mandatory-startup-configuration-gate).
+Validate effective `SYSTEMONE_MODEL_URL` first, then `SYSTEMONE_MODEL_PIN`, then the optional `SYSTEMONE_API_KEY`. Only operator-controlled user or launch configuration can approve endpoint identities and attach credentials. A project setting can select only from the approved endpoint identities and cannot attach, inherit or forward a key allocated to a different identity. A URL is absolute with an explicit HTTP(S) scheme, host, and exact endpoint path. Reject embedded credentials, query, fragment, whitespace, control characters, and path traversal. Normalize scheme, IDNA host, default port, and trailing slash once and send requests to that exact URL without appending an implicit path suffix. The endpoint identity is that canonical request URL plus the exact trimmed nonempty model pin (reject control characters). Its storage key is the SHA-256 of the length-prefixed tuple. CLI/MCP/hook/doctor outcomes and offline precedence are defined in [the interface contract](../specs/interfaces/mcp-and-cli.md#mandatory-startup-configuration-gate).
 
 ## Outbound Privacy Preflight Gate
 
@@ -18,7 +18,7 @@ The only HTTP encoder accepts a `PreflightedScorerRequest`. Before cache lookup 
 
 | Typed input | Default and opt-in/opt-out |
 |---|---|
-| Destination, method, request path, model pin, media type and transport framing | Exact configured endpoint and model, fixed `POST`, fixed suffix and `application/json`. Allow only adapter-generated authority and length/framing headers derived from validated input. No ambient cookies, referrer, forwarded headers or caller header injection. Disabling the scorer disables the whole request. |
+| Destination, method, request path, model pin, media type and transport framing | Exact configured endpoint URL and model, fixed `POST`, and `application/json`. Allow only adapter-generated authority and length/framing headers derived from validated input. No ambient cookies, referrer, forwarded headers or caller header injection. Disabling the scorer disables the whole request. |
 | `CurrentRequest` (current prompt or pull query) | Allow after redaction, unless `allow_current_request = false`. |
 | `CatalogMetadata` (skill IDs/keys, names, descriptions and all catalog-derived question or option content) | Deny unless `allow_catalog_metadata = true`. Use generated opaque `s<decimal index>` handles for all candidate question/option IDs. Keep scoped keys and catalog mapping local. Drop a candidate if required name or nonblank runtime description does not survive policy/redaction. |
 | `ProjectInstructions`, `DialogueHistory`, `ChangedPaths` (including filenames and branch names) | Deny unless the respective `allow_project_instructions`, `allow_dialogue_history`, `allow_changed_paths` is true. Opt-out removes that section. |
@@ -39,7 +39,7 @@ Both `noul` and `choice` chunks, every retry/fallback and each doctor probe rebu
 ### HTTP Headers & Client
 
 ```http
-POST {normalized_base_url}/v1/systemone HTTP/1.1
+POST {normalized_endpoint_url} HTTP/1.1
 Content-Type: application/json
 Authorization: Bearer <SYSTEMONE_API_KEY>   # omitted if unset/empty
 ```

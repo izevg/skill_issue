@@ -61,7 +61,7 @@ impl WireRequest<'_> {
         let config = Agent::config_builder()
             .https_only(tls)
             .tls_config(platform_tls())
-            .proxy(None)
+            .proxy(tls_proxy(tls))
             .http_status_as_error(false)
             .max_idle_connections(0)
             .max_redirects(0)
@@ -96,6 +96,12 @@ pub(crate) fn platform_tls() -> TlsConfig {
     TlsConfig::builder()
         .root_certs(RootCerts::PlatformVerifier)
         .build()
+}
+
+fn tls_proxy(tls: bool) -> Option<ureq::Proxy> {
+    tls.then(ureq::Proxy::try_from_env)
+        .flatten()
+        .filter(|proxy| proxy.username().is_none() && proxy.password().is_none())
 }
 
 pub(crate) fn literal_loopback(host: &str) -> bool {

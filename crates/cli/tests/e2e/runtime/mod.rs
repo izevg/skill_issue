@@ -87,7 +87,7 @@ fn doctor_probes_real_systemone_loopback() -> TestResult {
 
     // Assert
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(request, "POST /v1/systemone HTTP/1.1\r\n");
+    assert_eq!(request, "POST /api/v1/decisions HTTP/1.1\r\n");
     assert_eq!(payload["posts_sent"], 1);
     assert_eq!(payload["probe"], json!({"status":"ok","mode":"noul"}));
     Ok(())

@@ -29,7 +29,7 @@ impl fmt::Debug for SecretApiKey {
     }
 }
 
-/// Validated mandatory `/v1/systemone` endpoint configuration.
+/// Validated mandatory SystemOne scoring endpoint configuration.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SystemOneEndpointConfig {
     base_url: String,
@@ -59,10 +59,9 @@ impl SystemOneEndpointConfig {
         let base_url = validate_base_url(raw_url)?;
         let model_pin = validate_model_pin(raw_pin)?;
         let api_key = validate_api_key(raw_api_key)?;
-        let req_url = format!("{base_url}/v1/systemone");
         let canonical_id = format!(
-            "{}:{req_url}|{}:{}",
-            req_url.len(),
+            "{}:{base_url}|{}:{}",
+            base_url.len(),
             model_pin.len(),
             model_pin
         );
@@ -74,7 +73,7 @@ impl SystemOneEndpointConfig {
         })
     }
 
-    /// Canonical base URL without trailing slash or `/v1/systemone` suffix.
+    /// Canonical full endpoint URL without trailing slash.
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
@@ -89,9 +88,9 @@ impl SystemOneEndpointConfig {
         self.api_key.as_ref()
     }
 
-    /// Full scoring request URL (`{base_url}/v1/systemone`).
+    /// Exact full scoring request URL.
     pub fn request_url(&self) -> String {
-        format!("{}/v1/systemone", self.base_url)
+        self.base_url.clone()
     }
 
     /// Length-prefixed canonical identity tuple used for breaker/cache scoping.
@@ -244,11 +243,6 @@ fn validate_path(path: &str) -> Result<String, ApplicationError> {
     if clean_path.split('/').any(|seg| seg == "..") {
         return Err(ApplicationError::ScorerConfigInvalid(
             "SYSTEMONE_MODEL_URL must not contain path traversal".into(),
-        ));
-    }
-    if clean_path == "v1/systemone" || clean_path.ends_with("/v1/systemone") {
-        return Err(ApplicationError::ScorerConfigInvalid(
-            "SYSTEMONE_MODEL_URL must not include /v1/systemone suffix".into(),
         ));
     }
     if clean_path.is_empty() {

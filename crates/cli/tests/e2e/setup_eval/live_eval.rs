@@ -75,12 +75,12 @@ fn with_server<T>(status: &str, run: impl FnOnce(&str) -> TestResult<T>) -> Test
                     let reply = br#"{"answers":{"s0":{"type":"noul","noul":0.8}}}"#;
                     let request = answer_probe(stream, status, reply)?;
                     request
-                        .starts_with("POST /v1/systemone ")
+                        .starts_with("POST /api/v1/decisions ")
                         .then_some(count + 1)
                         .ok_or_else(|| io::Error::other("Unexpected scorer request"))
                 })
         });
-        let result = run(&format!("http://{address}"));
+        let result = run(&format!("http://{address}/api/v1/decisions"));
         stop.store(true, Ordering::Release);
         TcpStream::connect(address)?;
         let count = handle.join().map_err(|_| "Counting listener failed")??;

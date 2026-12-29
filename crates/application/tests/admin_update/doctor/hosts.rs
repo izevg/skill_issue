@@ -38,10 +38,7 @@ macro_rules! valid_endpoint {
             )
             .map_err(|error| error.to_string())?;
 
-            assert_eq!(
-                result.request_url(),
-                concat!("https://", $authority, "/v1/systemone")
-            );
+            assert_eq!(result.request_url(), concat!("https://", $authority));
             Ok(())
         }
     };
@@ -50,3 +47,29 @@ macro_rules! valid_endpoint {
 valid_endpoint!(accepts_ipv4_on_nondefault_port, "127.0.0.1:8080");
 valid_endpoint!(accepts_dns_label_ending_with_empty_hex_prefix, "example.0x");
 valid_endpoint!(accepts_nonhex_dns_label_after_hex_prefix, "example.0xnext");
+
+#[test]
+fn endpoint_preserves_exact_configured_path_without_appending_suffix() -> Result<(), String> {
+    let decisions = SystemOneEndpointConfig::validate_new(
+        "https://scorer.example.com/api/v1/decisions/",
+        "systemone-2026-10",
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+    let systemone = SystemOneEndpointConfig::validate_new(
+        "https://scorer.example.com/v1/systemone",
+        "systemone-2026-10",
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+
+    assert_eq!(
+        decisions.request_url(),
+        "https://scorer.example.com/api/v1/decisions"
+    );
+    assert_eq!(
+        systemone.request_url(),
+        "https://scorer.example.com/v1/systemone"
+    );
+    Ok(())
+}

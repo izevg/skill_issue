@@ -106,7 +106,7 @@ pub(crate) fn loopback_response(
     body: &'static [u8],
 ) -> TestResult<(String, thread::JoinHandle<io::Result<String>>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let url = format!("http://{}", listener.local_addr()?);
+    let url = format!("http://{}/api/v1/decisions", listener.local_addr()?);
     let server = thread::spawn(move || {
         let (socket, _) = listener.accept()?;
         socket.set_read_timeout(Some(Duration::from_secs(4)))?;

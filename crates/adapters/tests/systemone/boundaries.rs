@@ -24,6 +24,29 @@ fn choice(noul: super::NoulChunkRequest) -> ChoiceGroupRequest {
 }
 
 #[test]
+fn choice_probabilities_object_parses_winning_label_and_sentinel() -> TestResult {
+    // Arrange
+    let body = br#"{"answers":{"skills":{"type":"choice","choice":"s0","probabilities":{"s0":1,"__none__":0},"confidence":1}}}"#;
+    let (req, worker) = exchange(200, "", body)?;
+    // Act
+    let wire = SystemOneClient.score_choice_group(&choice(req));
+    joined(worker)?;
+    // Assert
+    assert_eq!(
+        wire,
+        ScorerWireOutcome::Scores(ScorerChunkResult {
+            observations: vec![CachedObservation {
+                handle: 0,
+                score_bps: 10_000,
+                group_id: 4,
+                none_bps: Some(0),
+            }],
+        })
+    );
+    Ok(())
+}
+
+#[test]
 fn choice_without_a_sentinel_is_a_parse_error() -> TestResult {
     // Arrange
     let body = br#"{"answers":{"skills":{"type":"choice","choice":{"s0":0.9}}}}"#;
