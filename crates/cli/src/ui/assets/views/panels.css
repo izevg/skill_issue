@@ -80,6 +80,12 @@
 
 .pill.issue { background: var(--selected); color: var(--accent); }
 .pill.ready { background: var(--success-bg); color: var(--success-ink); }
+.skill-summary { font-size: .84rem; margin: .25rem 0 .4rem; max-width: 62ch; }
+.issue-list { display: grid; gap: .35rem; margin: .45rem 0 0; padding: 0; list-style: none; }
+.issue-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem .55rem; font-size: .82rem; }
+.probe-form { display: flex; flex-wrap: wrap; gap: .6rem; width: 100%; align-items: center; }
+.probe-form input { flex: 1 1 18rem; }
+.probe-meta { display: flex; flex-wrap: wrap; gap: .45rem .65rem; align-items: center; font-size: .82rem; }
 
 .table-frame { width: 100%; overflow: auto; }
 .table-frame:focus-visible { outline-offset: -3px; }

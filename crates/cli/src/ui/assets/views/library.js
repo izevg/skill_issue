@@ -22,6 +22,28 @@ function skillAction(skill, label, run, disabled = false, key = label) {
   return action(label, run, disabled, JSON.stringify([skill.scope_root_id, skill.path, key]));
 }
 
+const issueLabels = {
+  INVALID_FRONTMATTER: 'Invalid frontmatter',
+  DUPLICATE_KEY: 'Duplicate frontmatter key',
+  DUPLICATE_SKILL_ID: 'Duplicate skill ID',
+  MISSING_NAME: 'Missing name',
+  MISSING_DESCRIPTION: 'Missing description',
+  DESCRIPTION_TOO_LONG: 'Description too long',
+  INVALID_SKILL_ID: 'Invalid skill ID',
+  MISSING_KEYWORDS: 'Missing keywords',
+  OVERSIZED_BODY: 'Oversized SKILL.md',
+  MIXED_LINE_ENDINGS: 'Mixed line endings',
+  MISSING_SKILL_MD: 'Missing SKILL.md',
+  RESOURCE_MISSING_REF: 'Missing file reference',
+};
+
+const repairableCodes = new Set(['MISSING_NAME', 'MISSING_DESCRIPTION', 'INVALID_FRONTMATTER']);
+
+function isRepairable(skill) {
+  if (typeof skill.repairable === 'boolean') return skill.repairable;
+  return skill.validation_issues.some(issue => repairableCodes.has(issue.code));
+}
+
 function libraryActions(skill, { session }, client) {
   const available = skill.available && !!skill.skill_id;
   const pinned = setting(session, 'pinned_skills', skill);
@@ -35,10 +57,24 @@ function libraryActions(skill, { session }, client) {
     skillAction(skill, muted ? 'Unmute' : 'Mute', () => client.toggle(session, skill, 'mute', !muted),
       disabled, 'mute'),
   );
-  if (skill.validation_issues.length && skill.skill_id) {
+  if (isRepairable(skill) && skill.skill_id) {
     actions.append(skillAction(skill, 'Repair plan', event => client.inspect('repair', skill, event.currentTarget)));
   }
   return actions;
+}
+
+function issueList(issues) {
+  if (!issues.length) return null;
+  const list = element('ul', undefined, 'issue-list');
+  for (const issue of issues) {
+    const item = element('li', undefined, 'issue-item');
+    const title = issueLabels[issue.code] ?? issue.code;
+    const tone = issue.severity === 'error' ? 'issue' : '';
+    item.append(pill(`${title} (${issue.severity})`, tone));
+    if (issue.message) item.append(element('span', issue.message, 'muted'));
+    list.append(item);
+  }
+  return list;
 }
 
 function source(skill) {
@@ -58,11 +94,13 @@ function skillCell(skill) {
   const name = skill.name || skill.skill_id || skill.path;
   info.append(element('p', name, 'skill-name'));
   if (skill.skill_id && skill.skill_id !== name) info.append(element('p', skill.skill_id, 'code muted'));
+  if (skill.description) info.append(element('p', skill.description, 'muted skill-summary'));
   metadata.append(pill(skill.scope_root_id));
-  for (const issue of skill.validation_issues) {
-    metadata.append(pill(`${issue.code} (${issue.severity})`, 'issue'));
-  }
-  info.append(metadata, source(skill));
+  if (!skill.validation_issues.length) metadata.append(pill('Healthy', 'ready'));
+  info.append(metadata);
+  const issues = issueList(skill.validation_issues);
+  if (issues) info.append(issues);
+  info.append(source(skill));
   return info;
 }
 

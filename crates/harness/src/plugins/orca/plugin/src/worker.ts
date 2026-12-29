@@ -5,12 +5,13 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
-  doctorReport, envelope, errorMessage, healthInfo, healthSummary, origin, parseSessions, parseSkills, previewPath,
-  record, selectedSession, settings, skillPath, tokenStats, tokenSummary, type Control, type Dashboard, type Session
+  doctorReport, envelope, errorMessage, healthInfo, healthSummary, origin, parseLookup, parseSessions, parseSkills,
+  previewPath, record, selectedSession, settings, skillPath, tokenStats, tokenSummary,
+  type Control, type Dashboard, type LookupResult, type Session, type WorktreeSummary
 } from './protocol'
 
 type Worktree = { id: string; name: string; path: string; projectId?: string | null }
-type Api = (path: string, body?: Record<string, boolean | number>) => Promise<Record<string, unknown>>
+type Api = (path: string, body?: Record<string, unknown>, timeoutMs?: number) => Promise<Record<string, unknown>>
 type Launch = { agent: string; workspaceId: string | null; workspaceKind: string | null }
 
 const harnesses = new Set([
@@ -31,7 +32,7 @@ function invoke(binary: string, args: string[], cwd: string, json = false): Prom
   })
 }
 
-async function requestApi(url: string, token: string, body?: Record<string, boolean | number>) {
+async function requestApi(url: string, token: string, body?: Record<string, unknown>, timeoutMs = 5000) {
   const headers = new Headers({ Authorization: `Bearer ${token}` })
   if (body) {
     headers.set('Idempotency-Key', randomUUID())
@@ -39,7 +40,7 @@ async function requestApi(url: string, token: string, body?: Record<string, bool
   }
   const response = await fetch(url, {
     method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body),
-    redirect: 'error', signal: AbortSignal.timeout(5000)
+    redirect: 'error', signal: AbortSignal.timeout(timeoutMs)
   })
   if (!response.ok) throw new Error(`skill-issue API request failed (HTTP ${response.status}).`)
   return envelope(await response.json())
@@ -72,7 +73,7 @@ async function attachApi(): Promise<{ api: Api; uiUrl: string }> {
   if (typeof token !== 'string' || !/^[A-Za-z0-9_~+/=-]{32,512}$/.test(token)) {
     throw new Error('Invalid skill-issue UI capability.')
   }
-  return { uiUrl: address, api: (path, body) => requestApi(address + path, token, body) }
+  return { uiUrl: address, api: (path, body, timeoutMs) => requestApi(address + path, token, body, timeoutMs) }
 }
 
 async function localWorktrees(orca: OrcaWorkerApi, signal?: AbortSignal): Promise<Worktree[]> {
@@ -137,6 +138,21 @@ function worktreeLabels(worktrees: Worktree[], sessions: Session[]): string[] {
   })
 }
 
+function worktreeSummaries(worktrees: Worktree[], focus: Worktree, sessions: Session[]): WorktreeSummary[] {
+  return worktrees.map(w => ({
+    id: w.id,
+    name: w.name,
+    path: w.path,
+    sessionCount: sessions.filter(s => s.worktree === w.path).length,
+    focused: w.id === focus.id
+  }))
+}
+
+function resolveWorktree(worktrees: Worktree[], focus: Worktree, workspaceId?: string): Worktree {
+  if (!workspaceId) return focus
+  return worktrees.find(w => w.id === workspaceId) ?? focus
+}
+
 function workspaceRoutes(orca: OrcaWorkerApi) {
   async function focused() {
     const [context, worktrees] = await Promise.all([orca.host.call('workspace.readContext'), localWorktrees(orca)])
@@ -152,17 +168,20 @@ function workspaceRoutes(orca: OrcaWorkerApi) {
     return { ...scope, ...await attachApi() }
   }
 
-  async function dashboard(): Promise<Dashboard | null> {
+  async function dashboard(input?: { workspaceId?: string }): Promise<Dashboard | null> {
     const data = await connected()
     if (!data) return null
     const { focus, api, uiUrl, worktrees } = data
+    const target = resolveWorktree(worktrees, focus, input?.workspaceId)
     const [rows, health, metrics] = await Promise.all([
       api('/api/v1/sessions'), api('/api/v1/health'), api('/api/v1/metrics/summary')
     ])
     const sessions = parseSessions(rows)
     return {
-      workspaceId: focus.id, name: focus.name, worktrees: worktreeLabels(worktrees, sessions),
-      sessions: sessions.filter(s => s.worktree === focus.path),
+      workspaceId: target.id, focusedWorkspaceId: focus.id, name: target.name,
+      worktrees: worktreeLabels(worktrees, sessions),
+      worktreeItems: worktreeSummaries(worktrees, focus, sessions),
+      sessions: sessions.filter(s => s.worktree === target.path),
       health: healthSummary(health), metrics: tokenSummary(metrics),
       uiUrl, healthInfo: healthInfo(health), tokenStats: tokenStats(metrics)
     }
@@ -170,11 +189,36 @@ function workspaceRoutes(orca: OrcaWorkerApi) {
 
   async function withSession(input: { workspaceId: string; key: string }) {
     const data = await connected()
-    if (data?.focus.id !== input.workspaceId) throw new Error('The focused worktree has changed.')
+    const target = data?.worktrees.find(w => w.id === input.workspaceId)
+    if (!data || !target) throw new Error('The focused worktree has changed.')
     const sessions = parseSessions(await data.api('/api/v1/sessions'))
-    const session = selectedSession(sessions.filter(s => s.worktree === data.focus.path), input.key)
+    const session = selectedSession(sessions.filter(s => s.worktree === target.path), input.key)
     if (!session) throw new Error('Select a concrete session in the focused worktree.')
     return { session, api: data.api }
+  }
+
+  async function webUrl(): Promise<string> {
+    const { api, uiUrl } = await attachApi()
+    try {
+      const handoff = await api('/api/v1/auth/browser-handoff', {})
+      const candidate = handoff.bootstrap_url
+      if (typeof candidate === 'string' && candidate.startsWith(`${uiUrl}/#bootstrap=`)) return candidate
+    } catch {
+      return uiUrl
+    }
+    return uiUrl
+  }
+
+  async function lookup(input: { workspaceId?: string; query: string }): Promise<LookupResult> {
+    const query = input.query.trim()
+    if (!query) throw new Error('Enter a prompt to test skill routing.')
+    const data = await connected()
+    if (!data) throw new Error('Focus a local worktree to test skill routing.')
+    const target = resolveWorktree(data.worktrees, data.focus, input.workspaceId)
+    const response = await data.api('/api/v1/skills/lookup', {
+      query, project_key: target.path, offline: false, limit: 8
+    }, 15_000)
+    return parseLookup(response, query)
   }
 
   async function doctor(): Promise<string> {
@@ -194,7 +238,7 @@ function workspaceRoutes(orca: OrcaWorkerApi) {
     return `Review the plan in the worktree with skill-issue setup ${harness} --scope project --plan.`
   }
 
-  return { dashboard, withSession, doctor, planSetup }
+  return { dashboard, withSession, webUrl, lookup, doctor, planSetup }
 }
 
 async function control(input: Control, { api, session }: { api: Api; session: Session }): Promise<string> {
@@ -218,7 +262,7 @@ async function control(input: Control, { api, session }: { api: Api; session: Se
 }
 
 export default function activate(orca: OrcaWorkerApi) {
-  const { dashboard, withSession, doctor, planSetup } = workspaceRoutes(orca)
+  const { dashboard, withSession, webUrl, lookup, doctor, planSetup } = workspaceRoutes(orca)
   let statusRevision = 0
   let workspaceId: string | undefined
 
@@ -237,12 +281,14 @@ export default function activate(orca: OrcaWorkerApi) {
     refreshStatus().catch(error => orca.log(errorMessage(error)))
   }
 
-  orca.panels.handle('skill-issue.dashboard', dashboard)
+  orca.panels.handle('skill-issue.dashboard', input => dashboard(input))
   orca.panels.handle('skill-issue.session', async input => {
     const { api, session } = await withSession(input)
     return parseSkills(await api(`/api/v1/sessions/${session.pk}`))
   })
   orca.panels.handle('skill-issue.control', async input => control(input, await withSession(input)))
+  orca.panels.handle('skill-issue.web-url', webUrl)
+  orca.panels.handle('skill-issue.lookup', lookup)
   orca.panels.handle('skill-issue.doctor', doctor)
   orca.panels.handle('skill-issue.setup', ({ harness }) => planSetup(harness))
   orca.panels.handle('skill-issue.settings', async () => settings(await orca.settings.get()))

@@ -15,8 +15,13 @@ const skill: Skill = {
 }
 
 const dashboard: Dashboard = {
-  workspaceId: 'fixture', name: 'Fixture worktree', sessions: [session],
-  worktrees: ['Fixture worktree: 1 session', 'Staging: 0 sessions'], uiUrl: 'http://127.0.0.1:45123',
+  workspaceId: 'fixture', focusedWorkspaceId: 'fixture', name: 'Fixture worktree', sessions: [session],
+  worktrees: ['Fixture worktree: 1 session', 'Staging: 0 sessions'],
+  worktreeItems: [
+    { id: 'fixture', name: 'Fixture worktree', path: '/fixture', sessionCount: 1, focused: true },
+    { id: 'staging', name: 'Staging', path: '/staging', sessionCount: 0, focused: false }
+  ],
+  uiUrl: 'http://127.0.0.1:45123',
   health: '', metrics: '',
   healthInfo: healthInfo({ indexed_skills: 12, issue_count: 2, circuit_breaker: 'closed', model_pin: 'fixture@1.0.0',
     p50_ms: 1.5, p95_ms: 4 }),
@@ -24,12 +29,21 @@ const dashboard: Dashboard = {
 }
 
 test('The connected panel renders every native tab and opens read-only actions', async () => {
+  const handoffUrl = `${dashboard.uiUrl}/#bootstrap=one-time-token`
   const host = mockHost({
     requests: {
-      'skill-issue.dashboard': dashboard,
+      'skill-issue.dashboard': input => input?.workspaceId === 'staging'
+        ? { ...dashboard, workspaceId: 'staging', name: 'Staging', sessions: [] }
+        : dashboard,
       'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest' },
       'skill-issue.session': [skill],
       'skill-issue.control': '# Inspect the focused worktree',
+      'skill-issue.web-url': handoffUrl,
+      'skill-issue.lookup': {
+        query: 'svg transitions', ranker: 'systemone', mode: 'live', latencyMs: 42,
+        hits: [{ root: 'global', id: 'motion-router', description: 'UI motion guidance',
+          probability: 9600, tier: 'required', ranker: 'systemone' }]
+      },
       'skill-issue.doctor': 'SQLite: healthy.',
       'skill-issue.configure': settings => settings
     }
@@ -42,6 +56,14 @@ test('The connected panel renders every native tab and opens read-only actions',
   const preview = rendered.find({ type: 'CodeView', label: 'Preview: inspect-worktree' })
   await rendered.press({ type: 'IconButton', label: 'Close' })
   await rendered.press({ type: 'Button', text: 'Web UI' })
+  await rendered.select(tabs, 'test')
+  await rendered.type({ type: 'Input', label: 'Prompt' }, 'svg transitions')
+  await rendered.press({ type: 'Button', text: 'Score prompt' })
+  const lookupHit = rendered.find({ type: 'Progress', label: 'Score 96%' })
+  await rendered.select(tabs, 'worktrees')
+  await rendered.press({ type: 'ListItem', label: 'Staging' })
+  const backButton = rendered.find({ type: 'Button', text: 'Back to focused' })
+  await rendered.press({ type: 'Button', text: 'Back to focused' })
   await rendered.press({ type: 'Button', text: 'Run doctor' })
   const latency = rendered.find({ type: 'Text', text: '1.5 / 4 ms' })
   const report = rendered.find({ type: 'CodeView', label: 'Doctor report' })
@@ -51,7 +73,9 @@ test('The connected panel renders every native tab and opens read-only actions',
 
   assert.equal(relevance?.props.value, 75)
   assert.equal(preview?.props.code, '# Inspect the focused worktree')
-  assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: dashboard.uiUrl }])
+  assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: handoffUrl }])
+  assert.equal(lookupHit?.props.value, 96)
+  assert.ok(backButton)
   assert.ok(latency)
   assert.equal(report?.props.code, 'SQLite: healthy.')
   assert.equal(confirmation?.props.tone, 'success')

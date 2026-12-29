@@ -43,11 +43,38 @@ type TokenStats = {
   scorer: number | null
 }
 
+export type WorktreeSummary = {
+  id: string
+  name: string
+  path: string
+  sessionCount: number
+  focused: boolean
+}
+
+export type LookupHit = {
+  root: string
+  id: string
+  description: string
+  probability: number | null
+  tier: string | null
+  ranker: string | null
+}
+
+export type LookupResult = {
+  query: string
+  ranker: string
+  mode: string
+  latencyMs: number | null
+  hits: LookupHit[]
+}
+
 export type Dashboard = {
   workspaceId: string
+  focusedWorkspaceId?: string
   name: string
   sessions: Session[]
   worktrees: string[]
+  worktreeItems?: WorktreeSummary[]
   health: string
   metrics: string
   uiUrl: string
@@ -239,9 +266,36 @@ export function dashboardFromWorker(data: Dashboard | null): Dashboard | null {
   if (data === null) return null
   return {
     ...data,
+    focusedWorkspaceId: data.focusedWorkspaceId ?? data.workspaceId,
+    worktreeItems: data.worktreeItems ?? [],
     uiUrl: data.uiUrl ?? '',
     healthInfo: data.healthInfo ?? healthInfo({}),
     tokenStats: data.tokenStats ?? tokenStats({})
+  }
+}
+
+function parseLookupHit(value: unknown): LookupHit {
+  const data = record(value)
+  const root = nonempty(data.scope_root_id)
+  const id = nonempty(data.skill_id)
+  if (root === null || id === null) throw new Error('Incomplete skill-issue lookup hit.')
+  return {
+    root: scopeSegment(root),
+    id: segment(id),
+    description: nonempty(data.description) ?? '',
+    probability: integer(data.probability_bps),
+    tier: nonempty(data.tier),
+    ranker: nonempty(data.ranker)
+  }
+}
+
+export function parseLookup(data: Record<string, unknown>, query: string): LookupResult {
+  return {
+    query,
+    ranker: label(data.ranker),
+    mode: label(data.mode),
+    latencyMs: latency(data.latency_ms),
+    hits: arrayField(data, 'results').map(parseLookupHit)
   }
 }
 
@@ -275,9 +329,11 @@ export function errorMessage(error: unknown): string {
 
 declare module 'orca' {
   interface PluginRequests {
-    'skill-issue.dashboard': { output: Dashboard | null }
+    'skill-issue.dashboard': { input?: { workspaceId?: string }; output: Dashboard | null }
     'skill-issue.session': { input: Selection; output: Skill[] }
     'skill-issue.control': { input: Control; output: string }
+    'skill-issue.web-url': { output: string }
+    'skill-issue.lookup': { input: { workspaceId?: string; query: string }; output: LookupResult }
     'skill-issue.doctor': { output: string }
     'skill-issue.setup': { input: { harness: string }; output: string }
     'skill-issue.settings': { output: Settings }

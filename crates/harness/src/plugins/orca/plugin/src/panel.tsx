@@ -1,13 +1,18 @@
 import {
-  atom, Button, Callout, Heading, plugin, read, RelativeTime, Row, set, shell, Spinner, Stack,
+  atom, Badge, Button, Callout, Heading, plugin, read, RelativeTime, Row, set, shell, Spinner, Stack,
   Tab, Tabs, Text, Toolbar, type Atom, type PanelContext
 } from 'orca'
 import {
-  controlTarget, dashboardFromWorker, errorMessage, preferredKey, selectedSession, type Control, type Dashboard, type Skill
+  controlTarget, dashboardFromWorker, errorMessage, preferredKey, selectedSession,
+  type Control, type Dashboard, type LookupResult, type Skill
 } from './protocol'
-import { Diagnostics, HealthView, ScorerBadge, SessionsView, SettingsView, type Feedback, type Preview } from './views'
+import {
+  Diagnostics, HealthView, ScorerBadge, SessionsView, SettingsView, TestView, WorktreesView,
+  type Feedback, type Preview
+} from './views'
 
 const dashboard = atom<Dashboard | null>(null)
+const inspectedWorkspace = atom<string | null>(null)
 const selection = atom('')
 const skills = atom<Skill[]>([])
 const failure = atom('')
@@ -21,6 +26,10 @@ const doctorBusy = atom(false)
 const doctorReport = atom<Feedback | null>(null)
 const planBusy = atom(false)
 const planReport = atom<Feedback | null>(null)
+const probeQuery = atom('')
+const probeBusy = atom(false)
+const probeError = atom('')
+const probeResult = atom<LookupResult | null>(null)
 const saving = atom(false)
 const settingsFeedback = atom<Feedback | null>(null)
 const binary = atom('skill-issue')
@@ -41,11 +50,14 @@ function clearSelection() {
 function resetFocus() {
   focusRevision += 1
   set(dashboard, null)
+  set(inspectedWorkspace, null)
   set(refreshedAt, null)
   set(failure, '')
   set(webFailure, '')
   set(planReport, null)
   set(doctorReport, null)
+  set(probeError, '')
+  set(probeResult, null)
   set(tab, 'sessions')
   clearSelection()
 }
@@ -64,7 +76,11 @@ async function loadSession(data: Dashboard, key: string, request: number) {
 }
 
 async function loadDashboard(key: string, workspace: string | undefined, request: number) {
-  const data = dashboardFromWorker(await plugin.request('skill-issue.dashboard'))
+  const target = read(inspectedWorkspace)
+  const raw = target
+    ? await plugin.request('skill-issue.dashboard', { workspaceId: target })
+    : await plugin.request('skill-issue.dashboard')
+  const data = dashboardFromWorker(raw)
   if (request !== revision) return
   const remembered = data?.workspaceId === workspace ? key : ''
   const next = data ? preferredKey(data.sessions, remembered) : ''
@@ -193,8 +209,45 @@ function saveSettings() {
   })
 }
 
-async function openWebUi(url: string) {
+async function inspectWorktree(workspaceId: string) {
+  const focusedId = read(dashboard)?.focusedWorkspaceId
+  set(inspectedWorkspace, workspaceId === focusedId ? null : workspaceId)
+  set(tab, 'sessions')
+  await refresh(false)
+}
+
+async function backToFocused() {
+  set(inspectedWorkspace, null)
+  await refresh(false)
+}
+
+async function runProbe() {
+  const query = read(probeQuery).trim()
+  if (!query || read(probeBusy)) return
+  const focus = focusRevision
+  set(probeBusy, true)
+  set(probeError, '')
+  try {
+    const result = await plugin.request('skill-issue.lookup', {
+      workspaceId: read(dashboard)?.workspaceId, query
+    })
+    if (focus === focusRevision) set(probeResult, result)
+  } catch (error) {
+    if (focus === focusRevision) set(probeError, errorMessage(error))
+  } finally {
+    if (focus === focusRevision) set(probeBusy, false)
+  }
+}
+
+async function openWebUi(fallbackUrl: string) {
   set(webFailure, '')
+  let url = fallbackUrl
+  try {
+    const handoff = await plugin.request('skill-issue.web-url')
+    if (typeof handoff === 'string' && handoff.length > 0) url = handoff
+  } catch {
+    url = fallbackUrl
+  }
   try {
     const result = await shell.openExternal(url)
     if (!result.opened && result.reason !== 'cancelled') set(webFailure, `Open ${url} in your browser.`)
@@ -203,23 +256,31 @@ async function openWebUi(url: string) {
   }
 }
 
+function HeaderActions({ url, sibling }: { url: string | undefined; sibling: boolean }) {
+  const tip = url ? 'Open the auto-authenticated Web UI in your browser' : 'Connect the dashboard to open the Web UI'
+  return <Toolbar label="Panel actions" gap="xs">
+    <Button icon="refresh" size="sm" variant="outline" disabled={read(refreshing)} onPress={() => refresh()}>Refresh</Button>
+    <Button icon="activity" size="sm" variant="outline" disabled={read(doctorBusy)} onPress={runDoctor}>Run doctor</Button>
+    <Button icon="open-external" size="sm" variant="outline" disabled={!url} tooltip={tip}
+      onPress={url ? () => openWebUi(url) : undefined}>Web UI</Button>
+    {sibling && <Button icon="branch" size="sm" variant="outline" disabled={read(refreshing)}
+      onPress={backToFocused}>Back to focused</Button>}
+  </Toolbar>
+}
+
 function Header({ data }: { data: Dashboard | null }) {
-  const at = read(refreshedAt)
-  const url = data?.uiUrl
   const webError = read(webFailure)
+  const sibling = Boolean(data?.focusedWorkspaceId && data.workspaceId !== data.focusedWorkspaceId)
   return <Stack gap="sm">
     <Row justify="between" align="center" gap="xs" wrap>
-      <Heading level={2}>{data?.name ?? 'skill-issue'}</Heading>
+      <Row align="center" gap="xs" wrap>
+        <Heading level={2}>{data?.name ?? 'skill-issue'}</Heading>
+        {sibling && <Badge tone="accent">Sibling</Badge>}
+      </Row>
       {data && <ScorerBadge circuit={data.healthInfo.circuitBreaker} />}
     </Row>
-    <Toolbar label="Panel actions" gap="xs">
-      <Button icon="refresh" size="sm" variant="outline" disabled={read(refreshing)} onPress={() => refresh()}>Refresh</Button>
-      <Button icon="activity" size="sm" variant="outline" disabled={read(doctorBusy)} onPress={runDoctor}>Run doctor</Button>
-      <Button icon="open-external" size="sm" variant="outline" disabled={!url}
-        tooltip={url ? 'Open the dashboard in your browser' : 'Connect the dashboard to open the Web UI'}
-        onPress={url ? () => openWebUi(url) : undefined}>Web UI</Button>
-    </Toolbar>
-    <RefreshStatus at={at} />
+    <HeaderActions url={data?.uiUrl} sibling={sibling} />
+    <RefreshStatus at={read(refreshedAt)} />
     {webError ? <Callout title="Web UI could not open" tone="warning"><Text>{webError}</Text></Callout> : null}
   </Stack>
 }
@@ -238,6 +299,15 @@ function DashboardTabs({ data }: { data: Dashboard }) {
         refreshing: read(refreshing), busy: read(skillBusy), preview: read(preview), feedback: read(skillFeedback),
         onPick: pick, onAction: control, onClose: () => set(preview, null)
       }} />
+    </Tab>
+    <Tab value="test" label="Test" icon="search">
+      <TestView probe={{
+        query: read(probeQuery), busy: read(probeBusy), error: read(probeError), result: read(probeResult),
+        onQuery: value => set(probeQuery, value), onRun: runProbe
+      }} />
+    </Tab>
+    <Tab value="worktrees" label="Worktrees" icon="branch">
+      <WorktreesView data={data} onSelect={inspectWorktree} />
     </Tab>
     <Tab value="health" label="Health" icon="gauge">
       <HealthView data={data} diagnostics={<DoctorDiagnostics />} />

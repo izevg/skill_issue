@@ -99,10 +99,17 @@ function latency(value) {
   return value == null ? '—' : `${displayNumber(value)} ms`;
 }
 
+function scopedSessions(state) {
+  return state.worktree
+    ? state.sessions.filter(session => session.worktree_path === state.worktree)
+    : state.sessions;
+}
+
 function metrics(state, client) {
   const { health, doctor } = state;
   const scorer = health.model_pin ?? 'Model pin unavailable';
   const issues = health.issue_count === 1 ? 'issue' : 'issues';
+  const sessions = scopedSessions(state);
   const strip = element('div', undefined, 'metrics');
   strip.append(
     metric('Scorer', element('p', `${scorer} · ${probeText(doctor, health)}`, 'scorer-detail'),
@@ -112,8 +119,8 @@ function metrics(state, client) {
       pill(`${displayNumber(health.issue_count)} ${issues}`, health.issue_count ? 'issue' : '')),
     metric('Latency', element('p', latency(health.p50_ms), 'metric-value metric-number'),
       element('p', `p50 · p95 ${latency(health.p95_ms)}`, 'metric-description metric-number')),
-    metric('Sessions', element('p', displayNumber(state.sessions.length), 'metric-value metric-number'),
-      element('p', 'Recorded sessions', 'metric-description')),
+    metric('Sessions', element('p', displayNumber(sessions.length), 'metric-value metric-number'),
+      element('p', state.worktree ? 'Sessions in worktree' : 'Recorded sessions', 'metric-description')),
   );
   return strip;
 }
@@ -198,12 +205,68 @@ function sessionActivity(session) {
 
 function activityContent(state, client) {
   if (state.session) return sessionActivity(state.session);
-  if (state.loading && !state.sessions.length) {
+  const sessions = scopedSessions(state);
+  if (state.loading && !sessions.length) {
     return emptyState('Loading sessions', 'Reading activity from the local session store.');
   }
-  return sessionPicker(state.sessions, client);
+  return sessionPicker(sessions, client);
+}
+
+function tierTone(tier) {
+  if (tier === 'required') return 'ready';
+  if (tier === 'optional') return 'issue';
+  return '';
+}
+
+function probeResults(probe) {
+  const meta = element('div', undefined, 'probe-meta');
+  meta.append(
+    pill(`Ranker: ${probe.ranker}`),
+    pill(`Mode: ${probe.method}`),
+    pill(`${displayNumber(probe.latency_ms)} ms`),
+  );
+  if (probe.degraded_reason) meta.append(pill(`Degraded: ${probe.degraded_reason}`, 'issue'));
+  const columns = [
+    ['Skill', 'skill_id'], ['Tier', row => pill(row.tier, tierTone(row.tier))],
+    ['Score', row => score(row.score_bps, 'Score', row.skill_id)], ['Description', 'description'],
+  ];
+  const body = probe.results?.length
+    ? table('Scoring probe results', columns, probe.results)
+    : emptyState('No matching skills', 'Try a prompt naming a task or domain from your indexed library.');
+  const box = element('div');
+  box.append(meta, body);
+  return box;
+}
+
+function routingProbe(state, client) {
+  const body = element('div', undefined, 'panel-body');
+  const form = element('form', undefined, 'probe-form');
+  const input = element('input');
+  input.type = 'search';
+  input.placeholder = 'Enter a prompt to test live SystemOne skill scoring…';
+  input.setAttribute('aria-label', 'Test prompt');
+  input.value = state.probeQuery ?? '';
+  input.dataset.focusKey = 'probe-input';
+  const submit = element('button', state.probing ? 'Scoring…' : 'Score prompt', 'primary');
+  submit.type = 'submit';
+  submit.disabled = !!state.probing;
+  submit.dataset.focusKey = 'probe-submit';
+  form.append(input, submit);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    client.testPrompt(input.value);
+  });
+  body.append(form);
+  if (state.probeError) body.append(element('p', state.probeError, 'muted'));
+  if (state.probeResult) body.append(probeResults(state.probeResult));
+  return panel('Test skill routing', body);
 }
 
 export function overview(state, client) {
-  return [metrics(state, client), panel('Session activity', activityContent(state, client)), liveEvents(state)];
+  return [
+    metrics(state, client),
+    routingProbe(state, client),
+    panel('Session activity', activityContent(state, client)),
+    liveEvents(state),
+  ];
 }

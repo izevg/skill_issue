@@ -1,11 +1,12 @@
 import { element, overview, sessionLabel } from '/dashboard.js';
-import { closePanel, connection, focusedControl, initTheme, notify, onPanelEscape, openPanel } from '/views/chrome.js';
+import { closePanel, connection, frames, initTheme, notify, onPanelEscape, openPanel, renderDetails } from '/views/chrome.js';
 import { library } from '/views/library.js';
-import { setup, worktrees } from '/views/operations.js';
+import { repairView, setup, worktrees } from '/views/operations.js';
 
 const bootstrap = new URLSearchParams(location.hash.slice(1)).get('bootstrap');
 if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 
+const worktreeSelector = document.querySelector('#worktree');
 const selector = document.querySelector('#session');
 const details = document.querySelector('#details');
 const dashboard = document.querySelector('#dashboard');
@@ -25,9 +26,11 @@ let bearer;
 let page = 'overview';
 let feed;
 let inspectionRequest;
-const state = { sessions: [], skills: [], health: {}, events: [], search: '', filter: 'all' };
+const state = {
+  sessions: [], skills: [], health: {}, events: [], search: '', filter: 'all', worktree: '', probeQuery: '',
+};
 const views = { overview, library, worktrees, setup };
-const client = { inspect, toggle, runDoctor, copy, openSession };
+const client = { inspect, toggle, runDoctor, copy, openSession, testPrompt };
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const pathPart = encodeURIComponent;
 
@@ -58,23 +61,18 @@ async function read(path, options) {
 }
 
 function show() {
-  const focusKey = details.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null;
-  const expanded = new Set([...details.querySelectorAll('details[open]')].map(item => item.dataset.disclosure));
-  const scroll = new Map([...details.querySelectorAll('[data-wide]')].map(frame =>
-    [frame.dataset.focusKey, frame.scrollLeft]));
-  details.replaceChildren(...views[page](state, client));
-  details.querySelectorAll('details[data-disclosure]').forEach(item => {
-    item.open = expanded.has(item.dataset.disclosure);
-  });
-  details.querySelectorAll('[data-wide]').forEach(frame => {
-    frame.scrollLeft = scroll.get(frame.dataset.focusKey) ?? 0;
-  });
-  focusedControl(details, focusKey)?.focus({ preventScroll: true });
+  renderDetails(details, views[page](state, client));
   state.newEvents = null;
 }
 
 function updateSelector(sessions, selected) {
-  const options = sessions.map(session => new Option(sessionLabel(session), session.session_pk));
+  const paths = [...new Set(sessions.map(session => session.worktree_path).filter(Boolean))].sort();
+  const wtOptions = paths.map(path => new Option(path.split('/').slice(-2).join('/') || path, path));
+  worktreeSelector.replaceChildren(new Option('All worktrees', ''), ...wtOptions);
+  if (state.worktree && !paths.includes(state.worktree)) state.worktree = '';
+  worktreeSelector.value = state.worktree;
+  const visible = state.worktree ? sessions.filter(item => item.worktree_path === state.worktree) : sessions;
+  const options = visible.map(session => new Option(sessionLabel(session), session.session_pk));
   selector.replaceChildren(new Option('Select a session', ''), ...options);
   selector.value = options.some(option => option.value === selected) ? selected : '';
 }
@@ -121,25 +119,6 @@ async function refresh(selected, signal) {
   updateSelector(state.sessions, session?.session_pk ?? '');
   show();
   return String(snapshot.snapshot_event_seq);
-}
-
-function frames(chunk) {
-  const parts = chunk.split('\n\n');
-  const rest = parts.pop();
-  return {
-    rest,
-    events: parts.flatMap(feedEntry),
-    resync: parts.some(frame => frame.startsWith('event: resync_required\n')),
-  };
-}
-
-function feedEntry(frame) {
-  const id = /^id: (\d+)$/m.exec(frame)?.[1];
-  if (!id) return [];
-  const type = /^event: (\w+)$/m.exec(frame)?.[1];
-  const body = /^data: (.+)$/m.exec(frame)?.[1];
-  const data = JSON.parse(body);
-  return [{ id, type, skill: data.skill_id, delivery: data.delivery_state }];
 }
 
 async function follow(selected, cursor, signal) {
@@ -205,22 +184,51 @@ function skillPath(skill) {
   return [skill.scope_root_id, skill.skill_id].map(pathPart).join('/');
 }
 
-function repairContent(plan) {
-  if (!plan.target) return [element('p', 'No repair needed.')];
-  const { target } = plan;
-  return [
-    element('p', `${target.scope_root_id} / ${target.skill_id} · ${target.canonical_path}`, 'code'),
-    element('p', `Plan ID ${plan.plan_id}`, 'code'),
-    element('p', `Pre-image ${plan.pre_image_sha256}`, 'code'),
-    element('p', `Post-image ${plan.post_image_sha256}`, 'code'),
-    inspectionText(plan.frontmatter_diff),
-  ];
-}
-
 function inspectionText(text) {
   const content = element('pre', text);
   content.tabIndex = 0;
   return content;
+}
+
+async function applyRepair(plan) {
+  if (!plan?.target) return;
+  try {
+    const accepted = await read('library/repair/apply', {
+      body: {
+        scope_root_id: plan.target.scope_root_id,
+        skill_id: plan.target.skill_id,
+        plan_id: plan.plan_id,
+        expect_sha256: plan.pre_image_sha256,
+        confirm_maintenance: true,
+      },
+    });
+    const op = await completed(accepted.operation_id);
+    if (op.status !== 'succeeded') throw new Error(op.result?.error?.message ?? 'Repair failed');
+    notify(`Repair applied (backup ${op.result?.backup_id ?? 'saved'})`);
+    clearInspection(true);
+    await refresh(selector.value, feed.signal);
+  } catch (error) {
+    notify(error.message);
+  }
+}
+
+async function testPrompt(rawQuery) {
+  const query = rawQuery.trim();
+  state.probeQuery = rawQuery;
+  if (!query || state.probing) return;
+  state.probing = true;
+  state.probeError = '';
+  show();
+  try {
+    state.probeResult = await read('skills/lookup', {
+      body: { query, project_key: state.session?.project_key, offline: false, limit: 8 },
+    });
+  } catch (error) {
+    state.probeError = error.message;
+  } finally {
+    state.probing = false;
+    show();
+  }
 }
 
 async function inspect(kind, skill, trigger) {
@@ -237,10 +245,13 @@ async function inspect(kind, skill, trigger) {
         signal, body: { scope_root_id: skill.scope_root_id, skill_id: skill.skill_id },
       });
       signal.throwIfAborted();
-      openPanel('Repair plan', repairContent(plan), trigger, clearInspection);
+      openPanel('Repair plan', repairView(plan, applyRepair), trigger, clearInspection);
     }
   } catch (error) {
-    if (!signal.aborted) notify(error.message);
+    if (!signal.aborted) {
+      openPanel('Inspection unavailable', [element('p', error.message)], trigger, clearInspection);
+      notify(error.message);
+    }
   }
 }
 
@@ -381,6 +392,16 @@ for (const filter of filters) {
 }
 search.addEventListener('input', () => {
   state.search = search.value;
+  show();
+});
+worktreeSelector.addEventListener('change', () => {
+  state.worktree = worktreeSelector.value;
+  if (state.session && state.worktree && state.session.worktree_path !== state.worktree) {
+    selector.value = '';
+    subscribe();
+    return;
+  }
+  updateSelector(state.sessions, selector.value);
   show();
 });
 selector.addEventListener('change', subscribe);

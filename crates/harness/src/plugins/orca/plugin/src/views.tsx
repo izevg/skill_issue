@@ -1,8 +1,9 @@
 import {
   Badge, Button, Callout, Card, Code, CodeView, Collapsible, EmptyState, Grid, Heading, IconButton,
-  Input, Progress, Row, Select, Separator, Spinner, Stack, Text, type OrcaNode, type Press, type Tone
+  Input, List, ListItem, Progress, Row, Select, Separator, Spinner, Stack, Text,
+  type OrcaNode, type Press, type Tone
 } from 'orca'
-import type { Control, Dashboard, Session, Skill } from './protocol'
+import type { Control, Dashboard, LookupHit, LookupResult, Session, Skill } from './protocol'
 
 export type Feedback = { text: string; error: boolean }
 export type Preview = { id: string; content: string }
@@ -277,5 +278,82 @@ export function SettingsView({ form }: { form: SettingsForm }) {
   return <Stack gap="md">
     <SetupCard form={form} />
     <SettingsCard form={form} />
+  </Stack>
+}
+
+export function WorktreesView({ data, onSelect }: { data: Dashboard; onSelect: (workspaceId: string) => Promise<void> }) {
+  const items = data.worktreeItems ?? []
+  if (items.length === 0) {
+    return <EmptyState icon="branch" title="No worktrees reported"
+      description="Sibling worktrees in the focused project appear here for one-click inspection." />
+  }
+  return <Stack gap="sm">
+    <List label="Project worktrees">
+      {items.map(item => {
+        const count = `${item.sessionCount} ${item.sessionCount === 1 ? 'session' : 'sessions'}`
+        const detail = item.focused ? `${count} · Focused` : count
+        return <ListItem key={item.id} title={item.name} description={detail} icon="branch"
+          current={item.id === data.workspaceId} onPress={() => onSelect(item.id)} />
+      })}
+    </List>
+  </Stack>
+}
+
+type ProbeState = {
+  query: string
+  busy: boolean
+  error: string
+  result: LookupResult | null
+  onQuery: (value: string) => void
+  onRun: () => Promise<void>
+}
+
+function tierTone(tier: string | null): Tone {
+  if (tier === 'required') return 'success'
+  if (tier === 'recommended') return 'accent'
+  return 'neutral'
+}
+
+function LookupHitCard({ hit }: { hit: LookupHit }) {
+  const pct = hit.probability === null ? null : Math.max(0, Math.min(100, Math.round(hit.probability / 100)))
+  return <Card>
+    <Stack gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Heading level={3}>{hit.id}</Heading>
+        {hit.tier && <Badge tone={tierTone(hit.tier)}>{hit.tier}</Badge>}
+      </Row>
+      {pct !== null && <Progress label={`Score ${pct}%`} value={pct} />}
+      {hit.description ? <Text size="sm" muted>{hit.description}</Text> : null}
+    </Stack>
+  </Card>
+}
+
+function LookupSummary({ result }: { result: LookupResult }) {
+  return <Stack gap="sm">
+    <Row gap="xs" wrap>
+      <Badge tone="accent">{result.ranker}</Badge>
+      <Badge tone="neutral">{result.mode}</Badge>
+      {result.latencyMs !== null && <Badge tone="neutral">{`${result.latencyMs} ms`}</Badge>}
+    </Row>
+    {result.hits.length === 0
+      ? <EmptyState icon="search" title="No skills matched"
+          description="Try naming the domain, language, or task to test live routing quality." />
+      : result.hits.map(hit => <LookupHitCard key={`${hit.root}/${hit.id}`} hit={hit} />)}
+  </Stack>
+}
+
+export function TestView({ probe }: { probe: ProbeState }) {
+  const disabled = probe.busy || !probe.query.trim()
+  return <Stack gap="md">
+    <Card title="Test skill routing" description="Score a prompt against the live SystemOne scorer and local skill index.">
+      <Stack gap="sm">
+        <Input label="Prompt" placeholder="e.g. smooth CSS transitions and animated SVG icons"
+          value={probe.query} disabled={probe.busy} onChange={probe.onQuery} onSubmit={() => probe.onRun()} />
+        <Button icon="search" disabled={disabled} onPress={probe.onRun}>Score prompt</Button>
+        {probe.busy && <Spinner label="Scoring prompt…" />}
+        {probe.error ? <Callout tone="warning" title="Routing test failed"><Text>{probe.error}</Text></Callout> : null}
+      </Stack>
+    </Card>
+    {probe.result && <LookupSummary result={probe.result} />}
   </Stack>
 }

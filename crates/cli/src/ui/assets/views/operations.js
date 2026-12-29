@@ -2,19 +2,41 @@ import { action, doctorControl, element, emptyState, panel, pill, probeText, tab
 
 function worktreeEntry(session, client) {
   const entry = element('div', undefined, 'worktree-entry');
-  entry.append(element('span', session.worktree_path ?? '—', 'code'),
+  entry.append(element('span', session.worktree_path ?? '-', 'code'),
     action('Inspect session', () => client.openSession(session.session_pk),
       false, `worktree:${session.session_pk}`));
   return entry;
 }
 
+export function repairView(plan, onApply) {
+  if (!plan.target) {
+    return [element('p', 'No automatic frontmatter repair is needed for this skill. Review warnings in the Library list.')];
+  }
+  const { target } = plan;
+  const diff = element('pre', plan.frontmatter_diff);
+  diff.tabIndex = 0;
+  const applyButton = action('Apply repair (creates backup)', () => onApply(plan), false, 'apply-repair');
+  applyButton.classList.add('primary');
+  return [
+    element('p', `${target.scope_root_id} / ${target.skill_id} · ${target.canonical_path}`, 'code'),
+    element('p', `Plan ID ${plan.plan_id}`, 'code'),
+    element('p', `Pre-image ${plan.pre_image_sha256}`, 'code'),
+    element('p', `Post-image ${plan.post_image_sha256}`, 'code'),
+    diff,
+    applyButton,
+  ];
+}
+
 export function worktrees(state, client) {
+  const scoped = state.worktree
+    ? state.sessions.filter(session => session.worktree_path === state.worktree)
+    : state.sessions;
   const columns = [
     ['Worktree', session => worktreeEntry(session, client)], ['Harness', 'harness_id'], ['Session', 'host_session_id'],
-    ['Child', 'child_id_opt'], ['Phase', session => pill(session.active_phase ?? '—')],
-    ['Generation', session => pill(session.context_generation ?? '—')],
+    ['Child', 'child_id_opt'], ['Phase', session => pill(session.active_phase ?? '-')],
+    ['Generation', session => pill(session.context_generation ?? '-')],
   ];
-  const content = state.sessions.length ? table('Worktree sessions', columns, state.sessions) :
+  const content = scoped.length ? table('Worktree sessions', columns, scoped) :
     emptyState('No worktree sessions', 'Sessions appear here when a configured harness records activity.');
   const area = panel('Worktree sessions', content);
   area.classList.add('worktree-panel');

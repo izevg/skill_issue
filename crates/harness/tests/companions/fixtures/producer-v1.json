@@ -381,6 +381,7 @@
           ],
           "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
           "resource_count": 0,
+          "repairable": false,
           "validation_issues": []
         }
       ],

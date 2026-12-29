@@ -67,7 +67,7 @@ export function closePanel(restoreFocus = false) {
 }
 
 export function openPanel(title, children, trigger, close) {
-  returnFocusKey = trigger.dataset.focusKey;
+  returnFocusKey = trigger?.dataset?.focusKey;
   const header = element('div', undefined, 'panel-header');
   const dismiss = action('Close', () => close(true));
   header.append(element('h3', title), dismiss);
@@ -75,7 +75,9 @@ export function openPanel(title, children, trigger, close) {
   body.append(...children);
   inspection.replaceChildren(header, body);
   inspection.hidden = false;
-  dismiss.focus();
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  inspection.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
+  dismiss.focus({ preventScroll: true });
 }
 
 export function onPanelEscape(close) {
@@ -84,4 +86,38 @@ export function onPanelEscape(close) {
     event.preventDefault();
     close(true);
   });
+}
+
+export function renderDetails(container, nodes) {
+  const focusKey = container.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null;
+  const expanded = new Set([...container.querySelectorAll('details[open]')].map(item => item.dataset.disclosure));
+  const scroll = new Map([...container.querySelectorAll('[data-wide]')].map(frame =>
+    [frame.dataset.focusKey, frame.scrollLeft]));
+  container.replaceChildren(...nodes);
+  container.querySelectorAll('details[data-disclosure]').forEach(item => {
+    item.open = expanded.has(item.dataset.disclosure);
+  });
+  container.querySelectorAll('[data-wide]').forEach(frame => {
+    frame.scrollLeft = scroll.get(frame.dataset.focusKey) ?? 0;
+  });
+  focusedControl(container, focusKey)?.focus({ preventScroll: true });
+}
+
+function feedEntry(frame) {
+  const id = /^id: (\d+)$/m.exec(frame)?.[1];
+  if (!id) return [];
+  const type = /^event: (\w+)$/m.exec(frame)?.[1];
+  const body = /^data: (.+)$/m.exec(frame)?.[1];
+  const data = JSON.parse(body);
+  return [{ id, type, skill: data.skill_id, delivery: data.delivery_state }];
+}
+
+export function frames(chunk) {
+  const parts = chunk.split('\n\n');
+  const rest = parts.pop();
+  return {
+    rest,
+    events: parts.flatMap(feedEntry),
+    resync: parts.some(frame => frame.startsWith('event: resync_required\n')),
+  };
 }

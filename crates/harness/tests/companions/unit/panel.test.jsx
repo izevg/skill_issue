@@ -179,3 +179,34 @@ test('Orca tabs show structured details and a dismissible read-only skill previe
   expect(executable).toBe('skill-issue');
   expect(screen.getByRole('tabpanel', { name: 'Sessions' })).toBeTruthy();
 });
+
+test('Orca switches to a sibling worktree, returns to focused, and scores a live prompt', async () => {
+  const worktreeItems = [
+    { id: 'workspace', name: 'Main', path: '/fixture/main', sessionCount: 0, focused: true },
+    { id: 'sibling', name: 'Feature', path: '/fixture/feature', sessionCount: 1, focused: false },
+  ];
+  const lookup = vi.fn().mockResolvedValue({
+    query: 'animate svg icon', ranker: 'systemone', mode: 'live', latencyMs: 38,
+    hits: [{ root: 'global', id: 'motion-router', description: 'Motion guidance', probability: 9200, tier: 'required', ranker: 'systemone' }],
+  });
+  const user = await mountPanel({
+    'skill-issue.dashboard': input => input?.workspaceId === 'sibling'
+      ? sampleDashboard([], { workspaceId: 'sibling', focusedWorkspaceId: 'workspace', name: 'Feature', worktreeItems })
+      : sampleDashboard([], { workspaceId: 'workspace', focusedWorkspaceId: 'workspace', name: 'Main', worktreeItems }),
+    'skill-issue.lookup': lookup,
+  });
+
+  await user.click(screen.getByRole('tab', { name: 'Worktrees' }));
+  await user.click(screen.getByRole('button', { name: /Feature/ }));
+  const backButton = screen.getByRole('button', { name: 'Back to focused' });
+  await user.click(backButton);
+  const backAfterReturn = screen.queryByRole('button', { name: 'Back to focused' });
+  await user.click(screen.getByRole('tab', { name: 'Test' }));
+  await user.type(screen.getByRole('textbox', { name: 'Prompt' }), 'animate svg icon');
+  await user.click(screen.getByRole('button', { name: 'Score prompt' }));
+
+  expect(backAfterReturn).toBeNull();
+  expect(lookup).toHaveBeenCalledWith({ workspaceId: 'workspace', query: 'animate svg icon' });
+  expect(screen.getByText('motion-router')).toBeTruthy();
+  expect(screen.getByText('38 ms')).toBeTruthy();
+});
