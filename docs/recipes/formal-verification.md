@@ -151,9 +151,9 @@ uv run --with z3-solver python formal/z3/verify.py
 2. **Z3py proof modules (`formal/z3/py/*.py` and `formal/z3/governor/*.py`):** `verify.py`
    compares the exact obligation ID set and each declared and solver-returned verdict (`unsat` for
    theorems, `sat` for negative-control mutations `NEG-*` and positive witnesses `WIT-*`) against
-   `manifest.json`. For every `sat` result, the solver prints a concrete witness assignment
-   (`format_witness`, up to 6 sorted model declarations) to stdout without asserting exact model
-   values against `manifest.json`.
+   `manifest.json`. For every `sat` result, `verify.py` uses `format_witness` to format the
+   returned model (up to 6 sorted model declarations) and prints the witness to stdout without
+   asserting exact model values against `manifest.json`.
 
 Investigate any unexpected `sat` theorem result or `unsat` negative control as a proof defect.
 (`.github/scripts/verify-formal.sh` probes candidate Python interpreters via `python -c "import sys"`
