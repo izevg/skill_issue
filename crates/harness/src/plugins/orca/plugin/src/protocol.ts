@@ -283,7 +283,7 @@ function parseLookupHit(value: unknown): LookupHit {
     root: scopeSegment(root),
     id: segment(id),
     description: nonempty(data.description) ?? '',
-    probability: integer(data.probability_bps),
+    probability: integer(data.score_bps ?? data.probability_bps),
     tier: nonempty(data.tier),
     ranker: nonempty(data.ranker)
   }
@@ -293,7 +293,7 @@ export function parseLookup(data: Record<string, unknown>, query: string): Looku
   return {
     query,
     ranker: label(data.ranker),
-    mode: label(data.mode),
+    mode: label(data.method ?? data.mode),
     latencyMs: latency(data.latency_ms),
     hits: arrayField(data, 'results').map(parseLookupHit)
   }

@@ -56,7 +56,6 @@ test('The connected panel renders every native tab and opens read-only actions',
   const preview = rendered.find({ type: 'CodeView', label: 'Preview: inspect-worktree' })
   await rendered.press({ type: 'IconButton', label: 'Close' })
   await rendered.press({ type: 'Button', text: 'Web UI' })
-  await rendered.select(tabs, 'test')
   await rendered.type({ type: 'Input', label: 'Prompt' }, 'svg transitions')
   await rendered.press({ type: 'Button', text: 'Score prompt' })
   const lookupHit = rendered.find({ type: 'Progress', label: 'Score 96%' })

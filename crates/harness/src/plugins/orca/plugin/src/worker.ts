@@ -201,7 +201,7 @@ function workspaceRoutes(orca: OrcaWorkerApi) {
     const { api, uiUrl } = await attachApi()
     try {
       const handoff = await api('/api/v1/auth/browser-handoff', {})
-      const candidate = handoff.bootstrap_url
+      const candidate = handoff.url
       if (typeof candidate === 'string' && candidate.startsWith(`${uiUrl}/#bootstrap=`)) return candidate
     } catch {
       return uiUrl

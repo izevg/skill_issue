@@ -292,19 +292,20 @@ function RefreshStatus({ at }: { at: number | null }) {
 }
 
 function DashboardTabs({ data }: { data: Dashboard }) {
+  const probe = {
+    query: read(probeQuery), busy: read(probeBusy), error: read(probeError), result: read(probeResult),
+    onQuery: (value: string) => set(probeQuery, value), onRun: runProbe
+  }
   return <Tabs label="Dashboard views" value={read(tab)} onChange={value => set(tab, value)}>
     <Tab value="sessions" label="Sessions" icon="layers">
-      <SessionsView view={{
-        data, selected: selectedSession(data.sessions, read(selection)), skills: read(skills), loading: read(sessionLoading),
-        refreshing: read(refreshing), busy: read(skillBusy), preview: read(preview), feedback: read(skillFeedback),
-        onPick: pick, onAction: control, onClose: () => set(preview, null)
-      }} />
-    </Tab>
-    <Tab value="test" label="Test" icon="search">
-      <TestView probe={{
-        query: read(probeQuery), busy: read(probeBusy), error: read(probeError), result: read(probeResult),
-        onQuery: value => set(probeQuery, value), onRun: runProbe
-      }} />
+      <Stack gap="md">
+        <SessionsView view={{
+          data, selected: selectedSession(data.sessions, read(selection)), skills: read(skills), loading: read(sessionLoading),
+          refreshing: read(refreshing), busy: read(skillBusy), preview: read(preview), feedback: read(skillFeedback),
+          onPick: pick, onAction: control, onClose: () => set(preview, null)
+        }} />
+        <TestView probe={probe} />
+      </Stack>
     </Tab>
     <Tab value="worktrees" label="Worktrees" icon="branch">
       <WorktreesView data={data} onSelect={inspectWorktree} />

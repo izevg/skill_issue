@@ -219,15 +219,15 @@ test('Orca worker mints a browser handoff URL and scores a live prompt via the U
   server.use(
     http.post(`${address}/api/v1/auth/browser-handoff`, ({ request }) => {
       expect(request.headers.get('authorization')).toBe('Bearer ' + token);
-      return HttpResponse.json({ schema_version: '1', bootstrap_url: handoffUrl, expires_at_ms: 999999 });
+      return HttpResponse.json({ schema_version: '1', url: handoffUrl });
     }),
     http.post(`${address}/api/v1/skills/lookup`, async ({ request }) => {
       const body = await request.json();
       expect(body).toEqual({ query: 'svg animation', project_key: worktree, offline: false, limit: 8 });
       return HttpResponse.json({
-        schema_version: '1', ranker: 'systemone', mode: 'live', latency_ms: 25,
+        schema_version: '1', ranker: 'systemone', method: 'live', latency_ms: 25,
         results: [{ scope_root_id: 'global', skill_id: 'motion-router', description: 'Motion',
-          probability_bps: 9100, tier: 'required', ranker: 'systemone' }],
+          score_bps: 9100, tier: 'required' }],
       });
     }),
   );
@@ -239,6 +239,6 @@ test('Orca worker mints a browser handoff URL and scores a live prompt via the U
   expect(result).toEqual({
     query: 'svg animation', ranker: 'systemone', mode: 'live', latencyMs: 25,
     hits: [{ root: 'global', id: 'motion-router', description: 'Motion',
-      probability: 9100, tier: 'required', ranker: 'systemone' }],
+      probability: 9100, tier: 'required', ranker: null }],
   });
 });

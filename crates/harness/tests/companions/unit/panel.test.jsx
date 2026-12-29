@@ -201,7 +201,6 @@ test('Orca switches to a sibling worktree, returns to focused, and scores a live
   const backButton = screen.getByRole('button', { name: 'Back to focused' });
   await user.click(backButton);
   const backAfterReturn = screen.queryByRole('button', { name: 'Back to focused' });
-  await user.click(screen.getByRole('tab', { name: 'Test' }));
   await user.type(screen.getByRole('textbox', { name: 'Prompt' }), 'animate svg icon');
   await user.click(screen.getByRole('button', { name: 'Score prompt' }));
 
