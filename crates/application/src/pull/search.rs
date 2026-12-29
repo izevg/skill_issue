@@ -331,7 +331,7 @@ pub fn search_skills(
         &req.project_root,
         deps.clock.now_ms(),
     )?;
-    let (_, endpoint) = validate_startup_config(deps.config, req.offline)?;
+    let (_, endpoint) = validate_startup_config(deps.config)?;
     let project = snapshot.as_ref().map_or(req.project_root.as_str(), |snap| {
         snap.session.scope.project_root.as_str()
     });
@@ -345,9 +345,9 @@ pub fn search_skills(
         None => deps.store.list_eligible_skills_with_revision(project)?,
     };
     let eligible = filter_eligible(snapshot.as_ref(), req, visible);
-    let Some(endpoint) = endpoint.filter(|_| !req.offline && cfg.scorer_enabled) else {
+    if req.offline || !cfg.scorer_enabled {
         return lexical_fallback(deps, snapshot.as_ref(), req, &eligible, "scorer_disabled");
-    };
+    }
     execute_semantic_search(
         deps,
         SemanticSearchInput {

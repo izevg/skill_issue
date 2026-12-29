@@ -71,7 +71,7 @@ Key design rules:
 - **Scoped catalog identity:** Global `~/.agents` and project `.agents` skills with the same `skill_id` coexist safely without colliding on `UNIQUE(skill_id)`. Every skill row is keyed by `(scope_root_id, skill_id)`.
 - **Ordinary stored-content FTS5 table + transactional sync triggers:** `skills_fts` stores indexed text directly (NOT external/contentless) and stays synchronized inside the exact same transaction as `skills` inserts/updates/deletes via triggers.
 - **Harness-namespaced session identity:** `sessions` uses an opaque internal `session_pk` computed as `sha256(harness_id || 0x00 || typed_host_identity)` backed by `UNIQUE(harness_id, host_session_id)` — bare host session IDs are never used as primary keys.
-- **Zero durable prompt retention:** `sessions.last_admitted_batch_key` stores only the irreversible versioned batch key digest (never raw prompt text or candidate bodies).
+- **Zero durable prompt retention:** `sessions.last_admitted_batch_key` stores only the irreversible versioned batch key digest, and `sessions.semantic_anchor_json` stores only versioned per-scope hashed topic token digests (never raw prompt text, literal tokens, or candidate bodies). Post-migration `VACUUM` and verified `PRAGMA wal_checkpoint(TRUNCATE)` track completion via `catalog_meta.pending_cleanup`.
 - **Atomic UI event cursor:** `state_events` assigns a strictly monotonic integer `event_seq` committed in the same transaction as every state change.
 
 ```sql
@@ -91,7 +91,8 @@ CREATE UNIQUE INDEX idx_only_global_root ON skill_roots(scope_kind)
 
 CREATE TABLE catalog_meta (
     singleton           INTEGER PRIMARY KEY CHECK (singleton = 1),
-    revision            INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
+    revision            INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    pending_cleanup     INTEGER NOT NULL DEFAULT 0 CHECK (pending_cleanup IN (0, 1))
 );
 INSERT INTO catalog_meta(singleton) VALUES (1);
 
@@ -406,20 +407,16 @@ CREATE TABLE native_origins (
     PRIMARY KEY(session_pk, generation, tool_id)
 );
 
-CREATE TABLE touch_history (
-    touch_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_pk TEXT NOT NULL REFERENCES sessions(session_pk) ON DELETE CASCADE,
-    event_json TEXT NOT NULL
-);
-
-CREATE INDEX idx_touch_history_session ON touch_history(session_pk, touch_seq);
-
 CREATE TABLE permit_clock (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    next_id INTEGER NOT NULL,
-    last_clock_ms INTEGER NOT NULL
+    next_id INTEGER NOT NULL
 );
-INSERT INTO permit_clock VALUES (1, 1, 0);
+INSERT INTO permit_clock VALUES (1, 1);
+
+CREATE TABLE endpoint_clocks (
+    endpoint_key TEXT PRIMARY KEY,
+    last_clock_ms INTEGER NOT NULL CHECK (last_clock_ms >= 0)
+);
 ```
 
 ### Deterministic Per-Project Shadowing Resolution

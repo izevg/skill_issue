@@ -14,13 +14,14 @@ use skill_issue_domain::{
     identity::host_turn_key,
     session::{
         CommittedTurnDecision, ScoredTurn, ScoredTurnOutcome, SessionRef, SessionRegistry,
-        TransitionOutcome,
+        SkippedTurn, TransitionOutcome,
     },
 };
 
-use super::{event, live, pk, rows, sql_error, state, topic};
+use super::{event, live, pk, rows, snapshot_from_registry, sql_error, state, topic};
+pub(in crate::sqlite_store) use reap::fence_legacy_owners_v4;
 pub(super) use reap::reap_expired_owners;
-use reap::reservation_conflicts;
+use reap::{insert_reservation, reservation_conflicts};
 
 fn resolve_host_key(req: &ReservePromptRequest) -> Option<Option<String>> {
     if req.owner_token.is_empty() || req.prompt_id.is_empty() {
@@ -30,6 +31,30 @@ fn resolve_host_key(req: &ReservePromptRequest) -> Option<Option<String>> {
         Some(raw) => host_turn_key(raw).map(Some),
         None => Some(None),
     }
+}
+
+fn commit_reservation_snapshot(
+    db: &Connection,
+    reg: &SessionRegistry,
+    req: &ReservePromptRequest,
+    seq: u64,
+    turn_key: &str,
+    now_ms: i64,
+) -> Result<PromptReservationOutcome, ApplicationError> {
+    let id = pk(&req.session.key);
+    let revision = reg.catalog.revision;
+    insert_reservation(db, &id, req, seq, revision, turn_key)?;
+    persist_session(db, reg, &req.session, now_ms)?;
+    let now_u64 = u64::try_from(now_ms).unwrap_or(0);
+    let snapshot = snapshot_from_registry(db, reg, &req.session, now_u64)?.ok_or_else(|| {
+        ApplicationError::StoreCorrupt("Missing reserved session snapshot".into())
+    })?;
+    Ok(PromptReservationOutcome::Reserved {
+        turn_seq: seq,
+        owner_token: req.owner_token.clone(),
+        catalog_revision: revision,
+        snapshot: Box::new(snapshot),
+    })
 }
 
 pub(in crate::sqlite_store) fn reserve(
@@ -55,32 +80,8 @@ pub(in crate::sqlite_store) fn reserve(
     ) else {
         return Ok(PromptReservationOutcome::Duplicate);
     };
-    let revision = reg.catalog.revision;
     let turn_key = host_key.unwrap_or_else(|| format!("syn:{seq}:{}", req.request_digest));
-    db.execute(
-        "INSERT INTO turn_reservations (session_pk, context_generation, turn_key, turn_seq,
-        prompt_event_id, event_ts_ms, request_sha256, scorer_owner, owner_expires_ms,
-        substantive, reset_pending, catalog_revision) VALUES
-        (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10)",
-        params![
-            id,
-            req.session.generation,
-            turn_key,
-            seq,
-            req.prompt_id,
-            req.event_ts_ms,
-            req.request_digest,
-            req.substantive,
-            req.reset_pending,
-            revision
-        ],
-    )
-    .map_err(sql_error)?;
-    persist_session(db, &reg, &req.session, now_ms).map(|_| PromptReservationOutcome::Reserved {
-        turn_seq: seq,
-        owner_token: req.owner_token.clone(),
-        catalog_revision: revision,
-    })
+    commit_reservation_snapshot(db, &reg, req, seq, &turn_key, now_ms)
 }
 
 pub(in crate::sqlite_store) fn claim_owner(
@@ -122,7 +123,7 @@ pub(in crate::sqlite_store) fn claim_owner(
     let expires_ms = now_ms.saturating_add(lease);
     db.execute(
         "UPDATE turn_reservations
-         SET scorer_owner = ?5, owner_expires_ms = ?6
+         SET scorer_owner = ?5, owner_expires_ms = ?6, reset_pending = ?7
          WHERE session_pk = ?1 AND context_generation = ?2 AND turn_seq = ?3
            AND prompt_event_id = ?4 AND finalized = 0 AND scorer_owner IS NULL",
         params![
@@ -131,7 +132,8 @@ pub(in crate::sqlite_store) fn claim_owner(
             req.turn_seq,
             req.prompt_id,
             req.owner_token,
-            expires_ms
+            expires_ms,
+            req.reset_pending
         ],
     )
     .map_err(sql_error)?;
@@ -203,7 +205,7 @@ impl Owner<'_> {
                   AND prompt_event_id = ?4 AND event_ts_ms = ?5 AND finalized = 0
                   AND ((?6 IS NULL AND scorer_owner IS NULL)
                     OR (?6 IS NOT NULL AND scorer_owner = ?6
-                        AND (owner_expires_ms IS NULL OR owner_expires_ms >= ?7)))
+                        AND owner_expires_ms IS NOT NULL AND owner_expires_ms >= ?7))
             )",
             params![
                 pk(&self.session.key),
@@ -278,12 +280,16 @@ fn apply_skip(
     commit: &SkippedTurnCommit,
     now_ms: i64,
 ) -> Result<FenceResult<()>, ApplicationError> {
+    let topic_reset = commit.invalidate_anchor && commit.reset_pending;
     let outcome = reg.apply_turn_skipped(
         &commit.session,
-        &commit.prompt_id,
-        commit.turn_seq,
-        commit.event_ts_ms,
-        now_ms,
+        SkippedTurn {
+            prompt_id: &commit.prompt_id,
+            turn_seq: commit.turn_seq,
+            topic_reset,
+            event_ts_ms: commit.event_ts_ms,
+            now_ms,
+        },
     );
     if outcome != TransitionOutcome::Applied {
         return Ok(FenceResult::StaleFence);
@@ -298,7 +304,10 @@ fn apply_skip(
             ..Default::default()
         },
     )?;
-    persist_session(db, reg, &commit.session, now_ms)?;
+    let session = persist_session(db, reg, &commit.session, now_ms)?;
+    if topic_reset {
+        state::save_bindings(db, session, u64::try_from(now_ms).unwrap_or(0))?;
+    }
     verdict::skipped(db, commit)?;
     event(db, &commit.session, "turn_committed", now_ms)?;
     Ok(FenceResult::Accepted(()))
@@ -331,6 +340,7 @@ pub(in crate::sqlite_store) fn score(
         used_strong_mask: commit.used_strong_mask,
         used_weak_mask: commit.used_weak_mask,
         topic_reset: commit.topic_reset,
+        goal_change: commit.goal_change,
         consume_focus: commit.consume_focus,
         event_ts_ms: commit.event_ts_ms,
         now_ms,

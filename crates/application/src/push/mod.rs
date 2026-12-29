@@ -88,7 +88,7 @@ pub enum PushOutcome {
 }
 
 pub(super) struct TurnEnv {
-    pub endpoint: Option<SystemOneEndpointConfig>,
+    pub endpoint: SystemOneEndpointConfig,
     pub cfg: GlobalConfig,
     pub privacy: EndpointPrivacyPolicy,
     pub snapshot: SessionSnapshot,
@@ -96,7 +96,7 @@ pub(super) struct TurnEnv {
     pub owner_token: String,
     pub catalog_rev: u64,
     pub reset_topic: bool,
-    pub topic_terms: Vec<String>,
+    pub topic_hashes: Vec<String>,
 }
 
 pub(super) struct PreparedTurn {
@@ -128,10 +128,15 @@ pub(super) fn skip_ctx(
     }
 }
 
-fn topic_terms(req: &PromptRequest, privacy: &EndpointPrivacyPolicy) -> Vec<String> {
+fn topic_hashes(
+    req: &PromptRequest,
+    privacy: &EndpointPrivacyPolicy,
+    cache: &dyn crate::ports::ScorerCachePort,
+) -> Vec<String> {
     use skill_issue_domain::retrieval::{redact_secrets, tokenize_query};
     use std::collections::BTreeMap;
 
+    let scope = req.session.canonical_bound_scope_key();
     let secrets: Vec<_> = privacy.extra_secrets.iter().map(String::as_str).collect();
     let dialogue = req
         .dialogue_turns
@@ -149,7 +154,7 @@ fn topic_terms(req: &PromptRequest, privacy: &EndpointPrivacyPolicy) -> Vec<Stri
     ranked
         .into_iter()
         .take(32)
-        .map(|(token, _)| token)
+        .map(|(token, _)| cache.hash_topic_token(&scope, &token))
         .collect()
 }
 
@@ -161,7 +166,7 @@ pub(super) fn goal_change(req: &PromptRequest) -> bool {
             .any(|cue| text.starts_with(cue))
 }
 
-fn should_reset_topic(snapshot: &SessionSnapshot, req: &PromptRequest, terms: &[String]) -> bool {
+fn should_reset_topic(snapshot: &SessionSnapshot, req: &PromptRequest, hashes: &[String]) -> bool {
     use skill_issue_domain::retrieval::topic_drift_bps;
 
     if snapshot.reset_pending || goal_change(req) {
@@ -170,12 +175,12 @@ fn should_reset_topic(snapshot: &SessionSnapshot, req: &PromptRequest, terms: &[
     if skill_issue_domain::governor::is_stable_ack(&req.prompt) {
         return false;
     }
-    let current = terms.iter().cloned().collect();
+    let current = hashes.iter().cloned().collect();
     let previous = snapshot
         .anchor
         .as_ref()
         .filter(|anchor| anchor.generation == req.session.generation)
-        .map(|anchor| anchor.topic_terms.iter().cloned().collect());
+        .map(|anchor| anchor.topic_hashes.iter().cloned().collect());
     topic_drift_bps(&current, previous.as_ref()) >= 7_000
 }
 
@@ -183,25 +188,16 @@ pub(super) fn load_and_reserve(
     deps: &PushDeps<'_>,
     req: &PromptRequest,
 ) -> Result<(TurnEnv, u64), PushOutcome> {
-    let (_, endpoint) = crate::scoring::validate_startup_config(deps.config, false)
+    let (_, endpoint) = crate::scoring::validate_startup_config(deps.config)
         .map_err(|e| degraded("config_invalid", e.to_string()))?;
     let cfg = crate::scoring::load_scoped_config(deps.config, &req.session.scope.project_root)
         .map_err(|e| degraded("config_invalid", e.to_string()))?;
-    let privacy = match endpoint.as_ref() {
-        Some(ep) => deps
-            .config
-            .load_endpoint_privacy(ep.canonical_identity())
-            .map_err(|e| degraded("config_invalid", e.to_string()))?,
-        None => cfg.privacy.clone(),
-    };
+    let privacy = deps
+        .config
+        .load_endpoint_privacy(endpoint.canonical_identity())
+        .map_err(|e| degraded("config_invalid", e.to_string()))?;
     let now_ms = deps.clock.now_ms();
-    let snapshot = deps
-        .store
-        .load_session_snapshot(&req.session, now_ms)
-        .map_err(|e| degraded("store_unavailable", e.to_string()))?
-        .ok_or(PushOutcome::Skipped(SkipReason::Duplicate))?;
-    let topic_terms = topic_terms(req, &privacy);
-    let reset_topic = should_reset_topic(&snapshot, req, &topic_terms);
+    let topic_hashes = topic_hashes(req, &privacy, deps.cache);
     let owner_token = format!(
         "push-{}-{}-{}",
         req.session.generation, req.prompt_id, now_ms
@@ -216,15 +212,16 @@ pub(super) fn load_and_reserve(
             event_ts_ms: req.event_ts_ms,
             owner_token: owner_token.clone(),
             substantive: prompt::substantive(req),
-            reset_pending: reset_topic,
+            reset_pending: goal_change(req),
         })
         .map_err(|e| degraded("store_unavailable", e.to_string()))?;
-    let (turn_seq, catalog_rev) = match reserved {
+    let (turn_seq, catalog_rev, snapshot) = match reserved {
         crate::ports::PromptReservationOutcome::Reserved {
             turn_seq,
             catalog_revision,
+            snapshot,
             ..
-        } => (turn_seq, catalog_revision),
+        } => (turn_seq, catalog_revision, *snapshot),
         crate::ports::PromptReservationOutcome::Duplicate => {
             return Err(PushOutcome::Skipped(SkipReason::Duplicate));
         }
@@ -232,6 +229,7 @@ pub(super) fn load_and_reserve(
             return Err(PushOutcome::Skipped(SkipReason::InFlight));
         }
     };
+    let reset_topic = should_reset_topic(&snapshot, req, &topic_hashes);
     Ok((
         TurnEnv {
             endpoint,
@@ -242,7 +240,7 @@ pub(super) fn load_and_reserve(
             owner_token,
             catalog_rev,
             reset_topic,
-            topic_terms,
+            topic_hashes,
         },
         now_ms,
     ))
@@ -272,27 +270,20 @@ pub(super) fn build_candidate(
     rec: &IndexedSkillRecord,
     raw_bps: u16,
     prov: ScoreProvenance,
+    passing_margin: Option<u16>,
 ) -> ScoredCandidateInput {
     let cfg = &env.cfg;
     let binding = env.snapshot.bindings.iter().find(|b| b.key == rec.key);
     let prior = binding.and_then(|b| b.score).filter(|_| !env.reset_topic);
     let prev_tier = prior.map_or(Tier::None, |score| score.tier);
-    let (passes_sentinel, observed_bps) = match prov {
-        ScoreProvenance::Noul => (true, raw_bps),
-        ScoreProvenance::Choice { none_bps } => {
-            if raw_bps > none_bps {
-                (true, raw_bps - none_bps)
-            } else {
-                (false, 0)
-            }
-        }
-    };
-    let ema_bps = if passes_sentinel {
-        prior.map_or(observed_bps, |score| {
-            ema_update_bps(score.ema_bps, observed_bps, cfg.ema_alpha_bps)
-        })
-    } else {
-        0
+    let (observed_bps, ema_bps) = match passing_margin {
+        Some(margin) => (
+            margin,
+            prior.map_or(margin, |score| {
+                ema_update_bps(score.ema_bps, margin, cfg.ema_alpha_bps)
+            }),
+        ),
+        None => (0, 0),
     };
     let cand = Candidate {
         scope_root_id: rec.key.scope_root_id.clone(),
@@ -328,4 +319,33 @@ pub(super) fn build_candidate(
         },
         candidate: cand,
     }
+}
+
+fn anchor_matches_env(
+    anchor: &crate::ports::SemanticAnchor,
+    env: &TurnEnv,
+    req: &PromptRequest,
+) -> bool {
+    !anchor.unresolved_substantive
+        && !anchor.topic_hashes.is_empty()
+        && anchor.generation == req.session.generation
+        && anchor.catalog_revision == env.catalog_rev
+        && anchor.policy_revision == env.privacy.policy_revision
+        && anchor.endpoint_key == env.endpoint.canonical_identity()
+        && anchor.controls == crate::ports::SemanticControls::from(&env.cfg)
+}
+
+pub(super) fn is_stable_ack_skip(env: &TurnEnv, req: &PromptRequest) -> bool {
+    if env.cfg.invocation.profile != skill_issue_domain::governor::InvocationProfile::Adaptive
+        || req.explicit_reask
+        || env.reset_topic
+        || !skill_issue_domain::governor::is_stable_ack(&req.prompt)
+        || env.snapshot.has_material_delta
+    {
+        return false;
+    }
+    env.snapshot
+        .anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor_matches_env(anchor, env, req))
 }

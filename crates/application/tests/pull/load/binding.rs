@@ -46,6 +46,11 @@ impl LoadFixture {
 #[test]
 fn concurrent_pending_load_refuses_to_return_skill_bytes() -> Result<(), String> {
     let fixture = LoadFixture::new("pending-conflict")?;
+    fixture
+        .store
+        .stage_queue
+        .borrow_mut()
+        .extend([LoadStageOutcome::Staged, LoadStageOutcome::PendingConflict]);
     let deps = fixture.deps();
     let first = stage_sql_opt(&deps, &fixture.session, DeliveryChannel::Cli, 10)?;
     let request = load_request(&fixture.session, DeliveryChannel::Cli, 11);
@@ -65,6 +70,11 @@ fn concurrent_pending_load_refuses_to_return_skill_bytes() -> Result<(), String>
 #[test]
 fn bound_load_returns_distinct_duplicate_receipt_outcome() -> Result<(), String> {
     let fixture = LoadFixture::new("stage-replay")?;
+    fixture
+        .store
+        .stage_queue
+        .borrow_mut()
+        .extend([LoadStageOutcome::Staged, LoadStageOutcome::DuplicateReceipt]);
     let deps = fixture.deps();
     let request = load_request(&fixture.session, DeliveryChannel::Mcp, 10);
     let first = stage_skill_load(&deps, &request).map_err(|err| err.to_string())?;
@@ -84,10 +94,16 @@ fn bound_load_returns_distinct_duplicate_receipt_outcome() -> Result<(), String>
 #[test]
 fn explicit_resource_heading_matches_case_insensitively() -> Result<(), String> {
     let fixture = LoadFixture::new("resource-section")?;
-    fixture.fs.resources.borrow_mut().insert(
-        ("skills/sql-opt".into(), "guide.md".into()),
-        guide("# Intro\nfirst\n# Query Plan\nselected\n## Example\nexample\n# Further Reading\nlast\n"),
-    );
+    let body =
+        "# Intro\nfirst\n# Query Plan\nselected\n## Example\nexample\n# Further Reading\nlast\n";
+    let slice = "# Query Plan\nselected\n## Example\nexample\n";
+    let hex = "33".repeat(32);
+    seed_resource_digest(&fixture.fs, "guide.md", "query plan", slice, &hex, &hex);
+    fixture
+        .fs
+        .resources
+        .borrow_mut()
+        .insert(("skills/sql-opt".into(), "guide.md".into()), guide(body));
     let deps = fixture.deps();
     let request = ReadResourceRequest {
         section: Some(" QUERY    PLAN ".into()),
@@ -184,6 +200,19 @@ fn rejects_catalog_version_mismatching_the_resource_manifest() -> Result<(), Str
             ..canonical_record()
         },
     )?;
+    let manifest_for_hash: [(&str, [u8; 32]); 1] = [(
+        "references/a.md",
+        [
+            0x48, 0x6f, 0x26, 0x87, 0xb2, 0x77, 0xe8, 0x21, 0x29, 0x96, 0xf8, 0xe1, 0x83, 0x82,
+            0x6c, 0x20, 0xc8, 0x72, 0xdc, 0x83, 0xd1, 0x7a, 0xe3, 0xcb, 0x56, 0x93, 0xe6, 0xe3,
+            0x6c, 0xe1, 0xbd, 0x38,
+        ],
+    )];
+    if let Ok(encoded) =
+        skill_issue_domain::identity::encode_skill_content_v1(BODY.as_bytes(), &manifest_for_hash)
+    {
+        fixture.fs.set_digest(encoded, "44".repeat(32).as_str());
+    }
 
     let result = fixture.read_unbound();
 

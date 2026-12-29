@@ -166,10 +166,27 @@ fn error_kind(outcome: CompletionOutcome) -> Option<&'static str> {
     })
 }
 
+pub(super) fn record_endpoint_clock(
+    db: &Connection,
+    endpoint: &str,
+    now_ms: u64,
+) -> Result<(), ApplicationError> {
+    db.execute(
+        "INSERT INTO endpoint_clocks (endpoint_key, last_clock_ms) VALUES (?1, ?2)
+         ON CONFLICT(endpoint_key) DO UPDATE SET last_clock_ms = MAX(last_clock_ms, excluded.last_clock_ms)",
+        params![endpoint, now_ms],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
 pub(super) fn updated_floor(db: &Connection, endpoint: &str) -> Result<u64, ApplicationError> {
     let raw: i64 = db
         .query_row(
-            "SELECT COALESCE((SELECT updated_at_ms FROM circuit_breaker WHERE endpoint_key = ?1), 0)",
+            "SELECT MAX(
+                COALESCE((SELECT updated_at_ms FROM circuit_breaker WHERE endpoint_key = ?1), 0),
+                COALESCE((SELECT last_clock_ms FROM endpoint_clocks WHERE endpoint_key = ?1), 0)
+            )",
             [endpoint],
             |row| row.get(0),
         )
@@ -182,7 +199,7 @@ fn clock_floor(db: &Connection, endpoint: &str, now: i64) -> Result<i64, Applica
         "SELECT MAX(
             ?2,
             COALESCE((SELECT updated_at_ms FROM circuit_breaker WHERE endpoint_key = ?1), 0),
-            COALESCE((SELECT last_clock_ms FROM permit_clock WHERE singleton = 1), 0)
+            COALESCE((SELECT last_clock_ms FROM endpoint_clocks WHERE endpoint_key = ?1), 0)
         )",
         params![endpoint, now],
         |row| row.get(0),
@@ -205,6 +222,11 @@ pub(in crate::sqlite_store) fn claim(
         return Ok(None);
     };
     save(db, &req.endpoint_key, &next, now, None)?;
+    record_endpoint_clock(
+        db,
+        &req.endpoint_key,
+        u64::try_from(now.max(0)).unwrap_or(0),
+    )?;
     Ok(Some(ClaimedProbe {
         epoch: next.epoch,
         breaker: next,
@@ -302,6 +324,11 @@ pub(in crate::sqlite_store) fn complete(
         .as_ref()
         .map_or(req.outcome, |_| CompletionOutcome::Auth);
     save(db, &req.endpoint_key, &next, now_ms, Some(diagnostic))?;
+    record_endpoint_clock(
+        db,
+        &req.endpoint_key,
+        u64::try_from(now_ms.max(0)).unwrap_or(0),
+    )?;
     finish_permits(db, &req, &next)?;
     Ok(FenceResult::Accepted(next))
 }

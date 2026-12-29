@@ -23,7 +23,18 @@ pub struct ScorerRuntimeDeps<'a> {
     pub clock: &'a dyn ClockPort,
 }
 
-/// Validates mode-specific observations and projects winning `(handle, margin_bps)` pairs (`B01`).
+/// Allowlisted public diagnostic code emitted when `Retry-After` overflows (`R23`).
+pub const RETRY_AFTER_OVERFLOW_CODE: &str = "retry_after_overflow";
+
+/// Projects an allowlisted bounded diagnostic code from internal transport error detail (`R23`).
+/// Never echoes raw headers or arbitrary upstream transport text.
+pub fn public_transport_diagnostic(detail: &str) -> Option<&'static str> {
+    detail
+        .contains("retry_after_overflow_saturated")
+        .then_some(RETRY_AFTER_OVERFLOW_CODE)
+}
+
+/// Validates mode-specific observations and projects winning `(handle, margin_bps)` pairs (`B01`, `R21`).
 pub fn resolve_scored_handles(
     mode: &'static str,
     observations: &[CachedObservation],
@@ -42,9 +53,9 @@ pub fn resolve_scored_handles(
             .into_iter()
             .flat_map(|g| {
                 g.candidates
-                    .into_iter()
-                    .filter(move |c| c.raw_bps > g.none_bps)
-                    .map(move |c| (c.handle, c.raw_bps - g.none_bps))
+                    .iter()
+                    .filter_map(|c| g.passing_margin(c.raw_bps).map(|margin| (c.handle, margin)))
+                    .collect::<Vec<_>>()
             })
             .collect(),
     })
@@ -53,10 +64,9 @@ pub fn resolve_scored_handles(
 pub use key_builder::{
     ApprovedJudgeState, CACHE_SCHEMA_VERSION, CHOICE_GROUP_SIZE, KeyBuildParams, NOUL_CHUNK_SIZE,
     PROMPT_TEMPLATE_REVISION, build_choice_groups, build_mode_key, choice_wire_bodies,
-    encode_choice_wire_body, encode_noul_wire_body, load_scoped_config, load_status_config,
-    noul_wire_bodies, pack_approved_state, record_to_shortlist, redact_and_build_candidates,
-    scope_digest_for_bound, scope_digest_unbound, score_lexical_candidates,
-    validate_startup_config,
+    encode_choice_wire_body, encode_noul_wire_body, load_scoped_config, noul_wire_bodies,
+    pack_approved_state, record_to_shortlist, redact_and_build_candidates, scope_digest_for_bound,
+    scope_digest_unbound, score_lexical_candidates, validate_startup_config,
 };
 pub use pipeline::{
     BatchRequest, BatchRunError, BatchRunOutput, PreflightOutcome, ScoringDeps, ScoringOutcome,

@@ -69,11 +69,14 @@ impl ContainedLibraryFs {
         Ok(self)
     }
 
-    fn verify_backup_root(&self) -> Result<(), ApplicationError> {
-        if let Some(cache_dir) = &self.cache_dir {
-            crate::config::ensure_disjoint_from_cache(&self.backups_dir, cache_dir, "backups_dir")?;
-        }
-        Ok(())
+    fn verify_backup_root(&self) -> Result<&Path, ApplicationError> {
+        let Some(cache_dir) = self.cache_dir.as_deref() else {
+            return Err(ApplicationError::InvalidArgs(
+                "Repair writes require an explicitly configured disposable cache directory".into(),
+            ));
+        };
+        crate::config::ensure_disjoint_from_cache(&self.backups_dir, cache_dir, "backups_dir")?;
+        Ok(cache_dir)
     }
 
     fn registered(&self, root: &ScopedSkillRoot) -> Result<Node, ApplicationError> {
@@ -144,10 +147,11 @@ impl LibraryFsPort for ContainedLibraryFs {
     }
 
     fn create_durable_backup(&self, req: &BackupCreateRequest) -> Result<String, ApplicationError> {
-        self.verify_backup_root()?;
+        let cache_dir = self.verify_backup_root()?;
         repair::backup(
             self.root_node(&req.target.scope_root_id)?,
             &self.backups_dir,
+            cache_dir,
             req,
         )
     }
@@ -156,10 +160,11 @@ impl LibraryFsPort for ContainedLibraryFs {
         &self,
         req: &GuardedReplaceRequest,
     ) -> Result<PatchOutcome, ApplicationError> {
-        self.verify_backup_root()?;
+        let cache_dir = self.verify_backup_root()?;
         repair::replace(
             self.root_node(&req.target.scope_root_id)?,
             &self.backups_dir,
+            cache_dir,
             req,
         )
     }

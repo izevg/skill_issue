@@ -1,14 +1,13 @@
 use skill_issue_application::ApplicationError;
-use skill_issue_application::ports::{PermitAdmission, PostDebitRequest};
+use skill_issue_application::ports::PermitAdmission;
 use skill_issue_application::pull::{SearchDeps, SearchRequest, search_skills};
-use skill_issue_domain::governor::{GrantRequest, OperationScope, PostLimit};
+use skill_issue_domain::governor::SkipReason;
 use skill_issue_domain::session::SessionRef;
 
-use crate::fixtures::memory_store::MemoryStore;
 use crate::fixtures::mock_scorer::{MemoryCache, MockScorer};
 use crate::fixtures::system_fakes::{FixedClock, StaticConfig};
 use crate::fixtures::{
-    PROJECT_ROOT, make_many_records, make_skill_record, nonzero, root_session, started_store,
+    PROJECT_ROOT, make_many_records, make_skill_record, root_session, started_store,
 };
 
 mod authorization;
@@ -26,44 +25,15 @@ fn base_req(session: Option<SessionRef>, query: &str, op: &str, limit: usize) ->
     }
 }
 
-fn spend_one_unbound_permit(store: &MemoryStore, cfg: &StaticConfig) -> Result<(), String> {
-    let ep = cfg.endpoint.clone().map_err(|e| e.to_string())?;
-    let admitted = skill_issue_application::ports::StateStorePort::admit_and_consume_post_permit(
-        store,
-        &PostDebitRequest {
-            endpoint_key: ep.canonical_identity().to_string(),
-            grant: GrantRequest {
-                scope: OperationScope::UnboundSearch {
-                    operation_id: "op-seed".into(),
-                },
-                now_ms: 1_000,
-                retry_until_ms: 0,
-                breaker_allowed: true,
-                deadline_ms: 5_000,
-                durable_available: true,
-                config: cfg.global.invocation,
-            },
-            fence: skill_issue_application::ports::BreakerFence::capture(
-                &skill_issue_domain::breaker::BreakerState::closed(),
-            ),
-            session_fence: skill_issue_application::ports::DebitSessionFence::Unbound,
-            required_posts: 1,
-            debounce: None,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    matches!(admitted, PermitAdmission::Admitted(_))
-        .then_some(())
-        .ok_or_else(|| format!("fixture permit was not admitted: {admitted:?}"))
-}
-
 #[test]
 fn budget_refusal_returns_invocation_budget_error() -> Result<(), String> {
     let sref = root_session("pull-1")?;
     let store = started_store(vec![make_skill_record("rust-io", "Rust IO")], &sref)?;
-    let mut cfg = StaticConfig::valid()?;
-    cfg.global.invocation.max_posts_per_minute = PostLimit::AtMost(nonzero(1));
-    spend_one_unbound_permit(&store, &cfg)?;
+    let cfg = StaticConfig::valid()?;
+    store
+        .admit_queue
+        .borrow_mut()
+        .push_back(Ok(PermitAdmission::Denied(SkipReason::Budget)));
     let (cache, scorer, clock) = (
         MemoryCache::default(),
         MockScorer::default(),
@@ -280,5 +250,49 @@ fn empty_scores_chunk_returns_bad_response() -> Result<(), String> {
         res,
         Err(ApplicationError::ScorerUnavailable { reason, .. }) if reason == "bad_response"
     ));
+    Ok(())
+}
+
+#[test]
+fn search_rejects_missing_endpoint_even_when_scorer_disabled() -> Result<(), String> {
+    let sref = root_session("pull-offline-missing")?;
+    let store = started_store(vec![make_skill_record("rust-io", "Rust IO")], &sref)?;
+    let mut cfg = StaticConfig::valid()?;
+    cfg.global.scorer_enabled = false;
+    cfg.endpoint = Err(ApplicationError::ScorerConfigInvalid("missing url".into()));
+    let (cache, scorer, clock) = (
+        MemoryCache::default(),
+        MockScorer::default(),
+        FixedClock::at(2_000),
+    );
+    let deps = SearchDeps {
+        store: &store,
+        cache: &cache,
+        scorer: &scorer,
+        config: &cfg,
+        clock: &clock,
+    };
+
+    let res = search_skills(&deps, &base_req(None, "rust", "op-missing", 5));
+
+    assert!(matches!(res, Err(ApplicationError::ScorerConfigInvalid(_))));
+    assert_eq!(scorer.total_posts(), 0);
+    Ok(())
+}
+
+#[test]
+fn search_429_overflow_surfaces_bounded_code_without_raw_header() -> Result<(), String> {
+    let raw = "999999999999999999999999999999";
+    let res = run_single_rust_search(
+        "pull-429-ovf",
+        "op-429-ovf",
+        skill_issue_application::ports::ScorerWireOutcome::Http429 {
+            retry_after_raw: Some(raw.into()),
+        },
+    )?
+    .map_err(|e| e.to_string())?;
+
+    assert_eq!(res.ranker, "fts5");
+    assert_eq!(res.degraded_reason, Some("retry_after_overflow"));
     Ok(())
 }

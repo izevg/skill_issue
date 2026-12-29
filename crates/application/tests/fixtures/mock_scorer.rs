@@ -109,10 +109,9 @@ impl SystemOneScorerPort for MockScorer {
 
 #[derive(Default)]
 pub struct MemoryCache {
-    pub entries: RefCell<Vec<CacheBatch>>,
+    pub entries: RefCell<BTreeMap<String, Result<CacheBatch, CacheLookupError>>>,
     pub get_calls: RefCell<usize>,
     pub put_calls: RefCell<usize>,
-    pub fail_reads: RefCell<bool>,
 }
 
 impl ScorerCachePort for MemoryCache {
@@ -130,27 +129,23 @@ impl ScorerCachePort for MemoryCache {
         )
     }
 
+    fn hash_topic_token(&self, scope_key: &str, token: &str) -> String {
+        format!("t1:{scope_key}#{token}")
+    }
+
     fn get_cached_batch(
         &self,
         key: &AbstractCacheKey,
     ) -> Result<Option<CacheBatch>, CacheLookupError> {
         *self.get_calls.borrow_mut() += 1;
-        if *self.fail_reads.borrow() {
-            return Err(CacheLookupError {
-                detail: "corrupt cache".into(),
-            });
-        }
-        Ok(self
-            .entries
-            .borrow()
-            .iter()
-            .find(|b| b.key == *key)
-            .cloned())
+        let digest = self.batch_key_digest(key);
+        self.entries.borrow().get(&digest).cloned().transpose()
     }
 
     fn put_cached_batch(&self, batch: &CacheBatch) -> Result<(), CacheLookupError> {
         *self.put_calls.borrow_mut() += 1;
-        self.entries.borrow_mut().push(batch.clone());
+        let digest = self.batch_key_digest(&batch.key);
+        self.entries.borrow_mut().insert(digest, Ok(batch.clone()));
         Ok(())
     }
 }

@@ -41,42 +41,40 @@ fn online_run(cases: Vec<ParityCaseRequest>) -> OnlineEvalRequest {
     }
 }
 
-#[test]
-fn rejects_case_with_a_different_run_id() -> Result<(), String> {
+fn run_mutated(
+    mutate: impl FnOnce(&mut OnlineEvalRequest),
+) -> Result<(Result<(), ApplicationError>, usize), String> {
     let f = EvalFixture::new(0)?;
     let mut req = online_run(sample_cases());
-    req.cases[0].run_id = "another-run".into();
+    mutate(&mut req);
+    let result = run_online_eval(&f.deps(), &req).map(|_| ());
+    Ok((result, f.scorer.total_posts()))
+}
 
-    let result = run_online_eval(&f.deps(), &req);
+#[test]
+fn rejects_case_with_a_different_run_id() -> Result<(), String> {
+    let (result, posts) = run_mutated(|req| req.cases[0].run_id = "another-run".into())?;
 
     assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
-    assert_eq!(f.scorer.total_posts(), 0);
+    assert_eq!(posts, 0);
     Ok(())
 }
 
 #[test]
 fn rejects_case_in_a_different_project() -> Result<(), String> {
-    let f = EvalFixture::new(0)?;
-    let mut req = online_run(sample_cases());
-    req.cases[0].project_root = "/another-project".into();
-
-    let result = run_online_eval(&f.deps(), &req);
+    let (result, posts) = run_mutated(|req| req.cases[0].project_root = "/another-project".into())?;
 
     assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
-    assert_eq!(f.scorer.total_posts(), 0);
+    assert_eq!(posts, 0);
     Ok(())
 }
 
 #[test]
 fn rejects_duplicate_case_id_inside_a_run() -> Result<(), String> {
-    let f = EvalFixture::new(0)?;
-    let mut req = online_run(sample_cases());
-    req.cases[1].case_id = req.cases[0].case_id.clone();
-
-    let result = run_online_eval(&f.deps(), &req);
+    let (result, posts) = run_mutated(|req| req.cases[1].case_id = req.cases[0].case_id.clone())?;
 
     assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
-    assert_eq!(f.scorer.total_posts(), 0);
+    assert_eq!(posts, 0);
     Ok(())
 }
 
@@ -107,7 +105,11 @@ fn online_case_runs_after_matching_catalog_revision_preflight() -> Result<(), St
 
     assert_eq!(result.total_posts_sent, 1);
     assert_eq!(result.results[0].ranked_skill_ids, ["skill-000"]);
-    assert_eq!(f.cache.entries.borrow()[0].key.catalog_fingerprint, "rev:1");
+    let cached = match f.cache.entries.borrow().values().next() {
+        Some(Ok(batch)) => Some(batch.key.catalog_fingerprint.clone()),
+        _ => None,
+    };
+    assert_eq!(cached.as_deref(), Some("rev:1"));
     Ok(())
 }
 

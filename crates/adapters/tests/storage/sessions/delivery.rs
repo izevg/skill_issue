@@ -349,3 +349,41 @@ fn stage_prechecks_explicit_timeout_and_inactive_native_read_boundaries() -> Tes
     assert_eq!(inactive_native, TransitionOutcome::NoOp);
     Ok(())
 }
+
+#[test]
+fn skewed_caller_now_ms_on_snapshot_never_commits_premature_load_expiry() -> TestResult {
+    // Arrange
+    let (dir, store, clock) = database()?;
+    clock.set(2_000);
+    let (root, target, row) = indexed_session(&store, dir.path())?;
+    let mut req = stage(root, target.clone(), &row);
+    req.event_ts_ms = 2_000;
+    req.slot.deadline_ms = 5_000;
+    let staged = store.stage_load_request(&req)?;
+    // Act: caller passes future now_ms=5001 while store's trusted clock is still 2000
+    let snap = store
+        .load_session_snapshot(&target, 5_001)?
+        .ok_or("Missing session snapshot")?;
+    let receipt = store.apply_load_terminal_report(&LoadTerminalCommit {
+        session: target,
+        key: row.key,
+        invocation_id: 42,
+        channel: DeliveryChannel::Mcp,
+        payload: TerminalPayload::FullSuccess {
+            digest: row.digest,
+            bytes: row.bytes,
+            receipt_ts_ms: 2_000,
+            whole_untransformed: true,
+        },
+        native_witness: None,
+        event_ts_ms: 2_000,
+    })?;
+    // Assert
+    assert_eq!(staged, LoadStageOutcome::Staged);
+    assert!(matches!(
+        snap.bindings[0].status,
+        BindingStatus::LoadPending(_)
+    ));
+    assert_eq!(receipt, TransitionOutcome::Applied);
+    Ok(())
+}

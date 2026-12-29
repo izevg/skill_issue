@@ -1,12 +1,12 @@
 mod admission;
 
-use super::{compact, require_applied};
+use super::{compact, require_applied, setup_started_registry as setup_scoring};
 use skill_issue_domain::DomainError;
 use skill_issue_domain::activation::{Candidate, PolicyParams, ScoreProvenance, Tier};
 use skill_issue_domain::session::{
-    ActiveCatalog, BindingStatus, CatalogEntry, EventReceipt, HarnessNamespace, ScopeKey,
-    ScoreObservation, ScoredCandidateInput, ScoredTurn, ScoredTurnOutcome, SessionRef,
-    SessionRegistry, SkillKey, TransitionOutcome,
+    ActiveCatalog, BindingStatus, CatalogEntry, ScopeKey, ScoreObservation, ScoredCandidateInput,
+    ScoredTurn, ScoredTurnOutcome, SessionRef, SessionRegistry, SkillKey, SkippedTurn,
+    TransitionOutcome,
 };
 
 fn candidate_input(key: &SkillKey, observation: ScoreObservation) -> ScoredCandidateInput {
@@ -44,6 +44,7 @@ fn scored<'a>(candidates: &'a [ScoredCandidateInput], at: i64) -> ScoredTurn<'a>
         used_strong_mask: 0,
         used_weak_mask: 0,
         topic_reset: false,
+        goal_change: false,
         consume_focus: false,
         event_ts_ms: at,
         now_ms: at,
@@ -59,37 +60,23 @@ fn eligible() -> ScoreObservation {
     }
 }
 
-fn setup_scoring() -> Result<(SessionRegistry, SessionRef, SkillKey), DomainError> {
-    let key = SkillKey::new("global", "rust", "v1");
-    let mut catalog = ActiveCatalog {
-        revision: 1,
-        ..ActiveCatalog::default()
-    };
-    catalog.entries.insert(
-        key.slot_id(),
-        CatalogEntry::global(key.clone(), "sha256:ok", 120, true),
-    );
-    let mut reg = SessionRegistry::new(catalog);
-    let target = SessionRef::try_root(
-        HarnessNamespace::Codex,
-        ScopeKey::new("/repo", "wt-main"),
-        "s1",
-    )?;
-    let outcome = reg.start_session(
-        target.clone(),
-        EventReceipt::Start {
-            source_id: "st".to_string(),
-        },
-        1_000,
-        1_000,
-    )?;
-    require_applied(outcome, "fixture session start")?;
-    Ok((reg, target, key))
-}
-
 fn reserve_first(reg: &mut SessionRegistry, target: &SessionRef) -> Result<u64, DomainError> {
     reg.reserve_turn(target, "p1", "d1", 1_500, 1_500)
         .ok_or(DomainError::EmptyField("turn reservation"))
+}
+
+fn score_first_turn(
+    reg: &mut SessionRegistry,
+    target: &SessionRef,
+    key: &SkillKey,
+    at: i64,
+) -> Result<u64, DomainError> {
+    let seq = reserve_first(reg, target)?;
+    let inputs = [candidate_input(key, eligible())];
+    match reg.apply_turn_scored(target, "p1", seq, scored(&inputs, at)) {
+        ScoredTurnOutcome::Applied(_) => Ok(seq),
+        _ => Err(DomainError::EmptyField("first scored turn")),
+    }
 }
 
 #[test]
@@ -99,7 +86,16 @@ fn turn_skipped_fences_older_turn_score_completion() -> Result<(), DomainError> 
     let seq2 = reg
         .reserve_turn(&target, "p2", "d2", 2_000, 2_000)
         .ok_or(DomainError::EmptyField("second turn reservation"))?;
-    let skipped = reg.apply_turn_skipped(&target, "p2", seq2, 2_100, 2_100);
+    let skipped = reg.apply_turn_skipped(
+        &target,
+        SkippedTurn {
+            prompt_id: "p2",
+            turn_seq: seq2,
+            topic_reset: false,
+            event_ts_ms: 2_100,
+            now_ms: 2_100,
+        },
+    );
     require_applied(skipped, "fixture newer turn skip")?;
     let inputs = [candidate_input(&key, eligible())];
 
@@ -233,9 +229,39 @@ fn topic_reset_expires_unobserved_recommendations() -> Result<(), DomainError> {
 
     assert!(matches!(second, ScoredTurnOutcome::Applied(_)));
     let rust_binding = &reg.sessions[&target.key].bindings[&rust_key.slot_id()];
-    assert_eq!(rust_binding.status, BindingStatus::Eligible);
+    assert_eq!(rust_binding.status, BindingStatus::Deactivated);
+    assert_eq!(rust_binding.score, None);
     assert_eq!(rust_binding.last_recommended_turn, None);
     assert!(!rust_binding.reentry_armed);
+    Ok(())
+}
+
+#[test]
+fn skipped_substantive_topic_reset_expires_prior_recommendations_and_score()
+-> Result<(), DomainError> {
+    let (mut reg, target, key) = setup_scoring()?;
+    score_first_turn(&mut reg, &target, &key, 1_600)?;
+    let seq2 = reg
+        .reserve_turn(&target, "p2", "d2", 1_700, 1_700)
+        .ok_or(DomainError::EmptyField("turn 2"))?;
+
+    let skipped = reg.apply_turn_skipped(
+        &target,
+        SkippedTurn {
+            prompt_id: "p2",
+            turn_seq: seq2,
+            topic_reset: true,
+            event_ts_ms: 1_800,
+            now_ms: 1_800,
+        },
+    );
+
+    assert_eq!(skipped, TransitionOutcome::Applied);
+    let binding = &reg.sessions[&target.key].bindings[&key.slot_id()];
+    assert_eq!(binding.status, BindingStatus::Deactivated);
+    assert_eq!(binding.score, None);
+    assert_eq!(binding.last_recommended_turn, None);
+    assert!(!binding.reentry_armed);
     Ok(())
 }
 
@@ -243,12 +269,7 @@ fn topic_reset_expires_unobserved_recommendations() -> Result<(), DomainError> {
 fn catalog_change_preserves_applied_floor_and_invalidates_shadowed_winner()
 -> Result<(), DomainError> {
     let (mut reg, target, key) = setup_scoring()?;
-    let seq = reserve_first(&mut reg, &target)?;
-    let inputs = [candidate_input(&key, eligible())];
-    assert!(matches!(
-        reg.apply_turn_scored(&target, "p1", seq, scored(&inputs, 1_800)),
-        ScoredTurnOutcome::Applied(_)
-    ));
+    let seq = score_first_turn(&mut reg, &target, &key, 1_800)?;
     let old = reg.catalog.clone();
     let mut new = ActiveCatalog {
         revision: 2,

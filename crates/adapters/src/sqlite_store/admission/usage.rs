@@ -181,7 +181,7 @@ impl Debit {
                 "SELECT turn_posts_sent FROM turn_reservations
                  WHERE session_pk = ?1 AND context_generation = ?2 AND turn_seq = ?3
                  AND prompt_event_id = ?4 AND scorer_owner = ?5 AND finalized = 0
-                 AND (owner_expires_ms IS NULL OR owner_expires_ms >= ?6)",
+                 AND owner_expires_ms IS NOT NULL AND owner_expires_ms >= ?6",
                 params![pk, session.generation, seq, prompt_id, owner_token, now_i64],
                 |row| row.get::<_, u64>(0),
             )
@@ -326,10 +326,11 @@ impl Debit {
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![req.endpoint_key, now, self.op, self.prior_posts, id,
             encode(&Scope(req.grant.scope.clone()))?, fence_value(&req.fence)?]).map_err(sql_error)?;
         db.execute(
-            "UPDATE permit_clock SET next_id = ?1, last_clock_ms = ?2 WHERE singleton = 1",
-            params![next, now],
+            "UPDATE permit_clock SET next_id = ?1 WHERE singleton = 1",
+            [next],
         )
         .map_err(sql_error)?;
+        super::circuit::record_endpoint_clock(db, &req.endpoint_key, now)?;
         Ok(())
     }
 

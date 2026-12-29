@@ -19,7 +19,8 @@ pub use read_guard::{
     classify_shell_command, evaluate_native_promotion, verify_native_promotion,
 };
 pub use touch_set::{
-    DOMAIN_BITS, FocusConsumption, TOUCH_WINDOW_MS, TouchFocus, TouchSet, consume_snapshot,
-    consume_used_focus, domain_tags_for_mask, fork_focus, invalidate_focus, map_workspace_path,
-    observe_touch, reset_covered_focus, snapshot_domains,
+    DOMAIN_BITS, FocusConsumption, FocusDiscard, TOUCH_WINDOW_MS, TouchFocus, TouchSet,
+    consume_snapshot, consume_used_focus, discard_prior_task_focus, domain_tags_for_mask,
+    fork_focus, invalidate_focus, map_workspace_path, observe_touch, reset_covered_focus,
+    snapshot_domains, snapshot_touch,
 };

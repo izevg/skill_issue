@@ -40,6 +40,37 @@ fn doctor_probe_caps_each_independent_operation_at_one_post() -> TestResult {
 }
 
 #[test]
+fn per_endpoint_clock_floor_isolates_independent_endpoints_on_clock_regression() -> TestResult {
+    // Arrange
+    let (_directory, store, clock) = database()?;
+    let endpoint_a = "https://scorer-a.example/v1/systemone";
+    let endpoint_b = "https://scorer-b.example/v1/systemone";
+    clock.set(10_000);
+    let mut req_a = permit_request(unbound("op-a1"), DebitSessionFence::Unbound, 10_000);
+    req_a.endpoint_key = endpoint_a.into();
+    req_a.grant.deadline_ms = 15_000;
+    let first_a = store.admit_and_consume_post_permit(&req_a)?;
+    clock.set(5_000);
+    let mut req_b = permit_request(unbound("op-b1"), DebitSessionFence::Unbound, 5_000);
+    req_b.endpoint_key = endpoint_b.into();
+    req_b.grant.deadline_ms = 6_000;
+    let mut req_a_stale = permit_request(unbound("op-a2"), DebitSessionFence::Unbound, 5_000);
+    req_a_stale.endpoint_key = endpoint_a.into();
+    req_a_stale.grant.deadline_ms = 6_000;
+    // Act
+    let b_admitted = store.admit_and_consume_post_permit(&req_b)?;
+    let a_clamped_denied = store.admit_and_consume_post_permit(&req_a_stale)?;
+    // Assert
+    assert!(matches!(first_a, PermitAdmission::Admitted(ref p) if p.charged_ms == 10_000));
+    assert!(matches!(b_admitted, PermitAdmission::Admitted(ref p) if p.charged_ms == 5_000));
+    assert_eq!(
+        a_clamped_denied,
+        PermitAdmission::Denied(SkipReason::DeadlineExpired)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_durable_operation_cannot_switch_endpoint_midflight() -> TestResult {
     // Arrange
     let (_dir, store, clock) = database()?;

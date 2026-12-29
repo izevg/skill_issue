@@ -1,5 +1,5 @@
 use skill_issue_application::library::{IndexDeps, ValidateDeps, index_library, validate_library};
-use skill_issue_application::ports::{RootKind, ScopedSkillRoot, StateStorePort};
+use skill_issue_application::ports::{RootKind, ScopedSkillRoot};
 
 use crate::fixtures::memory_store::MemoryStore;
 use crate::fixtures::system_fakes::MemoryFs;
@@ -29,19 +29,21 @@ fn project_override_retains_the_global_fallback_for_other_projects() -> Result<(
     };
 
     let summary = index_library(&deps, &[project, global_root()]).map_err(|err| err.to_string())?;
-    let one = store
-        .load_skill_record("/one", "duplicate")
-        .map_err(|err| err.to_string())?;
-    let two = store
-        .load_skill_record("/two", "duplicate")
-        .map_err(|err| err.to_string())?;
+    let published: Vec<(String, String)> = store
+        .skills
+        .borrow()
+        .iter()
+        .map(|row| (row.key.scope_root_id.clone(), row.rel_path.clone()))
+        .collect();
 
     assert_eq!(summary.indexed_skills, 2);
     assert_eq!(
-        one.map(|row| row.key.scope_root_id),
-        Some("project:one".into())
+        published,
+        vec![
+            ("project:one".into(), "skills/override/SKILL.md".into()),
+            ("global".into(), "skills/shared/SKILL.md".into()),
+        ]
     );
-    assert_eq!(two.map(|row| row.key.scope_root_id), Some("global".into()));
     Ok(())
 }
 

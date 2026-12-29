@@ -13,7 +13,7 @@ use skill_issue_application::{
     },
 };
 use skill_issue_domain::{
-    activation::evaluate_push,
+    activation::PackReason,
     breaker::BreakerState,
     governor::{CommittedPermit, TouchSet},
     retrieval::LexicalEvidence,
@@ -30,6 +30,7 @@ pub struct Store {
     pub stage_outcome: LoadStageOutcome,
     pub bindings: Vec<BindingSnapshot>,
     pub prompt_failure: Option<ApplicationError>,
+    pub scored_decision: FenceResult<CommittedTurnDecision>,
     pub breaker: BreakerState,
     pub healthy: bool,
     pub prompts: RefCell<Vec<ReservePromptRequest>>,
@@ -48,6 +49,14 @@ impl Store {
             stage_outcome: LoadStageOutcome::Staged,
             bindings: vec![],
             prompt_failure: None,
+            scored_decision: FenceResult::Accepted(CommittedTurnDecision {
+                required: vec![SkillKey::new("global", SKILL, CATALOG)],
+                optional: Vec::new(),
+                frame: format!(
+                    "Relevant skills:\n- Required: {SKILL} \u{2014} SQL optimization\nLoad with load_skill(skill_id).\n"
+                ),
+                reason: PackReason::PackedFull,
+            }),
             breaker: BreakerState::closed(),
             healthy: true,
             prompts: RefCell::default(),
@@ -201,12 +210,16 @@ impl StateStorePort for Store {
         req: &ReservePromptRequest,
     ) -> Result<PromptReservationOutcome, ApplicationError> {
         self.prompts.borrow_mut().push(req.clone());
+        let snapshot = self
+            .load_session_snapshot(&req.session, 0)?
+            .ok_or_else(unused_port)?;
         self.prompt_failure.clone().map_or_else(
             || {
                 Ok(PromptReservationOutcome::Reserved {
                     turn_seq: 1,
                     catalog_revision: 2,
                     owner_token: req.owner_token.clone(),
+                    snapshot: Box::new(snapshot),
                 })
             },
             Err,
@@ -223,36 +236,9 @@ impl StateStorePort for Store {
     }
     fn commit_scored_turn(
         &self,
-        req: &ScoredTurnCommit,
+        _req: &ScoredTurnCommit,
     ) -> Result<FenceResult<CommittedTurnDecision>, ApplicationError> {
-        let candidates: Vec<_> = req.candidates.iter().map(|c| c.candidate.clone()).collect();
-        let keys: BTreeMap<(&str, &str), SkillKey> = req
-            .candidates
-            .iter()
-            .map(|c| {
-                (
-                    (c.key.scope_root_id.as_str(), c.key.skill_id.as_str()),
-                    c.key.clone(),
-                )
-            })
-            .collect();
-        let pack = evaluate_push(req.policy, req.topic_reset, &candidates);
-        let required = pack
-            .required
-            .iter()
-            .filter_map(|c| keys.get(&c.scoped_id()).cloned())
-            .collect();
-        let optional = pack
-            .optional
-            .iter()
-            .filter_map(|c| keys.get(&c.scoped_id()).cloned())
-            .collect();
-        Ok(FenceResult::Accepted(CommittedTurnDecision {
-            required,
-            optional,
-            frame: pack.frame,
-            reason: pack.reason,
-        }))
+        Ok(self.scored_decision.clone())
     }
     fn commit_skipped_turn(
         &self,

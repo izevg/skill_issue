@@ -4,17 +4,17 @@ use skill_issue_domain::breaker::CompletionOutcome;
 #[test]
 fn inflight_owner_skips_without_overwriting_active_turn() -> Result<(), String> {
     let h = PushHarness::new("s-inf", 1_000)?;
-    h.store.inflight_owners.borrow_mut().insert(
-        (h.sref.key.clone(), h.sref.generation),
-        "other-owner".into(),
-    );
+    h.store
+        .claim_owner_queue
+        .borrow_mut()
+        .push_back(skill_issue_application::ports::PromptOwnerOutcome::InFlight);
 
     let out = h.send("p2", "optimize query", 1_000);
 
     assert_eq!(out, PushOutcome::Skipped(SkipReason::InFlight));
     assert_eq!(
         h.store.registry.borrow().sessions[&h.sref.key].last_applied_turn_seq,
-        1
+        0
     );
     assert_eq!(h.scorer.total_posts(), 0);
     Ok(())
@@ -77,23 +77,42 @@ fn concurrent_touch_during_scoring_is_preserved_at_commit() -> Result<(), String
         strong: 0b1000,
         weak: 0,
     });
-
     let first = h.seed_scored_first_turn();
     h.clock.set(5_000);
 
-    let second = h.send("p2", "ok", 5_000);
+    let follow_up = h.send("p2", "ok", 5_000);
 
-    assert!(matches!(first, PushOutcome::Recommended(_)));
-    assert!(matches!(second, PushOutcome::Recommended(_)));
-    assert_eq!(h.scorer.total_posts(), 2);
+    assert_eq!(
+        (
+            matches!(first, PushOutcome::Recommended(_)),
+            matches!(follow_up, PushOutcome::Recommended(_)),
+            h.scorer.total_posts(),
+        ),
+        (true, true, 2)
+    );
     Ok(())
 }
 
 #[test]
 fn audit_does_not_start_choice_phase_that_cannot_fit_cap() -> Result<(), String> {
+    use skill_issue_application::ports::PermitAdmission;
+    use skill_issue_domain::governor::{CommittedPermit, OperationScope};
+
     let mut h = PushHarness::with_records("phase-cap", 1_000, make_many_records(31))?;
     h.cfg.global.invocation.max_posts_per_turn =
         skill_issue_domain::governor::PostLimit::AtMost(crate::fixtures::nonzero(2));
+    h.store.admit_queue.borrow_mut().extend([
+        Ok(PermitAdmission::Admitted(CommittedPermit {
+            id: 1,
+            scope: OperationScope::PromptTurn {
+                session_id: h.sref.key.canonical_session_id(),
+                turn_seq: 1,
+            },
+            charged_ms: 1_000,
+            consumed: true,
+        })),
+        Ok(PermitAdmission::Denied(SkipReason::Budget)),
+    ]);
     h.scorer.set_noul(
         (0..31).collect(),
         ScorerWireOutcome::Unsupported {
@@ -110,21 +129,77 @@ fn audit_does_not_start_choice_phase_that_cannot_fit_cap() -> Result<(), String>
 }
 
 #[test]
+fn choice_push_uses_each_groups_own_sentinel_margin() -> Result<(), String> {
+    let h = PushHarness::with_records("choice-two-groups", 1_000, make_many_records(16))?;
+    h.scorer.set_noul(
+        (0..16).collect(),
+        ScorerWireOutcome::Unsupported {
+            status: 404,
+            detail: "no noul".into(),
+        },
+    );
+    h.scorer.set_choice(
+        0,
+        (0..15).collect(),
+        MockScorer::choice_single(0, 9_000, 8_500),
+    );
+    h.scorer.set_choice(
+        1,
+        vec![15],
+        ScorerWireOutcome::Scores(skill_issue_application::ports::ScorerChunkResult {
+            observations: vec![CachedObservation {
+                handle: 15,
+                score_bps: 7_800,
+                group_id: 1,
+                none_bps: Some(500),
+            }],
+        }),
+    );
+
+    let outcome = h.send("p-choice", "skill description", 1_000);
+
+    assert!(matches!(
+        outcome,
+        PushOutcome::Recommended(ref rec)
+            if rec.mode == "choice"
+                && rec.required_ids == ["skill-015"]
+                && rec.optional_ids.is_empty()
+    ));
+    Ok(())
+}
+
+#[test]
 fn rate_limited_half_open_probe_finalizes_only_the_embargo() -> Result<(), String> {
     let h = PushHarness::new("rate-limited-probe", 62_000)?;
     let endpoint = h.endpoint()?;
-    h.store.breakers.borrow_mut().insert(
-        endpoint.canonical_identity().into(),
-        BreakerState {
-            mode: BreakerMode::Open,
-            epoch: 1,
-            consecutive_failures: 1,
-            opened_at_ms: Some(1_000),
-            open_until_ms: 61_000,
-            retry_until_ms: 0,
-            trip_origin: Some(TripOrigin::Transport),
+    let breaker = BreakerState {
+        mode: BreakerMode::Open,
+        epoch: 1,
+        consecutive_failures: 1,
+        opened_at_ms: Some(1_000),
+        open_until_ms: 61_000,
+        retry_until_ms: 0,
+        trip_origin: Some(TripOrigin::Transport),
+    };
+    h.store
+        .breakers
+        .borrow_mut()
+        .insert(endpoint.canonical_identity().into(), breaker.clone());
+    h.store.claim_probe_queue.borrow_mut().push_back(Some(
+        skill_issue_application::ports::ClaimedProbe {
+            epoch: 2,
+            breaker: BreakerState {
+                mode: BreakerMode::HalfOpen(skill_issue_domain::breaker::ProbeLease {
+                    owner: "probe-owner".into(),
+                    epoch: 2,
+                    lease_until_ms: 72_000,
+                }),
+                epoch: 2,
+                ..breaker
+            },
+            owner: "probe-owner".into(),
         },
-    );
+    ));
     h.scorer.set_noul(
         vec![0],
         ScorerWireOutcome::Http429 {

@@ -11,7 +11,8 @@ use skill_issue_application::{
 };
 use skill_issue_domain::safety::FileImage;
 
-use crate::{digest::sha256_hex, files::sync_directory};
+use super::Node;
+use crate::{config::ensure_disjoint_from_cache, digest::sha256_hex, files::sync_directory};
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct Manifest {
@@ -59,19 +60,35 @@ fn folder(
     }
 }
 
-pub(super) fn create(
-    root: &Path,
-    path: &Path,
+fn verify_destination_handle(folder: &Path, cache_dir: &Path) -> Result<Node, ApplicationError> {
+    let handle = Node::anchor(folder)?;
+    ensure_disjoint_from_cache(&handle.path, cache_dir, "backup_destination")?;
+    if let Ok(cache_handle) = Node::anchor(cache_dir) {
+        let mut cursor = Some(handle.path.as_path());
+        while let Some(ancestor) = cursor {
+            if let Ok(anc_node) = Node::anchor(ancestor)
+                && anc_node.id == cache_handle.id
+            {
+                return Err(ApplicationError::InvalidArgs(
+                    "Backup destination resolves inside disposable cache directory".into(),
+                ));
+            }
+            cursor = ancestor.parent();
+        }
+    }
+    Ok(handle)
+}
+
+fn write_backup_payload(
+    verified_dir: &Path,
     req: &BackupCreateRequest,
     now: u64,
 ) -> Result<String, ApplicationError> {
-    let folder = folder(root, &req.backup_dir_label, &req.target)?;
-    fs::create_dir_all(&folder).map_err(io)?;
     let prefix = format!("{now}-{}-", &req.pre_image_sha256[..12]);
     let mut backup = tempfile::Builder::new()
         .prefix(&prefix)
         .suffix(".bak")
-        .tempfile_in(&folder)
+        .tempfile_in(verified_dir)
         .map_err(io)?;
     let backup_id = backup
         .path()
@@ -79,6 +96,26 @@ pub(super) fn create(
         .and_then(|stem| stem.to_str())
         .ok_or_else(|| io("Backup ID is not UTF-8"))?
         .to_owned();
+    backup
+        .write_all(req.original_content.as_bytes())
+        .map_err(io)?;
+    backup.as_file().sync_all().map_err(io)?;
+    backup.keep().map_err(io)?;
+    Ok(backup_id)
+}
+
+pub(super) fn create(
+    root: &Path,
+    cache_dir: &Path,
+    path: &Path,
+    req: &BackupCreateRequest,
+    now: u64,
+) -> Result<String, ApplicationError> {
+    let folder = folder(root, &req.backup_dir_label, &req.target)?;
+    ensure_disjoint_from_cache(&folder, cache_dir, "backup_destination")?;
+    fs::create_dir_all(&folder).map_err(io)?;
+    let verified = verify_destination_handle(&folder, cache_dir)?;
+    let backup_id = write_backup_payload(&verified.path, req, now)?;
     let manifest = Manifest {
         backup_id: backup_id.clone(),
         scope_root_id: req.target.scope_root_id.clone(),
@@ -88,13 +125,8 @@ pub(super) fn create(
         post_image_sha256: req.post_image_sha256.clone(),
         created_at_ms: now,
     };
-    backup
-        .write_all(req.original_content.as_bytes())
-        .map_err(io)?;
-    backup.as_file().sync_all().map_err(io)?;
-    backup.keep().map_err(io)?;
-    write_manifest(&folder, &manifest)?;
-    sync_backup_path(root, &folder).map(|()| backup_id)
+    write_manifest(&verified.path, &manifest)?;
+    sync_backup_path(root, &verified.path).map(|()| backup_id)
 }
 
 fn sync_backup_path(root: &Path, folder: &Path) -> Result<(), ApplicationError> {
@@ -124,6 +156,7 @@ fn read_manifest(folder: &Path, backup_id: &str) -> Result<Manifest, Application
 
 pub(super) fn verify(
     root: &Path,
+    cache_dir: &Path,
     path: &Path,
     req: &GuardedReplaceRequest,
     post_hash: &str,
@@ -134,8 +167,9 @@ pub(super) fn verify(
         ));
     }
     let folder = folder(root, "repair", &req.target)?;
-    let manifest = read_manifest(&folder, &req.backup_id)?;
-    let original = fs::read(folder.join(format!("{}.bak", req.backup_id))).map_err(io)?;
+    let verified = verify_destination_handle(&folder, cache_dir)?;
+    let manifest = read_manifest(&verified.path, &req.backup_id)?;
+    let original = fs::read(verified.path.join(format!("{}.bak", req.backup_id))).map_err(io)?;
     verify_image(path, req, post_hash, &manifest, &original)
 }
 

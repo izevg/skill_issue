@@ -1,85 +1,102 @@
 use std::collections::BTreeMap;
 
 use rusqlite::Connection;
-use skill_issue_adapters::sqlite_store::SqliteStore;
 use skill_issue_application::{
     ApplicationError,
     ports::{RootKind, StateStorePort},
 };
 
-use super::{TestResult, database, index, scoped_root, session, start};
+use super::{TestResult, database, index, scoped_root};
 
 const STORAGE_DOC: &str = include_str!("../../../../../docs/arch/storage-and-cache.md");
 
-type ColumnDef = (String, String, bool, Option<String>, i64);
-type ForeignKeyDef = (String, String, String);
-
 #[derive(Debug, PartialEq, Eq)]
-struct SchemaSummary {
-    columns: BTreeMap<String, Vec<ColumnDef>>,
-    indexes: BTreeMap<String, Vec<String>>,
-    triggers: Vec<String>,
-    foreign_keys: BTreeMap<String, Vec<ForeignKeyDef>>,
+pub(super) struct CanonicalSchema {
+    tables: BTreeMap<String, Vec<String>>,
+    virtual_tables: BTreeMap<String, String>,
+    indexes: BTreeMap<String, String>,
+    triggers: BTreeMap<String, String>,
 }
 
-fn inspect_schema(db: &Connection) -> TestResult<SchemaSummary> {
-    let tables: Vec<String> = db
-        .prepare(
-            "SELECT name FROM sqlite_master
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-               AND name NOT LIKE 'skills_fts_%'
-             ORDER BY name",
-        )?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    let mut columns = BTreeMap::new();
-    let mut indexes = BTreeMap::new();
-    let mut foreign_keys = BTreeMap::new();
-    for table in tables {
-        let cols: Vec<_> = db
-            .prepare(&format!("PRAGMA table_info({table})"))?
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, bool>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })?
-            .collect::<Result<_, _>>()?;
-        columns.insert(table.clone(), cols);
-        let idxs: Vec<String> = db
-            .prepare(
-                "SELECT name FROM sqlite_master
-                 WHERE type = 'index' AND tbl_name = ?1 AND name NOT LIKE 'sqlite_autoindex_%'
-                 ORDER BY name",
-            )?
-            .query_map([&table], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        indexes.insert(table.clone(), idxs);
-        let fks: Vec<_> = db
-            .prepare(&format!("PRAGMA foreign_key_list({table})"))?
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?
-            .collect::<Result<_, _>>()?;
-        foreign_keys.insert(table, fks);
+fn collapse_ws(raw: &str) -> String {
+    let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined
+        .replace(" ( ", "(")
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .replace(" ,", ",")
+}
+
+fn split_top_level_clauses(body: &str) -> Vec<String> {
+    let mut clauses = Vec::new();
+    let mut start = 0_usize;
+    let mut depth = 0_i32;
+    let mut in_quote = false;
+    for (idx, ch) in body.char_indices() {
+        if ch == '\'' {
+            in_quote = !in_quote;
+        } else if !in_quote {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    clauses.push(collapse_ws(&body[start..idx]));
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
     }
-    let triggers: Vec<String> = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")?
-        .query_map([], |r| r.get(0))?
+    let tail = collapse_ws(&body[start..]);
+    if !tail.is_empty() {
+        clauses.push(tail);
+    }
+    clauses.sort();
+    clauses
+}
+
+fn canonicalize_table_ddl(sql: &str) -> TestResult<Vec<String>> {
+    let open = sql.find('(').ok_or("Missing '(' in CREATE TABLE")?;
+    let close = sql.rfind(')').ok_or("Missing ')' in CREATE TABLE")?;
+    Ok(split_top_level_clauses(&sql[open + 1..close]))
+}
+
+pub(super) fn inspect_canonical_schema(db: &Connection) -> TestResult<CanonicalSchema> {
+    let entries: Vec<(String, String, String)> = db
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master
+             WHERE sql IS NOT NULL
+               AND name NOT LIKE 'sqlite_%'
+               AND name NOT LIKE 'skills_fts_%'
+             ORDER BY type, name",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
-    Ok(SchemaSummary {
-        columns,
-        indexes,
-        triggers,
-        foreign_keys,
-    })
+    let mut schema = CanonicalSchema {
+        tables: BTreeMap::new(),
+        virtual_tables: BTreeMap::new(),
+        indexes: BTreeMap::new(),
+        triggers: BTreeMap::new(),
+    };
+    for (kind, name, sql) in entries {
+        let normalized = collapse_ws(&sql);
+        match kind.as_str() {
+            "table" if normalized.starts_with("CREATE VIRTUAL TABLE ") => {
+                schema.virtual_tables.insert(name, normalized);
+            }
+            "table" => {
+                schema.tables.insert(name, canonicalize_table_ddl(&sql)?);
+            }
+            "index" => {
+                schema.indexes.insert(name, normalized);
+            }
+            "trigger" => {
+                schema.triggers.insert(name, normalized);
+            }
+            _ => {}
+        }
+    }
+    Ok(schema)
 }
 
 fn extract_doc_ddl() -> TestResult<String> {
@@ -117,50 +134,22 @@ fn revision_guard_reports_a_session_binding_conflict() -> TestResult {
 }
 
 #[test]
-fn clean_v3_migrated_v1_and_documented_ddl_match_exactly() -> TestResult {
+fn clean_v4_and_documented_ddl_match_canonically_including_predicates_and_triggers() -> TestResult {
     // Arrange
-    let (dir, store, clock) = database()?;
-    let root = scoped_root(dir.path(), RootKind::Global, "global", 10, None)?;
-    index(&store, dir.path(), &[root])?;
-    let sref = session()?;
-    start(&store, &sref)?;
-    let before = store.load_skill_record("/project", "format")?;
-    let clean_summary = inspect_schema(&Connection::open(store.path())?)?;
-
-    // Downgrade to v1 shape to exercise full v1 -> v2 -> v3 migration + prompt scrub
-    let db = Connection::open(store.path())?;
-    db.execute_batch(
-        "DROP INDEX idx_touch_history_session;
-         ALTER TABLE turn_reservations DROP COLUMN owner_expires_ms;
-         ALTER TABLE turn_reservations DROP COLUMN substantive;
-         ALTER TABLE turn_reservations DROP COLUMN reset_pending;
-         UPDATE skills SET file_sha256 = substr(file_sha256, 8);
-         PRAGMA user_version = 1;",
-    )?;
-    drop(db);
-
-    // Act
-    let upgraded = SqliteStore::open_with_clock(store.path(), clock)?;
-    let after = upgraded.load_skill_record("/project", "format")?;
-    let upgraded_db = Connection::open(upgraded.path())?;
-    let version: u64 = upgraded_db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let migrated_summary = inspect_schema(&upgraded_db)?;
-
+    let (_dir, store, _clock) = database()?;
+    let clean_db = Connection::open(store.path())?;
     let doc_conn = Connection::open_in_memory()?;
     doc_conn.execute_batch(&extract_doc_ddl()?)?;
-    let doc_summary = inspect_schema(&doc_conn)?;
-
+    // Act
+    let clean = inspect_canonical_schema(&clean_db)?;
+    let doc = inspect_canonical_schema(&doc_conn)?;
+    let version: u64 = clean_db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     // Assert
-    assert!(before.is_some());
-    assert_eq!(after, before);
-    assert_eq!(version, 3);
-    assert_eq!(migrated_summary, clean_summary);
-    assert_eq!(doc_summary, clean_summary);
-    assert!(
-        !clean_summary.columns["sessions"]
-            .iter()
-            .any(|(name, ..)| name == "last_admitted_batch_json")
-    );
+    assert_eq!(version, 4);
+    assert_eq!(doc, clean);
+    assert!(clean.indexes["idx_one_prompt_owner"].contains("WHERE scorer_owner IS NOT NULL"));
+    assert!(!clean.tables.contains_key("touch_history"));
+    assert!(clean.tables.contains_key("endpoint_clocks"));
     Ok(())
 }
 

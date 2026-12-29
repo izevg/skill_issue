@@ -64,6 +64,7 @@ pub(super) fn probe(
 pub(super) fn backup(
     root: Node,
     directory: &Path,
+    cache_dir: &Path,
     req: &BackupCreateRequest,
 ) -> Result<String, ApplicationError> {
     let target = target(root, &req.target.target_rel_path)?;
@@ -72,12 +73,19 @@ pub(super) fn backup(
             req.target.target_rel_path.clone(),
         ));
     }
-    backups::create(directory, &target.file.path, req, SystemClock.now_ms())
+    backups::create(
+        directory,
+        cache_dir,
+        &target.file.path,
+        req,
+        SystemClock.now_ms(),
+    )
 }
 
 pub(super) fn replace(
     root: Node,
     directory: &Path,
+    cache_dir: &Path,
     req: &GuardedReplaceRequest,
 ) -> Result<PatchOutcome, ApplicationError> {
     if !walk::REPLACEMENT_AVAILABLE {
@@ -86,15 +94,16 @@ pub(super) fn replace(
     let target = target(root.duplicate()?, &req.target.target_rel_path)?;
     let parent = &target.parent;
     parent.file.lock().map_err(contain_io)?;
-    replace_locked(root, parent, directory, req)
+    replace_locked(root, parent, (directory, cache_dir), req)
 }
 
 fn replace_locked(
     root: Node,
     parent: &Node,
-    directory: &Path,
+    dirs: (&Path, &Path),
     req: &GuardedReplaceRequest,
 ) -> Result<PatchOutcome, ApplicationError> {
+    let (directory, cache_dir) = dirs;
     let path = &req.target.target_rel_path;
     if !verify_preimage(root.duplicate()?, path, &req.expected_pre)? {
         return Ok(PatchOutcome::PreImageMismatch);
@@ -112,7 +121,7 @@ fn replace_locked(
     if bytes.len() as u64 > SKILL_LIMIT || proposed != req.expected_post {
         return Ok(PatchOutcome::PostImageMismatch);
     }
-    backups::verify(directory, &file.path, req, &hash)?;
+    backups::verify(directory, cache_dir, &file.path, req, &hash)?;
     let recheck = || verify_preimage(root, path, &req.expected_pre);
     let Some(staged) = walk::replace(parent, "SKILL.md", &file, bytes, recheck)? else {
         return Ok(PatchOutcome::PreImageMismatch);

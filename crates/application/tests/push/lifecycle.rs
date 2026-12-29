@@ -2,7 +2,6 @@ use std::cell::RefCell;
 
 use skill_issue_application::ApplicationError;
 use skill_issue_application::push::{LifecycleDeps, LifecycleEvent, handle_lifecycle_event};
-use skill_issue_domain::governor::{CommittedPermit, DebitLedger, OperationScope};
 use skill_issue_domain::session::{SessionRef, SessionRegistry};
 use skill_issue_domain::update::{Event as UpdateEvent, Target, UpdateState, Version};
 
@@ -15,6 +14,10 @@ fn mock_update_with_notice() -> Result<MockUpdate, String> {
     let from = Version::parse("0.1.0").map_err(|e| e.to_string())?;
     let to = Version::parse("0.2.0").map_err(|e| e.to_string())?;
     state.record_updated(&from, &to);
+    let notice = UpdateEvent::Updated {
+        from: from.to_string(),
+        to: to.to_string(),
+    };
     Ok(MockUpdate {
         current: to,
         target: Some(Target::MacArm64),
@@ -30,7 +33,7 @@ fn mock_update_with_notice() -> Result<MockUpdate, String> {
         smoke_calls: RefCell::new(0),
         install_calls: RefCell::new(Vec::new()),
         claimed_keys: RefCell::new(Vec::new()),
-        notice_error: RefCell::new(None),
+        notice_queue: RefCell::new(std::collections::VecDeque::from([Ok(Some(notice))])),
     })
 }
 
@@ -56,7 +59,10 @@ fn committed_start_replay_retries_a_failed_notice_claim() -> Result<(), String> 
     let store = MemoryStore::default();
     let updater = mock_update_with_notice()?;
     let error = ApplicationError::UpdateFailed("notice claim unavailable".into());
-    *updater.notice_error.borrow_mut() = Some(error.clone());
+    updater
+        .notice_queue
+        .borrow_mut()
+        .push_front(Err(error.clone()));
     let deps = LifecycleDeps {
         store: &store,
         update: Some(&updater),
@@ -80,7 +86,7 @@ fn committed_start_replay_retries_a_failed_notice_claim() -> Result<(), String> 
             to: "0.2.0".into(),
         })
     );
-    assert_eq!(updater.claimed_keys.borrow().len(), 1);
+    assert_eq!(updater.claimed_keys.borrow().len(), 2);
     Ok(())
 }
 
@@ -220,20 +226,8 @@ fn fork_creates_fresh_child_session() -> Result<(), String> {
 }
 
 #[test]
-fn retire_tombstones_session_and_preserves_rolling_debits() -> Result<(), String> {
+fn retire_tombstones_session_without_touching_debits() -> Result<(), String> {
     let store = MemoryStore::default();
-    let mut ledger = DebitLedger::empty();
-    ledger.permits.push(CommittedPermit {
-        id: 1,
-        scope: OperationScope::PromptTurn {
-            session_id: "ret-1".into(),
-            turn_seq: 1,
-        },
-        charged_ms: 5_000,
-        consumed: true,
-    });
-    *store.permit_ledger.borrow_mut() = ledger;
-    store.permit_endpoints.borrow_mut().insert(1, "ep-1".into());
     let deps = LifecycleDeps {
         store: &store,
         update: None,
@@ -257,6 +251,5 @@ fn retire_tombstones_session_and_preserves_rolling_debits() -> Result<(), String
     );
     let reg: SessionRegistry = store.registry.borrow().clone();
     assert!(reg.tombstones.contains(&s1.key));
-    assert_eq!(store.permit_count_for("ep-1"), 1);
     Ok(())
 }

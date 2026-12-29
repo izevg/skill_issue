@@ -3,6 +3,8 @@ mod state;
 mod topic;
 mod turn;
 
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use skill_issue_application::{
     ApplicationError,
@@ -21,7 +23,7 @@ pub(super) use delivery::{
 };
 pub(super) use state::{registry, save_bindings, save_native_origins};
 pub(super) use topic::{load_debounce, mark_debounce, save_debounce, touch};
-pub(super) use turn::{claim_owner, finish, reserve, score, skip};
+pub(super) use turn::{claim_owner, fence_legacy_owners_v4, finish, reserve, score, skip};
 
 pub(super) fn pk(key: &SessionKey) -> String {
     sha256_hex(&key.canonical_session_key_bytes())
@@ -74,6 +76,96 @@ pub(super) fn migrate_session_pks_v3(db: &Connection) -> Result<(), ApplicationE
     Ok(())
 }
 
+fn legacy_pk(key: &SessionKey) -> String {
+    sha256_hex(format!("{:?}:{:?}", key.harness, key.host).as_bytes())
+}
+
+fn insert_pk_mapping(
+    map: &mut BTreeMap<String, String>,
+    stored_pk: Option<String>,
+    harness: &str,
+    host: &str,
+) -> Result<(), ApplicationError> {
+    let key = state::decode_key(harness, host)?;
+    let new_pk = pk(&key);
+    let old_pk = legacy_pk(&key);
+    if old_pk != new_pk {
+        map.insert(old_pk, new_pk.clone());
+    }
+    if let Some(prev) = stored_pk
+        && prev != new_pk
+    {
+        map.insert(prev, new_pk);
+    }
+    Ok(())
+}
+
+fn collect_live_pk_mappings(
+    db: &Connection,
+    map: &mut BTreeMap<String, String>,
+) -> Result<(), ApplicationError> {
+    let live_rows = rows(
+        db,
+        "SELECT session_pk, harness_id, host_session_id FROM sessions",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    for (stored_pk, harness, host) in live_rows {
+        insert_pk_mapping(map, Some(stored_pk), &harness, &host)?;
+    }
+    Ok(())
+}
+
+fn build_v4_pk_map(db: &Connection) -> Result<BTreeMap<String, String>, ApplicationError> {
+    let mut map = BTreeMap::new();
+    collect_live_pk_mappings(db, &mut map)?;
+    let retired_rows = rows(
+        db,
+        "SELECT harness_id, host_session_id FROM retired_sessions",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    for (harness, host) in retired_rows {
+        insert_pk_mapping(&mut map, None, &harness, &host)?;
+    }
+    Ok(map)
+}
+
+pub(super) fn rekey_lifecycle_receipts_v4(db: &Connection) -> Result<(), ApplicationError> {
+    let pk_map = build_v4_pk_map(db)?;
+    if pk_map.is_empty() {
+        return Ok(());
+    }
+    let receipts = rows(db, "SELECT event_key FROM lifecycle_receipts", [], |row| {
+        row.get::<_, String>(0)
+    })?;
+    for old_key in receipts {
+        let (kind, target_pk, generation, source): (String, String, u64, String) =
+            decode(&old_key)?;
+        let new_target = pk_map.get(&target_pk).cloned().unwrap_or(target_pk);
+        let new_source = if kind == "fork" {
+            pk_map.get(&source).cloned().unwrap_or(source)
+        } else {
+            source
+        };
+        let new_key = encode(&(kind, new_target, generation, new_source))?;
+        if new_key != old_key {
+            db.execute(
+                "UPDATE lifecycle_receipts SET event_key = ?2 WHERE event_key = ?1",
+                params![old_key, new_key],
+            )
+            .map_err(sql_error)?;
+        }
+    }
+    Ok(())
+}
+
 fn rekey_session_tables(
     db: &Connection,
     old_pk: &str,
@@ -87,7 +179,6 @@ fn rekey_session_tables(
         "UPDATE turn_reservations SET session_pk = ?2 WHERE session_pk = ?1",
         "UPDATE processed_events SET session_pk = ?2 WHERE session_pk = ?1",
         "UPDATE native_origins SET session_pk = ?2 WHERE session_pk = ?1",
-        "UPDATE touch_history SET session_pk = ?2 WHERE session_pk = ?1",
         "UPDATE state_events SET session_pk = ?2 WHERE session_pk = ?1",
         "UPDATE telemetry_events SET session_pk = ?2 WHERE session_pk = ?1",
     ];
@@ -104,6 +195,15 @@ pub(super) fn snapshot(
     now_ms: u64,
 ) -> Result<Option<SessionSnapshot>, ApplicationError> {
     let reg = state::selected_registry(db, Some(&pk(&target.key)))?;
+    snapshot_from_registry(db, &reg, target, now_ms)
+}
+
+pub(super) fn snapshot_from_registry(
+    db: &Connection,
+    reg: &SessionRegistry,
+    target: &SessionRef,
+    now_ms: u64,
+) -> Result<Option<SessionSnapshot>, ApplicationError> {
     let Some(state) = reg
         .sessions
         .get(&target.key)
@@ -111,7 +211,7 @@ pub(super) fn snapshot(
     else {
         return Ok(None);
     };
-    let focus = state::touch_projection(db, &pk(&target.key))?;
+    let focus = state.touch_focus();
     let (anchor, reset_pending) = topic::read(db, &pk(&target.key))?;
     let bindings = state
         .bindings
@@ -244,8 +344,6 @@ fn save_lifecycle(
 
 fn compact(db: &Connection, id: &str) -> Result<(), ApplicationError> {
     db.execute("DELETE FROM turn_reservations WHERE session_pk = ?1", [id])
-        .map_err(sql_error)?;
-    db.execute("DELETE FROM touch_history WHERE session_pk = ?1", [id])
         .map_err(sql_error)?;
     db.execute("DELETE FROM native_origins WHERE session_pk = ?1", [id])
         .map_err(sql_error)?;

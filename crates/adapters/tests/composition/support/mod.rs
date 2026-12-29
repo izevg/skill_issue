@@ -1,10 +1,12 @@
+pub mod sync;
+
 use std::{
     error::Error,
     io::{ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -17,6 +19,8 @@ use skill_issue_application::{
     ports::{ClockPort, ConfigPort, EndpointPrivacyPolicy, GlobalConfig, SystemOneEndpointConfig},
 };
 use skill_issue_domain::governor::ProjectInvocationOverride;
+
+pub use sync::BoundedBarrier;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -111,126 +115,175 @@ impl HttpReply {
 
 type HandlerFn = Arc<dyn Fn(usize, &str) -> HttpReply + Send + Sync>;
 
+struct ServerShared {
+    count: AtomicUsize,
+    active_workers: AtomicUsize,
+    stop: AtomicBool,
+    errors: Mutex<Vec<String>>,
+}
+
+impl ServerShared {
+    fn record_error(&self, message: String) {
+        let mut guard = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(message);
+    }
+}
+
 pub struct LoopbackServer {
     pub endpoint: SystemOneEndpointConfig,
-    count: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<ServerShared>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl LoopbackServer {
-    pub fn start(expected: usize, handler: HandlerFn) -> TestResult<Self> {
+    /// Starts an unbounded loopback HTTP server that keeps accepting requests until `finish()`
+    /// or `Drop`, capturing every extra request and propagating transport/worker errors (`R17`/`R18`).
+    pub fn start(handler: HandlerFn) -> TestResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
-        let count = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let cnt_bg = Arc::clone(&count);
-        let stop_bg = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            let mut workers = Vec::new();
-            let mut seq = 0_usize;
-            while seq < expected && !stop_bg.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let handler = Arc::clone(&handler);
-                        let cnt = Arc::clone(&cnt_bg);
-                        workers.push(thread::spawn(move || {
-                            serve_one(stream, seq, &handler, &cnt)
-                        }));
-                        seq += 1;
-                    }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-            for w in workers {
-                if w.join().is_err() {
-                    break;
-                }
-            }
+        let shared = Arc::new(ServerShared {
+            count: AtomicUsize::new(0),
+            active_workers: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+            errors: Mutex::new(Vec::new()),
         });
+        let bg = Arc::clone(&shared);
+        let handle = thread::spawn(move || accept_loop(listener, handler, bg));
         let url = format!("http://{addr}");
         let endpoint = SystemOneEndpointConfig::validate_new(&url, "systemone-2026-10", None)?;
         Ok(Self {
             endpoint,
-            count,
-            stop,
+            shared,
             handle: Some(handle),
         })
     }
 
     pub fn finish(mut self) -> TestResult<usize> {
-        self.stop.store(true, Ordering::SeqCst);
+        self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             handle.join().map_err(|_| "Loopback server panicked")?;
         }
-        Ok(self.count.load(Ordering::SeqCst))
+        let remaining = self.shared.active_workers.load(Ordering::SeqCst);
+        if remaining != 0 {
+            return Err(format!("Loopback server leaked {remaining} worker thread(s)").into());
+        }
+        let errors = self
+            .shared
+            .errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !errors.is_empty() {
+            return Err(format!("Loopback server errors: {}", errors.join("; ")).into());
+        }
+        Ok(self.shared.count.load(Ordering::SeqCst))
     }
 }
 
 impl Drop for LoopbackServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             drop(handle.join());
         }
     }
 }
 
-fn parse_content_length(head: &str) -> usize {
+fn accept_loop(listener: TcpListener, handler: HandlerFn, shared: Arc<ServerShared>) {
+    let mut workers = Vec::new();
+    let mut seq = 0_usize;
+    while !shared.stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let h = Arc::clone(&handler);
+                let s = Arc::clone(&shared);
+                s.active_workers.fetch_add(1, Ordering::SeqCst);
+                workers.push(thread::spawn(move || serve_one(stream, seq, &h, &s)));
+                seq += 1;
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => {
+                shared.record_error(format!("accept failed: {err}"));
+                break;
+            }
+        }
+    }
+    for worker in workers {
+        if worker.join().is_err() {
+            shared.record_error("loopback worker panicked".into());
+        }
+    }
+}
+
+fn parse_content_length(head: &str) -> Result<usize, String> {
     for line in head.lines() {
         if let Some((k, v)) = line.split_once(':')
             && k.eq_ignore_ascii_case("content-length")
-            && let Ok(len) = v.trim().parse::<usize>()
         {
-            return len;
+            return v
+                .trim()
+                .parse::<usize>()
+                .map_err(|err| format!("invalid Content-Length: {err}"));
         }
     }
-    0
+    Ok(0)
 }
 
-fn read_http_body(stream: &mut TcpStream) -> Option<String> {
-    if stream.set_nonblocking(false).is_err()
-        || stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .is_err()
-    {
-        return None;
-    }
+fn read_http_body(stream: &mut TcpStream) -> Result<String, String> {
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| format!("set_nonblocking: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("set_write_timeout: {e}"))?;
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 4096];
     let mut header_end = None;
     let mut content_len = 0_usize;
     loop {
-        let Ok(n) = stream.read(&mut chunk) else {
-            return None;
-        };
+        let n = stream.read(&mut chunk).map_err(|e| format!("read: {e}"))?;
         if n == 0 {
-            return None;
+            return Err("unexpected EOF reading HTTP request".into());
         }
         buf.extend_from_slice(&chunk[..n]);
         if header_end.is_none()
             && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
         {
             header_end = Some(pos + 4);
-            content_len = parse_content_length(&String::from_utf8_lossy(&buf[..pos]));
+            content_len = parse_content_length(&String::from_utf8_lossy(&buf[..pos]))?;
         }
         if let Some(end) = header_end
             && buf.len() >= end + content_len
         {
-            return Some(String::from_utf8_lossy(&buf[end..end + content_len]).into_owned());
+            return Ok(String::from_utf8_lossy(&buf[end..end + content_len]).into_owned());
         }
     }
 }
 
-fn serve_one(mut stream: TcpStream, seq: usize, handler: &HandlerFn, cnt: &Arc<AtomicUsize>) {
-    let Some(body) = read_http_body(&mut stream) else {
-        return;
+struct WorkerSlot<'a>(&'a AtomicUsize);
+
+impl Drop for WorkerSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn serve_one(mut stream: TcpStream, seq: usize, handler: &HandlerFn, shared: &ServerShared) {
+    let _slot = WorkerSlot(&shared.active_workers);
+    let body = match read_http_body(&mut stream) {
+        Ok(body) => body,
+        Err(err) => {
+            shared.record_error(format!("worker {seq} read failed: {err}"));
+            return;
+        }
     };
-    cnt.fetch_add(1, Ordering::SeqCst);
+    shared.count.fetch_add(1, Ordering::SeqCst);
     let reply = handler(seq, &body);
     let mut raw = format!(
         "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -242,7 +295,10 @@ fn serve_one(mut stream: TcpStream, seq: usize, handler: &HandlerFn, cnt: &Arc<A
     }
     raw.push_str("\r\n");
     raw.push_str(&reply.body);
-    if stream.write_all(raw.as_bytes()).is_ok() {
-        drop(stream.flush());
+    if let Err(err) = stream
+        .write_all(raw.as_bytes())
+        .and_then(|()| stream.flush())
+    {
+        shared.record_error(format!("worker {seq} write failed: {err}"));
     }
 }

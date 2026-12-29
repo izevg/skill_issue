@@ -1,44 +1,15 @@
 mod terminal_guards;
 
-use super::{compact, require_applied};
+use super::{compact, require_applied, setup_started_registry as setup_registry};
 use skill_issue_domain::DomainError;
 use skill_issue_domain::governor::{
     NativeOrigin, NativePromotionInput, VerifiedNativeReadWitness, Visibility,
     classify_shell_command, verify_native_promotion,
 };
 use skill_issue_domain::session::{
-    ActiveCatalog, CatalogEntry, DeliveryChannel, EventReceipt, HarnessNamespace, NativeReadReport,
-    PendingSlot, ScopeKey, SessionRef, SessionRegistry, SkillKey, TerminalPayload, TerminalReport,
-    TransitionOutcome,
+    DeliveryChannel, NativeReadReport, PendingSlot, SessionRef, SessionRegistry, SkillKey,
+    TerminalPayload, TerminalReport, TransitionOutcome,
 };
-
-fn setup_registry() -> Result<(SessionRegistry, SessionRef, SkillKey), DomainError> {
-    let key = SkillKey::new("global", "rust", "v1");
-    let mut catalog = ActiveCatalog {
-        revision: 1,
-        ..ActiveCatalog::default()
-    };
-    catalog.entries.insert(
-        key.slot_id(),
-        CatalogEntry::global(key.clone(), "sha256:ok", 120, true),
-    );
-    let mut reg = SessionRegistry::new(catalog);
-    let target = SessionRef::try_root(
-        HarnessNamespace::Codex,
-        ScopeKey::new("/repo", "wt-main"),
-        "s1",
-    )?;
-    let outcome = reg.start_session(
-        target.clone(),
-        EventReceipt::Start {
-            source_id: "st".to_string(),
-        },
-        1_000,
-        1_000,
-    )?;
-    require_applied(outcome, "fixture session start")?;
-    Ok((reg, target, key))
-}
 
 fn native_slot(inv: u64, deadline_ms: i64) -> PendingSlot {
     PendingSlot {

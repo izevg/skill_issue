@@ -1,17 +1,11 @@
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
 use skill_issue_application::ApplicationError;
 use skill_issue_domain::{
     governor::{TouchFocus, TouchSet, touch_set::observe_touch},
     session::{SessionRef, SessionState},
 };
 
-use super::{encode, sql_error};
-
-#[derive(Deserialize, Serialize)]
-enum FocusEvent {
-    Touch { strong: u64, weak: u64, at: u64 },
-}
+use super::sql_error;
 
 pub(super) fn restore(
     db: &Connection,
@@ -23,10 +17,7 @@ pub(super) fn restore(
     Ok(state)
 }
 
-pub(in crate::sqlite_store::session) fn touch_projection(
-    db: &Connection,
-    id: &str,
-) -> Result<TouchFocus, ApplicationError> {
+fn touch_projection(db: &Connection, id: &str) -> Result<TouchFocus, ApplicationError> {
     db.query_row(
         "SELECT touch_strong_mask, touch_weak_mask, touch_covered_mask, touch_revision, touch_expires_ms
          FROM sessions WHERE session_pk = ?1",
@@ -76,23 +67,7 @@ pub(in crate::sqlite_store::session) fn record_touch(
 ) -> Result<(), ApplicationError> {
     let previous = touch_projection(db, id)?;
     let next = observe_touch(previous, touch, at);
-    if next.expires_ms != previous.expires_ms {
-        db.execute("DELETE FROM touch_history WHERE session_pk = ?1", [id])
-            .map_err(sql_error)?;
-    }
     if next != previous {
-        db.execute(
-            "INSERT INTO touch_history (session_pk, event_json) VALUES (?1, ?2)",
-            params![
-                id,
-                encode(&FocusEvent::Touch {
-                    strong: touch.strong,
-                    weak: touch.weak,
-                    at,
-                })?
-            ],
-        )
-        .map_err(sql_error)?;
         save_focus(db, id, next)?;
     }
     db.execute(
@@ -107,13 +82,6 @@ pub(in crate::sqlite_store::session) fn prune_expired(
     db: &Connection,
     now: i64,
 ) -> Result<(), ApplicationError> {
-    db.execute(
-        "DELETE FROM touch_history WHERE session_pk IN (
-            SELECT session_pk FROM sessions WHERE touch_expires_ms > 0 AND touch_expires_ms <= ?1
-        )",
-        [now],
-    )
-    .map_err(sql_error)?;
     db.execute(
         "UPDATE sessions SET touch_revision = touch_revision + (touch_strong_mask != 0 OR touch_weak_mask != 0),
          touch_strong_mask = 0, touch_weak_mask = 0, touch_expires_ms = 0

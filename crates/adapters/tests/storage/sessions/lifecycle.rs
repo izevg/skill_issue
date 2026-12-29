@@ -77,7 +77,7 @@ fn fork_preserves_parent_focus_without_inheriting_it() -> TestResult {
 }
 
 #[test]
-fn focus_history_replaces_expired_windows_and_prunes_an_idle_window() -> TestResult {
+fn focus_state_replaces_expired_windows_and_clears_when_idle() -> TestResult {
     // Arrange
     let (_dir, store, clock) = database()?;
     let target = session()?;
@@ -85,12 +85,6 @@ fn focus_history_replaces_expired_windows_and_prunes_an_idle_window() -> TestRes
     store.record_workspace_touch(&target, "previous", TouchSet { strong: 1, weak: 0 }, 10)?;
     let boundary = 300_010;
     clock.set(boundary);
-    let db = rusqlite::Connection::open(store.path())?;
-    let count = || {
-        db.query_row("SELECT COUNT(*) FROM touch_history", [], |row| {
-            row.get::<_, u64>(0)
-        })
-    };
     // Act
     store.record_workspace_touch(
         &target,
@@ -105,16 +99,94 @@ fn focus_history_replaces_expired_windows_and_prunes_an_idle_window() -> TestRes
         TouchSet { strong: 2, weak: 0 },
         boundary + 1,
     )?;
-    let rows = count()?;
-    let snapshot = store
-        .load_session_snapshot(&target, boundary)?
+    let active = store
+        .load_session_snapshot(&target, boundary + 1)?
         .ok_or("Missing session")?;
-    let pruned = store.prune_sessions(i64::try_from(boundary + 300_000)?)?;
-    let remaining = count()?;
+    clock.set(boundary + 300_002);
+    let pruned = store.prune_sessions()?;
+    let idle = store
+        .load_session_snapshot(&target, boundary + 300_002)?
+        .ok_or("Missing session after idle")?;
     // Assert
-    assert_eq!(rows, 1);
-    assert_eq!(snapshot.focus.map(|focus| focus.strong()), Some(2));
+    assert_eq!(active.focus.map(|focus| focus.strong()), Some(2));
     assert_eq!(pruned, 0);
-    assert_eq!(remaining, 0);
+    assert_eq!(idle.focus, None);
+    Ok(())
+}
+
+#[test]
+fn delayed_write_lock_samples_post_lock_trusted_clock_on_prune() -> TestResult {
+    // Arrange
+    let (_dir, store, clock) = database()?;
+    clock.set(1_000);
+    let target = session()?;
+    start(&store, &target)?;
+    let locker = rusqlite::Connection::open(store.path())?;
+    locker.execute_batch("BEGIN IMMEDIATE;")?;
+    let store_bg = store.clone();
+    let handle = std::thread::spawn(move || store_bg.prune_sessions());
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let retire_at = u64::try_from(1_000 + skill_issue_domain::session::SESSION_RETIRE_TTL_MS)?;
+    clock.set(retire_at);
+    locker.execute_batch("ROLLBACK;")?;
+    drop(locker);
+    // Act
+    let pruned = handle
+        .join()
+        .map_err(|_| "Delayed prune thread panicked")??;
+    // Assert
+    assert_eq!(pruned, 1);
+    Ok(())
+}
+
+#[test]
+fn delayed_write_lock_on_snapshot_samples_post_lock_trusted_clock_for_expiry() -> TestResult {
+    use skill_issue_application::ports::{LoadStageCommit, LoadStageOutcome};
+    use skill_issue_domain::session::{BindingStatus, DeliveryChannel, PendingSlot};
+
+    // Arrange
+    let (dir, store, clock) = database()?;
+    clock.set(1_000);
+    let (root, target, row) = super::indexed_session(&store, dir.path())?;
+    let staged = store.stage_load_request(&LoadStageCommit {
+        session: target.clone(),
+        key: row.key.clone(),
+        root,
+        rel_path: row.rel_path.clone(),
+        resources: row.resources.clone(),
+        event_ts_ms: 1_000,
+        slot: PendingSlot {
+            invocation_id: 42,
+            channel: DeliveryChannel::Mcp,
+            version_hash: row.key.version_hash,
+            generation: target.generation,
+            expected_bytes: row.bytes,
+            expected_digest: row.digest,
+            deadline_ms: 5_000,
+            whole_file: true,
+            tool_id: None,
+        },
+    })?;
+    let locker = rusqlite::Connection::open(store.path())?;
+    locker.execute_batch("BEGIN IMMEDIATE;")?;
+    clock.set(5_001);
+    let store_bg = store.clone();
+    let target_bg = target.clone();
+    let handle = std::thread::spawn(move || store_bg.load_session_snapshot(&target_bg, 5_001));
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    clock.set(4_999);
+    locker.execute_batch("ROLLBACK;")?;
+    drop(locker);
+    // Act
+    let snap = handle
+        .join()
+        .map_err(|_| "Delayed snapshot thread panicked")??
+        .ok_or("Missing session snapshot")?;
+    // Assert
+    assert_eq!(staged, LoadStageOutcome::Staged);
+    assert!(matches!(
+        snap.bindings[0].status,
+        BindingStatus::LoadPending(_)
+    ));
     Ok(())
 }

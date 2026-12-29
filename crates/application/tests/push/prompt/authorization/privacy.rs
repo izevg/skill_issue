@@ -82,6 +82,15 @@ fn candidate() -> ScoredCandidateItem {
     }
 }
 
+fn eval_privacy(
+    f: &PrivacyFixture,
+    rendered: &ApprovedJudgeState,
+    item: ScoredCandidateItem,
+) -> (Result<(), BatchRunError>, usize, usize) {
+    let result = f.run(rendered, item);
+    (result, *f.cache.get_calls.borrow(), f.scorer.total_posts())
+}
+
 #[test]
 fn matching_policy_can_still_deny_the_current_request() -> Result<(), String> {
     let mut f = PrivacyFixture::new()?;
@@ -89,14 +98,16 @@ fn matching_policy_can_still_deny_the_current_request() -> Result<(), String> {
     f.cfg.privacy.allow_project_instructions = true;
     let rendered = state("SQL query", &f.cfg.privacy)?;
 
-    let result = f.run(&rendered, candidate());
+    let outcome = eval_privacy(&f, &rendered, candidate());
 
     assert_eq!(
-        result,
-        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+        outcome,
+        (
+            Err(BatchRunError::Skipped(SkipReason::PreflightDenied)),
+            0,
+            0
+        )
     );
-    assert_eq!(*f.cache.get_calls.borrow(), 0);
-    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -106,14 +117,16 @@ fn matching_policy_can_still_deny_catalog_metadata() -> Result<(), String> {
     f.cfg.privacy.allow_catalog_metadata = false;
     let rendered = state("SQL query", &f.cfg.privacy)?;
 
-    let result = f.run(&rendered, candidate());
+    let outcome = eval_privacy(&f, &rendered, candidate());
 
     assert_eq!(
-        result,
-        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+        outcome,
+        (
+            Err(BatchRunError::Skipped(SkipReason::PreflightDenied)),
+            0,
+            0
+        )
     );
-    assert_eq!(*f.cache.get_calls.borrow(), 0);
-    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -145,14 +158,16 @@ fn judge_state_approved_by_a_stale_policy_is_denied() -> Result<(), String> {
     let rendered = state("SQL query", &f.cfg.privacy)?;
     f.cfg.privacy.policy_revision += 1;
 
-    let result = f.run(&rendered, candidate());
+    let outcome = eval_privacy(&f, &rendered, candidate());
 
     assert_eq!(
-        result,
-        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+        outcome,
+        (
+            Err(BatchRunError::Skipped(SkipReason::PreflightDenied)),
+            0,
+            0
+        )
     );
-    assert_eq!(*f.cache.get_calls.borrow(), 0);
-    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -165,14 +180,16 @@ fn private_key_marker_in_candidate_name_is_denied() -> Result<(), String> {
         ..candidate()
     };
 
-    let result = f.run(&rendered, item);
+    let outcome = eval_privacy(&f, &rendered, item);
 
     assert_eq!(
-        result,
-        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+        outcome,
+        (
+            Err(BatchRunError::Skipped(SkipReason::PreflightDenied)),
+            0,
+            0
+        )
     );
-    assert_eq!(*f.cache.get_calls.borrow(), 0);
-    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -186,14 +203,16 @@ fn configured_secret_in_candidate_description_is_denied() -> Result<(), String> 
         ..candidate()
     };
 
-    let result = f.run(&rendered, item);
+    let outcome = eval_privacy(&f, &rendered, item);
 
     assert_eq!(
-        result,
-        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+        outcome,
+        (
+            Err(BatchRunError::Skipped(SkipReason::PreflightDenied)),
+            0,
+            0
+        )
     );
-    assert_eq!(*f.cache.get_calls.borrow(), 0);
-    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -207,14 +226,16 @@ fn endpoint_credential_in_rendered_state_is_denied() -> Result<(), String> {
     );
     let rendered = state(SYNTHETIC_SECRET, &f.cfg.privacy)?;
 
-    let result = f.run(&rendered, candidate());
+    let outcome = eval_privacy(&f, &rendered, candidate());
 
     assert_eq!(
-        result,
-        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+        outcome,
+        (
+            Err(BatchRunError::Skipped(SkipReason::PreflightDenied)),
+            0,
+            0
+        )
     );
-    assert_eq!(*f.cache.get_calls.borrow(), 0);
-    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 
@@ -226,14 +247,16 @@ fn configured_secret_in_model_pin_is_denied() -> Result<(), String> {
         SystemOneEndpointConfig::validate_new("https://scorer.example", SYNTHETIC_SECRET, None);
     let rendered = state("SQL query", &f.cfg.privacy)?;
 
-    let result = f.run(&rendered, candidate());
+    let outcome = eval_privacy(&f, &rendered, candidate());
 
     assert_eq!(
-        result,
-        Err(BatchRunError::Skipped(SkipReason::PreflightDenied))
+        outcome,
+        (
+            Err(BatchRunError::Skipped(SkipReason::PreflightDenied)),
+            0,
+            0
+        )
     );
-    assert_eq!(*f.cache.get_calls.borrow(), 0);
-    assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
 }
 

@@ -30,5 +30,5 @@ pub fn adapter_for(id: HarnessId) -> Box<dyn HarnessAdapter> {
 fn validate_runtime_config(
     config: &dyn skill_issue_application::ports::ConfigPort,
 ) -> Result<(), skill_issue_application::ApplicationError> {
-    skill_issue_application::scoring::validate_startup_config(config, false).map(|_| ())
+    skill_issue_application::scoring::validate_startup_config(config).map(|_| ())
 }

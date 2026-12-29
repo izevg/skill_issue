@@ -93,7 +93,11 @@ pub(super) fn map_search_error(
         BatchRunError::Skipped(reason) => {
             map_skipped_search_error(deps, snapshot, req, eligible, reason)
         }
-        BatchRunError::Transport(_) => lexical_fallback(deps, snapshot, req, eligible, "transport"),
+        BatchRunError::Transport(detail) => {
+            let reason =
+                crate::scoring::public_transport_diagnostic(&detail).unwrap_or("transport");
+            lexical_fallback(deps, snapshot, req, eligible, reason)
+        }
         BatchRunError::AuthFailed(detail) => Err(ApplicationError::ScorerAuthFailed(detail)),
         BatchRunError::TransportPolicyDenied(detail) => {
             Err(ApplicationError::ScorerTransportPolicyDenied(detail))

@@ -49,40 +49,17 @@ pub fn scope_digest_for_bound(session: &SessionRef) -> String {
     session.canonical_bound_scope_key()
 }
 
-/// Single authoritative startup configuration validation gate (`M14`).
+/// Single authoritative startup configuration validation gate (`M14`, `R13`).
 ///
-/// Validates `SYSTEMONE_MODEL_URL`, `SYSTEMONE_MODEL_PIN`, and optional credential whenever
-/// online scoring is enabled (`!explicit_offline && cfg.scorer_enabled`). Explicit offline
-/// mode (`scorer.enabled = false` or `--offline`) skips mandatory endpoint validation.
+/// Validates `SYSTEMONE_MODEL_URL`, `SYSTEMONE_MODEL_PIN`, and any configured credential
+/// unconditionally at startup, `doctor`, CLI, and MCP initialization regardless of
+/// `scorer.enabled`. Live hook execution catches failures and fails open with a diagnostic.
 pub fn validate_startup_config(
     config_port: &dyn ConfigPort,
-    explicit_offline: bool,
-) -> Result<(GlobalConfig, Option<SystemOneEndpointConfig>), ApplicationError> {
+) -> Result<(GlobalConfig, SystemOneEndpointConfig), ApplicationError> {
     let cfg = config_port.load_global_config()?;
-    if explicit_offline || !cfg.scorer_enabled {
-        return Ok((cfg, None));
-    }
     let endpoint = config_port.load_endpoint_config()?;
-    Ok((cfg, Some(endpoint)))
-}
-
-/// Resolves global config plus optional endpoint for status reporting (`M14`).
-///
-/// Enforces mandatory endpoint config when online (`scorer_enabled == true`), and surfaces a
-/// valid configured endpoint if present while degrading `ScorerConfigInvalid` to `None` when
-/// explicitly offline (`scorer_enabled == false`).
-pub fn load_status_config(
-    config_port: &dyn ConfigPort,
-) -> Result<(GlobalConfig, Option<SystemOneEndpointConfig>), ApplicationError> {
-    let (cfg, validated) = validate_startup_config(config_port, false)?;
-    if validated.is_some() || cfg.scorer_enabled {
-        return Ok((cfg, validated));
-    }
-    match config_port.load_endpoint_config() {
-        Ok(ep) => Ok((cfg, Some(ep))),
-        Err(ApplicationError::ScorerConfigInvalid(_)) => Ok((cfg, None)),
-        Err(err) => Err(err),
-    }
+    Ok((cfg, endpoint))
 }
 
 /// Returns the isolated namespace digest for unbound pull searches.

@@ -1,15 +1,14 @@
-//! Probes `P6`-`P9` and `M02`, `M03`, `M09`, `M10`, `M13`, `M14`.
+//! Probes `P6`-`P9` and single-invariant `M02`, `M03`, `M09`, `M10`, `M13` checks (`R15`).
 
 use std::{fs, path::Path, sync::Arc};
 
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::json;
 use skill_issue_adapters::{
     clock::SystemClock, config::AppPaths, library_fs::ContainedLibraryFs,
     scorer_cache::SqliteScorerCache, sqlite_store::SqliteStore,
 };
 use skill_issue_application::{
-    ApplicationError,
     ports::{
         ClockPort, LifecycleCommitOutcome, LifecycleTransition, LoadStageOutcome, ScorerCachePort,
         SessionEventMeta, StateStorePort,
@@ -26,19 +25,13 @@ use skill_issue_domain::{
 };
 
 use crate::{
-    CompositionEnv, HttpReply, LoopbackServer, TestResult, full_terminal, stage_commit,
-    timeout_terminal,
+    CompositionEnv, HttpReply, LoopbackServer, TestResult, decode_hook_context, decode_mcp_text,
+    full_terminal, stage_commit, timeout_terminal,
 };
-
-fn decode_mcp_text(frame: &Value) -> TestResult<Value> {
-    let text = frame["result"]["content"][0]["text"]
-        .as_str()
-        .ok_or("missing MCP text content")?;
-    Ok(serde_json::from_str(text)?)
-}
 
 #[test]
 fn p6_replay_horizon_and_future_skew_rejected_before_prune_and_after_restart() -> TestResult {
+    // Arrange
     let now = PRUNE_HORIZON_MS + 100_000;
     let (server, env) = CompositionEnv::build_idle(u64::try_from(now)?, &[])?;
     let target = SessionRef::try_root(
@@ -53,7 +46,7 @@ fn p6_replay_horizon_and_future_skew_rejected_before_prune_and_after_restart() -
             event_ts_ms: ts,
         })
     };
-
+    // Act
     let ancient = env.store.apply_lifecycle(&start_at("old", 1))?;
     let exact_horizon = env.store.apply_lifecycle(&start_at("edge-old", 100_000))?;
     let future = env
@@ -62,8 +55,9 @@ fn p6_replay_horizon_and_future_skew_rejected_before_prune_and_after_restart() -
     let reopened = SqliteStore::open_with_clock(env.store.path(), env.clock.clone())?;
     let ancient_after_reopen = reopened.apply_lifecycle(&start_at("old-2", 50_000))?;
     let valid_edge = reopened.apply_lifecycle(&start_at("ok", now + MAX_FUTURE_SKEW_MS))?;
-    assert_eq!(server.finish()?, 0);
-
+    let posts = server.finish()?;
+    // Assert
+    assert_eq!(posts, 0);
     assert_eq!(ancient, LifecycleCommitOutcome::Rejected);
     assert_eq!(exact_horizon, LifecycleCommitOutcome::Rejected);
     assert_eq!(future, LifecycleCommitOutcome::Rejected);
@@ -74,6 +68,7 @@ fn p6_replay_horizon_and_future_skew_rejected_before_prune_and_after_restart() -
 
 #[test]
 fn p7_trusted_clock_governs_receipt_and_timeout_boundaries() -> TestResult {
+    // Arrange
     let (server, env) = CompositionEnv::build_idle(
         2_000,
         &[("sql-opt", "SQL tuning"), ("rust-opt", "Rust tuning")],
@@ -86,29 +81,23 @@ fn p7_trusted_clock_governs_receipt_and_timeout_boundaries() -> TestResult {
         .store
         .load_skill_record("/project", "rust-opt")?
         .ok_or("Missing rust-opt")?;
-    assert_eq!(
-        env.store.stage_load_request(&stage_commit(
-            &env.session,
-            &env.root,
-            &sql,
-            1,
-            2_000,
-            5_000
-        ))?,
-        LoadStageOutcome::Staged
-    );
-    assert_eq!(
-        env.store.stage_load_request(&stage_commit(
-            &env.session,
-            &env.root,
-            &rust,
-            2,
-            2_000,
-            5_000
-        ))?,
-        LoadStageOutcome::Staged
-    );
-
+    let staged_sql = env.store.stage_load_request(&stage_commit(
+        &env.session,
+        &env.root,
+        &sql,
+        1,
+        2_000,
+        5_000,
+    ))?;
+    let staged_rust = env.store.stage_load_request(&stage_commit(
+        &env.session,
+        &env.root,
+        &rust,
+        2,
+        2_000,
+        5_000,
+    ))?;
+    // Act
     let future_receipt = env.store.apply_load_terminal_report(&full_terminal(
         &env.session,
         &sql,
@@ -131,8 +120,11 @@ fn p7_trusted_clock_governs_receipt_and_timeout_boundaries() -> TestResult {
     let past_deadline_timeout =
         env.store
             .apply_load_terminal_report(&timeout_terminal(&env.session, &rust, 2, 5_001))?;
-    assert_eq!(server.finish()?, 0);
-
+    let posts = server.finish()?;
+    // Assert
+    assert_eq!(staged_sql, LoadStageOutcome::Staged);
+    assert_eq!(staged_rust, LoadStageOutcome::Staged);
+    assert_eq!(posts, 0);
     assert_eq!(future_receipt, TransitionOutcome::NoOp);
     assert_eq!(exact_timeout_rejected, TransitionOutcome::NoOp);
     assert_eq!(exact_receipt_ok, TransitionOutcome::Applied);
@@ -142,11 +134,11 @@ fn p7_trusted_clock_governs_receipt_and_timeout_boundaries() -> TestResult {
 
 #[test]
 fn p8_mcp_load_pending_expires_on_status_blocks_late_callback_and_allows_retry() -> TestResult {
+    // Arrange
     let (server, env) = CompositionEnv::build_idle(10_000, &[("sql-opt", "SQL tuning")])?;
+    // Act
     let load1 =
         decode_mcp_text(&env.mcp_call("load_skill", json!({"skill_id": "sql-opt"}), true)?)?;
-    assert_eq!(load1["delivery_state"], "load_requested", "load1={load1}");
-
     env.clock.set(15_001);
     let status = decode_mcp_text(&env.mcp_call("skill_status", json!({}), true)?)?;
     let sql = env
@@ -162,8 +154,10 @@ fn p8_mcp_load_pending_expires_on_status_blocks_late_callback_and_allows_retry()
     ))?;
     let retry =
         decode_mcp_text(&env.mcp_call("load_skill", json!({"skill_id": "sql-opt"}), true)?)?;
-    assert_eq!(server.finish()?, 0);
-
+    let posts = server.finish()?;
+    // Assert
+    assert_eq!(posts, 0);
+    assert_eq!(load1["delivery_state"], "load_requested");
     assert_eq!(status["session"]["skills"][0]["delivery_state"], "unknown");
     assert_eq!(late, TransitionOutcome::NoOp);
     assert_eq!(retry["delivery_state"], "load_requested");
@@ -172,13 +166,11 @@ fn p8_mcp_load_pending_expires_on_status_blocks_late_callback_and_allows_retry()
 
 #[test]
 fn p9_and_m10_injective_scope_and_session_keys_isolate_colon_collisions() -> TestResult {
+    // Arrange
     let a = SessionRef::try_root(HarnessNamespace::Codex, ScopeKey::new("/repo:x", "y"), "s1")?;
     let b = SessionRef::try_root(HarnessNamespace::Codex, ScopeKey::new("/repo", "x:y"), "s1")?;
     let dir = tempfile::tempdir()?;
     let cache = SqliteScorerCache::new(dir.path().join("scores.sqlite3"));
-
-    let digest_a = scope_digest_for_bound(&a);
-    let digest_b = scope_digest_for_bound(&b);
     let make_key = |scope: String| AbstractCacheKey {
         schema_version: 2,
         endpoint_key: "ep".into(),
@@ -193,16 +185,21 @@ fn p9_and_m10_injective_scope_and_session_keys_isolate_colon_collisions() -> Tes
         authorized_request_bodies: Vec::new(),
         choice_groups: Vec::new(),
     };
+    // Act
+    let digest_a = scope_digest_for_bound(&a);
+    let digest_b = scope_digest_for_bound(&b);
     let batch_a = cache.batch_key_digest(&make_key(digest_a.clone()));
     let batch_b = cache.batch_key_digest(&make_key(digest_b.clone()));
-
+    // Assert
     assert_ne!(digest_a, digest_b);
     assert_ne!(batch_a, batch_b);
     Ok(())
 }
 
 #[test]
-fn m02_m03_m09_retire_topic_reset_and_verified_host_turn_key() -> TestResult {
+fn m03_and_m09_topic_reset_deactivates_prior_recommendation_and_encodes_verified_host_turn_key()
+-> TestResult {
+    // Arrange
     let handler = Arc::new(|seq: usize, _body: &str| {
         if seq == 0 {
             HttpReply::ok_json(
@@ -215,8 +212,7 @@ fn m02_m03_m09_retire_topic_reset_and_verified_host_turn_key() -> TestResult {
         }
     });
     let t0 = SystemClock.now_ms();
-    let t0_i64 = i64::try_from(t0)?;
-    let server = LoopbackServer::start(2, handler)?;
+    let server = LoopbackServer::start(handler)?;
     let mut env = CompositionEnv::build(
         t0,
         &[
@@ -226,13 +222,14 @@ fn m02_m03_m09_retire_topic_reset_and_verified_host_turn_key() -> TestResult {
         server.endpoint.clone(),
     )?;
     env.config.cache_ttl_ms = 0;
-
+    // Act
     let first = env.run_prompt("p1", Some("host/turn+1"), "tune alpha database")?;
+    let first_ctx = decode_hook_context(&first)?;
     let duplicate_host = env.run_prompt("p1-conflict", Some("host/turn+1"), "other prompt")?;
     env.clock.set(t0 + 5_000);
     let second = env.run_prompt("p2", None, "render beta graphics shaders")?;
+    let second_ctx = decode_hook_context(&second)?;
     let posts = server.finish()?;
-
     let db = Connection::open(env.store.path())?;
     let turn_keys: Vec<String> = db
         .prepare("SELECT turn_key FROM verdict_ledger ORDER BY turn_seq")?
@@ -247,7 +244,34 @@ fn m02_m03_m09_retire_topic_reset_and_verified_host_turn_key() -> TestResult {
         .iter()
         .find(|b| b.key.skill_id == "alpha")
         .ok_or("Missing alpha binding")?;
+    let expected_host = host_turn_key("host/turn+1").ok_or("Expected host turn key")?;
+    // Assert
+    assert_eq!(
+        first_ctx,
+        "Relevant skills:\n- Required: alpha \u{2014} alpha\nLoad with load_skill(skill_id).\n"
+    );
+    assert_eq!(duplicate_host.stdout, "");
+    assert_eq!(
+        second_ctx,
+        "Relevant skills:\n- Required: beta \u{2014} beta\nLoad with load_skill(skill_id).\n"
+    );
+    assert_eq!(posts, 2);
+    assert_eq!(turn_keys.len(), 2);
+    assert_eq!(turn_keys[0], expected_host);
+    assert!(turn_keys[1].starts_with("syn:"));
+    assert_eq!(alpha_binding.status, BindingStatus::Deactivated);
+    assert_eq!(alpha_binding.last_recommended_turn, None);
+    assert!(!alpha_binding.reentry_armed);
+    Ok(())
+}
 
+#[test]
+fn m02_retire_rejects_active_session_until_idle_ttl_elapses() -> TestResult {
+    // Arrange
+    let t0 = SystemClock.now_ms();
+    let t0_i64 = i64::try_from(t0)?;
+    let (server, env) = CompositionEnv::build_idle(t0, &[("alpha", "alpha database tuning")])?;
+    // Act
     let early_retire =
         env.store
             .apply_lifecycle(&LifecycleTransition::Retire(SessionEventMeta {
@@ -255,7 +279,7 @@ fn m02_m03_m09_retire_topic_reset_and_verified_host_turn_key() -> TestResult {
                 source_id: "ret-early".into(),
                 event_ts_ms: t0_i64 + 5_000,
             }))?;
-    let expire_at = t0_i64 + 5_000 + SESSION_RETIRE_TTL_MS;
+    let expire_at = t0_i64 + SESSION_RETIRE_TTL_MS;
     env.clock.set(u64::try_from(expire_at)?);
     let valid_retire =
         env.store
@@ -264,18 +288,9 @@ fn m02_m03_m09_retire_topic_reset_and_verified_host_turn_key() -> TestResult {
                 source_id: "ret-ok".into(),
                 event_ts_ms: expire_at,
             }))?;
-
-    let expected_host = host_turn_key("host/turn+1").ok_or("Expected host turn key")?;
-    assert!(first.stdout.contains("alpha"));
-    assert_eq!(duplicate_host.stdout, "");
-    assert!(second.stdout.contains("beta"));
-    assert_eq!(posts, 2);
-    assert_eq!(turn_keys.len(), 2);
-    assert_eq!(turn_keys[0], expected_host);
-    assert!(turn_keys[1].starts_with("syn:"));
-    assert_eq!(alpha_binding.status, BindingStatus::Fresh);
-    assert_eq!(alpha_binding.last_recommended_turn, None);
-    assert!(!alpha_binding.reentry_armed);
+    let posts = server.finish()?;
+    // Assert
+    assert_eq!(posts, 0);
     assert_eq!(early_retire, LifecycleCommitOutcome::Rejected);
     assert_eq!(valid_retire, LifecycleCommitOutcome::Applied);
     Ok(())
@@ -293,14 +308,14 @@ fn app_paths(dir: &Path, data: &Path, cache: &Path, backups: &Path) -> AppPaths 
 }
 
 #[test]
-fn m13_and_m14_storage_separation_and_offline_mcp_status() -> TestResult {
+fn m13_storage_separation_refuses_overlapping_or_nested_cache_directories() -> TestResult {
+    // Arrange
     let dir = tempfile::tempdir()?;
     let data = dir.path().join("data");
     let cache = dir.path().join("cache");
     let nested_backups = cache.join("backups");
     fs::create_dir_all(&data)?;
     fs::create_dir_all(&cache)?;
-
     let bad_equal = app_paths(dir.path(), &cache, &cache, &data.join("backups"));
     let bad_nested = app_paths(dir.path(), &data, &cache, &nested_backups);
     let win_sibling = app_paths(
@@ -309,27 +324,16 @@ fn m13_and_m14_storage_separation_and_offline_mcp_status() -> TestResult {
         &data.join("cache"),
         &data.join("backups"),
     );
+    // Act
+    let equal_res = bad_equal.validate_storage_separation();
+    let nested_res = bad_nested.validate_storage_separation();
+    let sibling_res = win_sibling.validate_storage_separation();
     let lfs_inside_cache =
         ContainedLibraryFs::new(Vec::new(), &nested_backups)?.with_cache_dir(&cache);
-
-    let (server, mut env) = CompositionEnv::build_idle(10_000, &[("sql-opt", "SQL tuning")])?;
-    env.config.scorer_enabled = false;
-    env.config.endpoint = Err(ApplicationError::ScorerConfigInvalid("missing url".into()));
-
-    let offline_status = decode_mcp_text(&env.mcp_call("skill_status", json!({}), true)?)?;
-    env.config.scorer_enabled = true;
-    let bad_hook = env.run_prompt("p-bad-cfg", None, "optimize sql")?;
-    assert_eq!(server.finish()?, 0);
-
-    assert!(bad_equal.validate_storage_separation().is_err());
-    assert!(bad_nested.validate_storage_separation().is_err());
-    assert!(win_sibling.validate_storage_separation().is_ok());
+    // Assert
+    assert!(equal_res.is_err());
+    assert!(nested_res.is_err());
+    assert!(sibling_res.is_ok());
     assert!(lfs_inside_cache.is_err());
-    assert_eq!(offline_status["scorer"]["configured"], false);
-    assert_eq!(offline_status["scorer"]["endpoint_host"], Value::Null);
-    assert_eq!(offline_status["scorer"]["model_pin"], Value::Null);
-    assert_eq!(bad_hook.exit_code, 0);
-    assert_eq!(bad_hook.stdout, "");
-    assert!(bad_hook.stderr.contains("scorer configuration"));
     Ok(())
 }

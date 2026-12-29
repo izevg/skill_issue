@@ -54,17 +54,16 @@ impl PhaseState {
     fn note_detail(
         &mut self,
         kind: BatchChunkOutcome,
-        embargo: bool,
+        _embargo: bool,
         chunk_idx: usize,
         msg: String,
     ) {
         let rank = match kind {
             BatchChunkOutcome::PolicyDenied => 0,
             BatchChunkOutcome::Auth => 1,
-            BatchChunkOutcome::TransportOrTransient if embargo => 2,
-            BatchChunkOutcome::TransportOrTransient => 3,
-            BatchChunkOutcome::Unsupported => 4,
-            BatchChunkOutcome::BadChunk | BatchChunkOutcome::Valid => 5,
+            BatchChunkOutcome::TransportOrTransient => 2,
+            BatchChunkOutcome::Unsupported => 3,
+            BatchChunkOutcome::BadChunk | BatchChunkOutcome::Valid => 4,
         };
         if self
             .detail

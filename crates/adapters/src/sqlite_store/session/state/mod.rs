@@ -13,7 +13,7 @@ use super::{catalog, decode, encode, pk, sql_error};
 use crate::sqlite_store::rows;
 
 pub(in crate::sqlite_store) use binding::save_bindings;
-pub(super) use focus::{prune_expired, record_touch, save_focus, touch_projection};
+pub(super) use focus::{prune_expired, record_touch, save_focus};
 pub(in crate::sqlite_store) use receipts::save_native_origins;
 pub(super) use receipts::save_receipts;
 

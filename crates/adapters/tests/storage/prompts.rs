@@ -98,7 +98,9 @@ fn anchor(
         reset_pending: true,
         event_ts_ms: 2,
     })?;
-    assert_eq!(claimed, PromptOwnerOutcome::Claimed);
+    if claimed != PromptOwnerOutcome::Claimed {
+        return Err(format!("expected claimed prompt owner, got {claimed:?}").into());
+    }
     let endpoint = "endpoint-v1";
     let controls = SemanticControls::from(&config.load_global_config()?);
     let anchor = SemanticAnchor {
@@ -107,7 +109,7 @@ fn anchor(
         policy_revision: 1,
         endpoint_key: endpoint.into(),
         controls,
-        topic_terms: vec!["initial".into()],
+        topic_hashes: vec!["t1:initial".into()],
         unresolved_substantive: false,
     };
     let committed = store.commit_scored_turn(&ScoredTurnCommit {
@@ -126,12 +128,15 @@ fn anchor(
         used_weak_mask: 0,
         consume_focus: true,
         topic_reset: false,
+        goal_change: false,
         event_ts_ms: 2,
         new_anchor: Some(anchor),
         invalidate_anchor: false,
         reset_pending: false,
     })?;
-    assert!(matches!(committed, FenceResult::Accepted(_)));
+    if !matches!(committed, FenceResult::Accepted(_)) {
+        return Err("expected anchor commit to succeed".into());
+    }
     Ok(())
 }
 

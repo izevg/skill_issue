@@ -1,5 +1,6 @@
-//! Cross-crate composition integration tests (`B11`, `P1`-`P10`).
+//! Cross-crate composition integration tests (`B11`, `P1`-`P10`, `R02`-`R24`).
 
+mod hardening;
 mod probes_concurrency;
 mod probes_core;
 mod probes_runtime;
@@ -37,7 +38,67 @@ use skill_issue_harness::{
     protocol::{HookBinding, HookDeps, HookEventEvidence, run_hook},
 };
 
-pub use support::{HttpReply, LoopbackServer, SharedClock, TestConfig, TestResult};
+pub use support::{BoundedBarrier, HttpReply, LoopbackServer, SharedClock, TestConfig, TestResult};
+
+pub fn run_noul_with_barrier_reply(
+    reply_for_seq: impl Fn(usize) -> HttpReply + Send + Sync + 'static,
+    barrier_seq: usize,
+) -> TestResult<(Arc<BoundedBarrier>, Arc<BoundedBarrier>, LoopbackServer)> {
+    let entered = BoundedBarrier::new(2);
+    let release = BoundedBarrier::new(2);
+    let (e_bg, r_bg) = (Arc::clone(&entered), Arc::clone(&release));
+    let server = LoopbackServer::start(Arc::new(move |seq, _| {
+        if seq == barrier_seq && (e_bg.wait().is_err() || r_bg.wait().is_err()) {
+            return HttpReply::status(500, "barrier cancelled");
+        }
+        reply_for_seq(seq)
+    }))?;
+    Ok((entered, release, server))
+}
+
+pub fn build_many_skills_env(
+    n: usize,
+    t0: u64,
+    endpoint: SystemOneEndpointConfig,
+) -> TestResult<CompositionEnv> {
+    let owned: Vec<(String, String)> = (0..n)
+        .map(|i| (format!("skill-{i:02}"), format!("sql format skill {i}")))
+        .collect();
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    CompositionEnv::build(t0, &refs, endpoint)
+}
+
+pub fn start_overflow_429_server(raw_retry_after: &'static str) -> TestResult<LoopbackServer> {
+    LoopbackServer::start(Arc::new(move |_, _| HttpReply {
+        status: 429,
+        headers: vec![("Retry-After", raw_retry_after.into())],
+        body: String::new(),
+    }))
+}
+
+pub fn decode_hook_context(resp: &Response) -> TestResult<String> {
+    let frame: Value = serde_json::from_str(&resp.stdout)?;
+    let event = frame["hookSpecificOutput"]["hookEventName"]
+        .as_str()
+        .ok_or("missing hookEventName")?;
+    if event != "UserPromptSubmit" {
+        return Err(format!("unexpected hookEventName: {event}").into());
+    }
+    let ctx = frame["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .ok_or("missing additionalContext")?;
+    Ok(ctx.to_owned())
+}
+
+pub fn decode_mcp_text(frame: &Value) -> TestResult<Value> {
+    let text = frame["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing MCP text content")?;
+    Ok(serde_json::from_str(text)?)
+}
 
 pub fn stage_commit(
     session: &SessionRef,
@@ -162,7 +223,8 @@ impl CompositionEnv {
             root_path: root_dir.to_str().ok_or("Non-UTF-8 path")?.into(),
             priority: 10,
         };
-        let lfs = ContainedLibraryFs::new(vec![root.clone()], dir.path().join("data/backups"))?;
+        let lfs = ContainedLibraryFs::new(vec![root.clone()], dir.path().join("data/backups"))?
+            .with_cache_dir(dir.path().join("cache"))?;
         index_library(
             &IndexDeps {
                 store: &store,
@@ -195,7 +257,7 @@ impl CompositionEnv {
     }
 
     pub fn build_idle(now_ms: u64, skills: &[(&str, &str)]) -> TestResult<(LoopbackServer, Self)> {
-        let server = LoopbackServer::start(0, Arc::new(|_, _| HttpReply::status(500, "unused")))?;
+        let server = LoopbackServer::start(Arc::new(|_, _| HttpReply::status(500, "unused")))?;
         let env = Self::build(now_ms, skills, server.endpoint.clone())?;
         Ok((server, env))
     }
@@ -215,19 +277,13 @@ impl CompositionEnv {
         }
     }
 
-    pub fn run_prompt(
+    pub fn run_prompt_with_binding(
         &self,
-        prompt_id: &str,
+        binding: HookBinding,
+        stdin: Value,
+        event_id: &str,
         host_turn_id: Option<&str>,
-        prompt: &str,
     ) -> TestResult<Response> {
-        let stdin = json!({
-            "hook_event_name": "UserPromptSubmit",
-            "session_id": "root-1",
-            "prompt": prompt,
-            "prompt_id": prompt_id,
-        })
-        .to_string();
         let deps = HookDeps {
             push: self.push_deps(),
             tool_observe: ToolObserveDeps {
@@ -240,17 +296,16 @@ impl CompositionEnv {
                 update: None,
             },
         };
-        let binding = self.binding()?;
         let ts = i64::try_from(self.clock.now_ms())?;
         Ok(run_hook(
             adapter_for(HarnessId::Codex).as_ref(),
-            &stdin,
+            &stdin.to_string(),
             &deps,
             |_| {
                 Some(HookEventEvidence {
                     binding,
                     parent: None,
-                    event_id: prompt_id.into(),
+                    event_id: event_id.into(),
                     host_turn_id: host_turn_id.map(str::to_owned),
                     event_ts_ms: ts,
                 })
@@ -258,7 +313,29 @@ impl CompositionEnv {
         ))
     }
 
-    pub fn mcp_call(&self, tool: &str, args: Value, bound: bool) -> TestResult<Value> {
+    pub fn run_prompt(
+        &self,
+        prompt_id: &str,
+        host_turn_id: Option<&str>,
+        prompt: &str,
+    ) -> TestResult<Response> {
+        let stdin = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "root-1",
+            "prompt": prompt,
+            "prompt_id": prompt_id,
+        });
+        self.run_prompt_with_binding(self.binding()?, stdin, prompt_id, host_turn_id)
+    }
+
+    pub fn mcp_call_for_binding(
+        &self,
+        store: &SqliteStore,
+        project_root: &str,
+        binding: Option<HookBinding>,
+        tool: &str,
+        args: Value,
+    ) -> TestResult<Vec<Value>> {
         let frames = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
@@ -271,26 +348,25 @@ impl CompositionEnv {
             .join("\n");
         let deps = McpDeps {
             search: SearchDeps {
-                store: &self.store,
+                store,
                 cache: &self.cache,
                 scorer: &SystemOneClient,
                 config: &self.config,
                 clock: self.clock.as_ref(),
             },
             load: LoadDeps {
-                store: &self.store,
+                store,
                 fs: &self.fs,
                 clock: self.clock.as_ref(),
             },
         };
-        let binding = if bound { Some(self.binding()?) } else { None };
         let mut stdout = Vec::new();
         serve(
             Cursor::new(input.as_bytes()),
             &mut stdout,
             &deps,
             &McpContext {
-                project_root: "/project",
+                project_root,
                 library_root: &self.root,
                 scoped_roots: std::slice::from_ref(&self.root),
                 verify_binding: &|| Ok(binding.clone()),
@@ -300,10 +376,18 @@ impl CompositionEnv {
             },
             McpOptions::default(),
         )?;
-        let last = std::str::from_utf8(&stdout)?
+        std::str::from_utf8(&stdout)?
             .lines()
-            .last()
-            .ok_or("Empty MCP output")?;
-        Ok(serde_json::from_str(last)?)
+            .map(|line| serde_json::from_str::<Value>(line).map_err(Into::into))
+            .collect()
+    }
+
+    pub fn mcp_call(&self, tool: &str, args: Value, bound: bool) -> TestResult<Value> {
+        let binding = if bound { Some(self.binding()?) } else { None };
+        let lines = self.mcp_call_for_binding(&self.store, "/project", binding, tool, args)?;
+        if lines.len() != 2 || lines[0]["id"] != 1 || lines[1]["id"] != 2 {
+            return Err(format!("Unexpected MCP transcript frames: {lines:?}").into());
+        }
+        Ok(lines[1].clone())
     }
 }

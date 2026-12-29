@@ -1,7 +1,7 @@
 //! Probes `P1`-`P5` and `M01`: choice sentinels, zero prompt retention, dead owner recovery,
-//! generation-fenced debits, and active scoped winner shadowing.
+//! generation-fenced debits, and active scoped winner shadowing (`R15`, `R17`).
 
-use std::{fs, num::NonZeroU32, sync::Arc};
+use std::{fs, num::NonZeroU32, path::Path, sync::Arc};
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -24,7 +24,10 @@ use skill_issue_domain::{
     session::{BindingStatus, HarnessNamespace, ScopeKey, SessionRef, TransitionOutcome},
 };
 
-use crate::{CompositionEnv, HttpReply, LoopbackServer, TestResult, full_terminal, stage_commit};
+use crate::{
+    CompositionEnv, HttpReply, LoopbackServer, TestResult, decode_hook_context, decode_mcp_text,
+    full_terminal, stage_commit,
+};
 
 fn reserve_and_claim(
     store: &SqliteStore,
@@ -101,8 +104,32 @@ fn prompt_debit(
     }
 }
 
+fn extract_skill_ids(payload: &Value) -> TestResult<Vec<String>> {
+    let items = payload["results"]
+        .as_array()
+        .ok_or("missing results array")?;
+    items
+        .iter()
+        .map(|row| {
+            row["skill_id"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "missing skill_id in search result".into())
+        })
+        .collect()
+}
+
+fn read_if_present(path: &Path) -> TestResult<Vec<u8>> {
+    if path.exists() {
+        Ok(fs::read(path)?)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 #[test]
 fn p1_choice_sentinel_joins_all_candidates_across_hook_and_mcp_live_and_cached() -> TestResult {
+    // Arrange
     let handler = Arc::new(|_seq: usize, body: &str| {
         if body.contains("\"type\":\"noul\"") {
             HttpReply::status(404, r#"{"error":"no noul"}"#)
@@ -113,7 +140,7 @@ fn p1_choice_sentinel_joins_all_candidates_across_hook_and_mcp_live_and_cached()
         }
     });
     let t0 = SystemClock.now_ms();
-    let server = LoopbackServer::start(5, handler)?;
+    let server = LoopbackServer::start(handler)?;
     let env = CompositionEnv::build(
         t0,
         &[
@@ -123,87 +150,86 @@ fn p1_choice_sentinel_joins_all_candidates_across_hook_and_mcp_live_and_cached()
         ],
         server.endpoint.clone(),
     )?;
-
+    // Act
     let live_hook = env.run_prompt("p1", None, "help format tables")?;
+    let hook_ctx = decode_hook_context(&live_hook)?;
     env.clock.set(t0 + 2_000);
-    let mcp_frame = env.mcp_call(
+    let live_mcp = decode_mcp_text(&env.mcp_call(
         "search_skills",
         json!({"query": "formatting", "limit": 10}),
         true,
-    )?;
-    let cached_mcp = env.mcp_call(
+    )?)?;
+    let cached_mcp = decode_mcp_text(&env.mcp_call(
         "search_skills",
         json!({"query": "formatting", "limit": 10}),
         true,
-    )?;
+    )?)?;
+    let live_ids = extract_skill_ids(&live_mcp)?;
+    let cached_ids = extract_skill_ids(&cached_mcp)?;
     let posts = server.finish()?;
-
-    let hook_json: Value = serde_json::from_str(&live_hook.stdout)?;
-    let ctx = hook_json["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .ok_or("missing hook additionalContext")?;
-    assert!(ctx.contains("alpha") && !ctx.contains("beta") && !ctx.contains("gamma"));
-    for frame in [&mcp_frame, &cached_mcp] {
-        let mcp_payload: Value = serde_json::from_str(
-            frame["result"]["content"][0]["text"]
-                .as_str()
-                .ok_or("missing MCP text")?,
-        )?;
-        assert_eq!(mcp_payload["method"], "choice");
-        let ids: Vec<&str> = mcp_payload["results"]
-            .as_array()
-            .ok_or("missing results")?
-            .iter()
-            .filter_map(|r| r["skill_id"].as_str())
-            .collect();
-        assert_eq!(ids, vec!["alpha"]);
-    }
+    // Assert
+    assert_eq!(
+        hook_ctx,
+        "Relevant skills:\n- Optional: alpha \u{2014} alpha\nLoad with load_skill(skill_id).\n"
+    );
+    assert_eq!(live_mcp["method"], "choice");
+    assert_eq!(cached_mcp["method"], "choice");
+    assert_eq!(live_ids, ["alpha"]);
+    assert_eq!(cached_ids, ["alpha"]);
     assert_eq!(posts, 5);
     Ok(())
 }
 
 #[test]
 fn p2_zero_durable_prompt_retention_across_db_and_wal() -> TestResult {
+    // Arrange
     let marker = "AUDITMARKER_NEVER_PERSIST_94827";
     let handler = Arc::new(|_seq: usize, _body: &str| {
         HttpReply::ok_json(r#"{"answers":{"s0":{"type":"noul","noul":0.85}}}"#)
     });
     let t0 = SystemClock.now_ms();
-    let server = LoopbackServer::start(1, handler)?;
+    let server = LoopbackServer::start(handler)?;
     let mut env = CompositionEnv::build(t0, &[("sql-opt", "SQL tuning")], server.endpoint.clone())?;
     env.config.cache_ttl_ms = 0;
     env.config.debounce_ms = 60_000;
-
+    // Act
     let first = env.run_prompt("p1", None, &format!("optimize query {marker}"))?;
+    let first_ctx = decode_hook_context(&first)?;
     env.clock.set(t0 + 500);
     let debounced = env.run_prompt("p2", None, &format!("optimize query {marker}"))?;
     let posts = server.finish()?;
-
     let db_path = env.store.path().to_path_buf();
+    let live_wal = read_if_present(Path::new(&format!("{}-wal", db_path.display())))?;
     let conn = Connection::open(&db_path)?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     drop(conn);
-
-    assert!(!first.stdout.is_empty());
+    let db_bytes = fs::read(&db_path)?;
+    let wal_after = read_if_present(Path::new(&format!("{}-wal", db_path.display())))?;
+    let shm_after = read_if_present(Path::new(&format!("{}-shm", db_path.display())))?;
+    let needle = marker.as_bytes();
+    // Assert
+    assert_eq!(
+        first_ctx,
+        "Relevant skills:\n- Required: sql-opt \u{2014} sql-opt\nLoad with load_skill(skill_id).\n"
+    );
     assert_eq!(debounced.stdout, "");
     assert_eq!(posts, 1);
-    for suffix in ["", "-wal", "-shm"] {
-        let candidate = format!("{}{suffix}", db_path.display());
-        if let Ok(bytes) = fs::read(&candidate) {
-            assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
-        }
-    }
+    assert!(!live_wal.windows(needle.len()).any(|w| w == needle));
+    assert!(!db_bytes.windows(needle.len()).any(|w| w == needle));
+    assert!(!wal_after.windows(needle.len()).any(|w| w == needle));
+    assert!(!shm_after.windows(needle.len()).any(|w| w == needle));
     Ok(())
 }
 
 #[test]
 fn p3_dead_owner_reaps_after_expiry_without_refunding_debits() -> TestResult {
+    // Arrange
     let handler = Arc::new(|_seq: usize, _body: &str| {
         HttpReply::ok_json(r#"{"answers":{"s0":{"type":"noul","noul":0.85}}}"#)
     });
     let t0 = SystemClock.now_ms();
     let t0_i64 = i64::try_from(t0)?;
-    let server = LoopbackServer::start(1, handler)?;
+    let server = LoopbackServer::start(handler)?;
     let ep_id = server.endpoint.canonical_identity().to_owned();
     let env = CompositionEnv::build(t0, &[("sql-opt", "SQL tuning")], server.endpoint.clone())?;
     reserve_and_claim(&env.store, &env.session, "crashed-p1", 1, "dead", t0_i64)?;
@@ -214,13 +240,12 @@ fn p3_dead_owner_reaps_after_expiry_without_refunding_debits() -> TestResult {
         "dead",
         t0,
     ))?;
-    assert!(matches!(debit, PermitAdmission::Admitted(_)));
-
+    // Act
     env.clock.set(t0 + 2_001);
     let reopened = SqliteStore::open_with_clock(env.store.path(), env.clock.clone())?;
     let next_resp = env.run_prompt("live-p2", None, "optimize sql query")?;
+    let next_ctx = decode_hook_context(&next_resp)?;
     let posts = server.finish()?;
-
     let db = Connection::open(reopened.path())?;
     let debits: u64 = db.query_row("SELECT COUNT(*) FROM endpoint_debits", [], |r| r.get(0))?;
     let reason: String = db.query_row(
@@ -228,16 +253,22 @@ fn p3_dead_owner_reaps_after_expiry_without_refunding_debits() -> TestResult {
         [],
         |r| r.get(0),
     )?;
+    // Assert
+    assert!(matches!(debit, PermitAdmission::Admitted(_)));
     assert_eq!(reason, "deadline_expired");
     assert_eq!(debits, 2);
     assert_eq!(posts, 1);
-    assert!(next_resp.stdout.contains("sql-opt"));
+    assert_eq!(
+        next_ctx,
+        "Relevant skills:\n- Required: sql-opt \u{2014} sql-opt\nLoad with load_skill(skill_id).\n"
+    );
     Ok(())
 }
 
 #[test]
 fn p4_pre_compact_generation_debit_rejected_even_when_turn_seq_matches() -> TestResult {
-    let server = LoopbackServer::start(0, Arc::new(|_, _| HttpReply::status(500, "unused")))?;
+    // Arrange
+    let server = LoopbackServer::start(Arc::new(|_, _| HttpReply::status(500, "unused")))?;
     let ep_id = server.endpoint.canonical_identity().to_owned();
     let env = CompositionEnv::build(
         10_000,
@@ -256,14 +287,14 @@ fn p4_pre_compact_generation_debit_rejected_even_when_turn_seq_matches() -> Test
     })?;
     let gen2 = gen1.with_generation(2);
     reserve_and_claim(&env.store, &gen2, "g2-p1", 1, "tok", 10_010)?;
-
+    // Act
     let stale = env
         .store
         .admit_and_consume_post_permit(&prompt_debit(&ep_id, &gen1, "g1-p1", "tok", 10_011))?;
     let posts = server.finish()?;
     let db = Connection::open(env.store.path())?;
     let debits: u64 = db.query_row("SELECT COUNT(*) FROM endpoint_debits", [], |r| r.get(0))?;
-
+    // Assert
     assert_eq!(stale, PermitAdmission::Denied(SkipReason::BreakerDenied));
     assert_eq!(debits, 0);
     assert_eq!(posts, 0);
@@ -285,7 +316,8 @@ fn shadow_with_project_root(env: &CompositionEnv) -> TestResult {
         priority: 100,
     };
     let roots = vec![env.root.clone(), proj_root];
-    let lfs = ContainedLibraryFs::new(roots.clone(), env.dir.path().join("data/backups"))?;
+    let lfs = ContainedLibraryFs::new(roots.clone(), env.dir.path().join("data/backups"))?
+        .with_cache_dir(env.dir.path().join("cache"))?;
     index_library(
         &IndexDeps {
             store: &env.store,
@@ -313,26 +345,30 @@ fn start_other_project(env: &CompositionEnv) -> TestResult<SessionRef> {
 
 #[test]
 fn p5_and_m01_scoped_shadowing_invalidates_pending_load_and_inactive_falls_back() -> TestResult {
+    // Arrange
     let (server, env) = CompositionEnv::build_idle(10_000, &[("format", "global formatter")])?;
     let other = start_other_project(&env)?;
     let global_rec = env
         .store
         .load_skill_record("/project", "format")?
         .ok_or("Missing global record")?;
-    for (sess, inv) in [(&env.session, 11), (&other, 12)] {
-        assert_eq!(
-            env.store.stage_load_request(&stage_commit(
-                sess,
-                &env.root,
-                &global_rec,
-                inv,
-                10_001,
-                20_000
-            ))?,
-            LoadStageOutcome::Staged
-        );
-    }
-
+    let staged_a = env.store.stage_load_request(&stage_commit(
+        &env.session,
+        &env.root,
+        &global_rec,
+        11,
+        10_001,
+        20_000,
+    ))?;
+    let staged_b = env.store.stage_load_request(&stage_commit(
+        &other,
+        &env.root,
+        &global_rec,
+        12,
+        10_001,
+        20_000,
+    ))?;
+    // Act
     shadow_with_project_root(&env)?;
     env.clock.set(10_005);
     let shadowed_term = env.store.apply_load_terminal_report(&full_terminal(
@@ -354,30 +390,26 @@ fn p5_and_m01_scoped_shadowing_invalidates_pending_load_and_inactive_falls_back(
         "UPDATE skills SET is_active = 0 WHERE scope_root_id = 'project:main'",
         [],
     )?;
+    let snap_a = env
+        .store
+        .load_session_snapshot(&env.session, 10_006)?
+        .ok_or("Missing A")?;
+    let snap_b = env
+        .store
+        .load_session_snapshot(&other, 10_006)?
+        .ok_or("Missing B")?;
     let eligible_after = env.store.list_eligible_skills("/project")?;
     let fts_after = env
         .store
         .query_lexical_candidates("/project", "formatter")?;
     let posts = server.finish()?;
-
+    // Assert
+    assert_eq!(staged_a, LoadStageOutcome::Staged);
+    assert_eq!(staged_b, LoadStageOutcome::Staged);
     assert_eq!(shadowed_term, TransitionOutcome::NoOp);
     assert_eq!(unaffected_term, TransitionOutcome::Applied);
-    assert_eq!(
-        env.store
-            .load_session_snapshot(&env.session, 10_006)?
-            .ok_or("Missing A")?
-            .bindings[0]
-            .status,
-        BindingStatus::Deactivated
-    );
-    assert_eq!(
-        env.store
-            .load_session_snapshot(&other, 10_006)?
-            .ok_or("Missing B")?
-            .bindings[0]
-            .status,
-        BindingStatus::Delivered
-    );
+    assert_eq!(snap_a.bindings[0].status, BindingStatus::Deactivated);
+    assert_eq!(snap_b.bindings[0].status, BindingStatus::Delivered);
     assert_eq!(eligible_after[0].key.scope_root_id, "global");
     assert_eq!(fts_after[0].record.key.scope_root_id, "global");
     assert_eq!(posts, 0);

@@ -59,6 +59,8 @@ fn inclusive_embargo_and_deadline_boundaries_charge_exact_permits() -> Result<()
     // Act
     let (ledger_retry, permit_retry) = ledger.grant_permit(&at_retry)?;
     let (ledger_deadline, permit_deadline) = ledger.grant_permit(&at_deadline)?;
+    let retry_minute = ledger_retry.usage_at(&at_retry.scope, 10_000).minute;
+    let deadline_minute = ledger_deadline.usage_at(&at_deadline.scope, 20_000).minute;
 
     // Assert
     assert_eq!(
@@ -67,7 +69,7 @@ fn inclusive_embargo_and_deadline_boundaries_charge_exact_permits() -> Result<()
             permit_retry.scope,
             permit_retry.charged_ms,
             permit_retry.consumed,
-            ledger_retry.usage_at(&at_retry.scope, 10_000).minute,
+            retry_minute,
         ),
         (1, at_retry.scope, 10_000, false, 1)
     );
@@ -77,7 +79,7 @@ fn inclusive_embargo_and_deadline_boundaries_charge_exact_permits() -> Result<()
             permit_deadline.scope,
             permit_deadline.charged_ms,
             permit_deadline.consumed,
-            ledger_deadline.usage_at(&at_deadline.scope, 20_000).minute,
+            deadline_minute,
         ),
         (1, at_deadline.scope, 20_000, false, 1)
     );

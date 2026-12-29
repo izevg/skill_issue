@@ -12,7 +12,8 @@ use skill_issue_domain::session::{FocusSnapshot, ScoredCandidateInput};
 
 use super::{
     PreparedTurn, PromptRequest, PushDeps, PushOutcome, PushRecommendation, TurnEnv,
-    build_candidate, commit_skip, degraded, goal_change, is_delivered_binding, skip_ctx,
+    build_candidate, commit_skip, degraded, goal_change, is_delivered_binding, is_stable_ack_skip,
+    skip_ctx,
 };
 use crate::ports::{
     ClaimPromptOwnerRequest, DebitSessionFence, FenceResult, IndexedSkillRecord,
@@ -23,34 +24,6 @@ use crate::scoring::{
     PreflightOutcome, ScoringDeps, pack_approved_state, preflight_and_check_cache,
     redact_and_build_candidates, run_live_scored_batch, scope_digest_for_bound,
 };
-
-fn anchor_matches_env(anchor: &SemanticAnchor, env: &TurnEnv, req: &PromptRequest) -> bool {
-    let Some(endpoint) = env.endpoint.as_ref() else {
-        return false;
-    };
-    !anchor.unresolved_substantive
-        && !anchor.topic_terms.is_empty()
-        && anchor.generation == req.session.generation
-        && anchor.catalog_revision == env.catalog_rev
-        && anchor.policy_revision == env.privacy.policy_revision
-        && anchor.endpoint_key == endpoint.canonical_identity()
-        && anchor.controls == SemanticControls::from(&env.cfg)
-}
-
-fn is_stable_ack_skip(env: &TurnEnv, req: &PromptRequest) -> bool {
-    if env.cfg.invocation.profile != InvocationProfile::Adaptive
-        || req.explicit_reask
-        || env.reset_topic
-        || !is_stable_ack(&req.prompt)
-        || env.snapshot.has_material_delta
-    {
-        return false;
-    }
-    env.snapshot
-        .anchor
-        .as_ref()
-        .is_some_and(|a| anchor_matches_env(a, env, req))
-}
 
 fn stage1_query(req: &PromptRequest, weak_mask: u64) -> String {
     let tags = domain_tags_for_mask(weak_mask);
@@ -68,8 +41,13 @@ fn select_stage1_records(
 ) -> Result<(Vec<IndexedSkillRecord>, u64), PushOutcome> {
     let eligible: Vec<IndexedSkillRecord> = deps
         .store
-        .list_eligible_skills(&req.session.scope.project_root)
-        .map_err(|e| degraded("store_unavailable", e.to_string()))?
+        .list_eligible_skills_at_revision(&req.session.scope.project_root, env.catalog_rev)
+        .map_err(|e| match e {
+            crate::ApplicationError::SessionBindingConflict(detail) => {
+                degraded("stale_fence", detail)
+            }
+            other => degraded("store_unavailable", other.to_string()),
+        })?
         .into_iter()
         .filter(|rec| req.explicit_reask || !is_delivered_binding(&env.snapshot, rec))
         .collect();
@@ -130,9 +108,7 @@ fn prepare_turn(
     env: TurnEnv,
     now_ms: u64,
 ) -> Result<PreparedTurn, PushOutcome> {
-    let Some(endpoint) = env.endpoint.clone().filter(|_| {
-        env.cfg.scorer_enabled && env.cfg.invocation.profile != InvocationProfile::PullOnly
-    }) else {
+    if !env.cfg.scorer_enabled || env.cfg.invocation.profile == InvocationProfile::PullOnly {
         return Err(commit_skip(
             deps.store,
             &skip_ctx(
@@ -143,7 +119,8 @@ fn prepare_turn(
                 false,
             ),
         ));
-    };
+    }
+    let endpoint = env.endpoint.clone();
     if is_stable_ack_skip(&env, req) {
         return Err(commit_skip(
             deps.store,
@@ -178,14 +155,14 @@ fn build_anchor_if_complete(
     if !complete {
         return None;
     }
-    let topic_terms = turn.env.topic_terms.clone();
-    (!topic_terms.is_empty()).then_some(SemanticAnchor {
+    let topic_hashes = turn.env.topic_hashes.clone();
+    (!topic_hashes.is_empty()).then_some(SemanticAnchor {
         generation: req.session.generation,
         catalog_revision: turn.env.catalog_rev,
         policy_revision: turn.env.privacy.policy_revision,
         endpoint_key: turn.endpoint.canonical_identity().to_string(),
         controls: SemanticControls::from(&turn.env.cfg),
-        topic_terms,
+        topic_hashes,
         unresolved_substantive: false,
     })
 }
@@ -196,11 +173,14 @@ fn collect_scored_candidates(
 ) -> Result<Vec<ScoredCandidateInput>, PushOutcome> {
     let resolved = resolve_observations(output.mode, &output.observations)
         .map_err(|_| degraded("bad_response", "choice_sentinel_invalid".into()))?;
-    let mut scores: BTreeMap<u32, (u16, ScoreProvenance)> = BTreeMap::new();
+    let mut scores: BTreeMap<u32, (u16, ScoreProvenance, Option<u16>)> = BTreeMap::new();
     match resolved {
         ScoredObservations::Noul(rows) => {
             for row in rows {
-                scores.insert(row.handle, (row.score_bps, ScoreProvenance::Noul));
+                scores.insert(
+                    row.handle,
+                    (row.score_bps, ScoreProvenance::Noul, Some(row.score_bps)),
+                );
             }
         }
         ScoredObservations::Choice(groups) => {
@@ -208,8 +188,11 @@ fn collect_scored_candidates(
                 let prov = ScoreProvenance::Choice {
                     none_bps: group.none_bps,
                 };
-                for cand in group.candidates {
-                    scores.insert(cand.handle, (cand.raw_bps, prov));
+                for cand in &group.candidates {
+                    scores.insert(
+                        cand.handle,
+                        (cand.raw_bps, prov, group.passing_margin(cand.raw_bps)),
+                    );
                 }
             }
         }
@@ -217,10 +200,10 @@ fn collect_scored_candidates(
     let mut out = Vec::with_capacity(turn.candidates.len());
     for item in &turn.candidates {
         let idx = usize::try_from(item.handle).unwrap_or(usize::MAX);
-        if let (Some(rec), Some(&(raw_bps, prov))) =
+        if let (Some(rec), Some(&(raw_bps, prov, margin))) =
             (turn.selected.get(idx), scores.get(&item.handle))
         {
-            out.push(build_candidate(&turn.env, rec, raw_bps, prov));
+            out.push(build_candidate(&turn.env, rec, raw_bps, prov, margin));
         }
     }
     Ok(out)
@@ -255,6 +238,7 @@ fn commit_scored(
         used_weak_mask: turn.used_weak_mask,
         consume_focus: complete,
         topic_reset: turn.env.reset_topic,
+        goal_change: goal_change(req),
         event_ts_ms: req.event_ts_ms,
         new_anchor: build_anchor_if_complete(&turn, req, complete),
         invalidate_anchor: !complete && substantive(req),
@@ -345,14 +329,13 @@ fn claim_live_owner(
     req: &PromptRequest,
     turn: &PreparedTurn,
 ) -> Result<(), PushOutcome> {
-    let owner_lease_ms = turn.env.cfg.timeout_hook_ms.saturating_add(5_000);
     match deps.store.claim_prompt_owner(&ClaimPromptOwnerRequest {
         session: req.session.clone(),
         prompt_id: req.prompt_id.clone(),
         turn_seq: turn.env.turn_seq,
         catalog_revision: turn.env.catalog_rev,
         owner_token: turn.env.owner_token.clone(),
-        owner_lease_ms,
+        owner_lease_ms: turn.env.cfg.timeout_hook_ms.saturating_add(5_000),
         substantive: substantive(req),
         reset_pending: turn.env.reset_topic,
         event_ts_ms: req.event_ts_ms,

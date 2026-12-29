@@ -6,6 +6,8 @@ mod catalog;
 mod delivery;
 #[path = "sessions/lifecycle.rs"]
 mod lifecycle;
+#[path = "sessions/migrations.rs"]
+mod migrations;
 
 use skill_issue_adapters::{library_fs::ContainedLibraryFs, sqlite_store::SqliteStore};
 use skill_issue_application::{
@@ -54,6 +56,39 @@ fn scored_candidate(row: &IndexedSkillRecord) -> ScoredCandidateInput {
     }
 }
 
+fn reserve_and_claim_turn(
+    store: &SqliteStore,
+    session: &SessionRef,
+    at_ms: i64,
+) -> TestResult<ReservePromptRequest> {
+    let prompt = ReservePromptRequest {
+        session: session.clone(),
+        prompt_id: "prompt".into(),
+        host_turn_id: None,
+        request_digest: "prompt-digest".into(),
+        event_ts_ms: at_ms,
+        substantive: true,
+        reset_pending: false,
+        owner_token: "turn-owner".into(),
+    };
+    store.reserve_and_claim_prompt(&prompt)?;
+    let claimed = store.claim_prompt_owner(&ClaimPromptOwnerRequest {
+        session: session.clone(),
+        prompt_id: prompt.prompt_id.clone(),
+        turn_seq: 1,
+        catalog_revision: 1,
+        owner_token: prompt.owner_token.clone(),
+        owner_lease_ms: 5_000,
+        substantive: true,
+        reset_pending: false,
+        event_ts_ms: at_ms,
+    })?;
+    if claimed != PromptOwnerOutcome::Claimed {
+        return Err(format!("Expected Claimed, got {claimed:?}").into());
+    }
+    Ok(prompt)
+}
+
 #[test]
 fn scoring_consumes_the_original_focus_and_preserves_newer_touches() -> TestResult {
     // Arrange
@@ -73,29 +108,7 @@ fn scoring_consumes_the_original_focus_and_preserves_newer_touches() -> TestResu
         .load_session_snapshot(&session, onset + 1)?
         .ok_or("Missing session")?;
     clock.set(onset + 2);
-    let prompt = ReservePromptRequest {
-        session: session.clone(),
-        prompt_id: "prompt".into(),
-        host_turn_id: None,
-        request_digest: "prompt-digest".into(),
-        event_ts_ms: i64::try_from(onset + 2)?,
-        substantive: true,
-        reset_pending: false,
-        owner_token: "turn-owner".into(),
-    };
-    store.reserve_and_claim_prompt(&prompt)?;
-    let claimed = store.claim_prompt_owner(&ClaimPromptOwnerRequest {
-        session: session.clone(),
-        prompt_id: prompt.prompt_id.clone(),
-        turn_seq: 1,
-        catalog_revision: 1,
-        owner_token: prompt.owner_token.clone(),
-        owner_lease_ms: 5_000,
-        substantive: true,
-        reset_pending: false,
-        event_ts_ms: prompt.event_ts_ms,
-    })?;
-    assert_eq!(claimed, PromptOwnerOutcome::Claimed);
+    let prompt = reserve_and_claim_turn(&store, &session, i64::try_from(onset + 2)?)?;
     clock.set(onset + 3);
     let resumed = SqliteStore::open_with_clock(store.path(), clock.clone())?;
     resumed.record_workspace_touch(
@@ -120,6 +133,7 @@ fn scoring_consumes_the_original_focus_and_preserves_newer_touches() -> TestResu
         used_weak_mask: 0,
         consume_focus: true,
         topic_reset: false,
+        goal_change: false,
         event_ts_ms: prompt.event_ts_ms,
         new_anchor: None,
         invalidate_anchor: false,
@@ -267,14 +281,15 @@ fn idle_session_pruning_creates_a_permanent_tombstone() -> TestResult {
     let session = session()?;
     start(&store, &session)?;
     let at = 100 + SESSION_RETIRE_TTL_MS;
-    clock.set(u64::try_from(at + 1)?);
+    clock.set(u64::try_from(at)?);
     let restart = LifecycleTransition::Start(SessionEventMeta {
         session,
         source_id: "late-start".into(),
         event_ts_ms: at + 1,
     });
     // Act
-    let pruned = store.prune_sessions(at)?;
+    let pruned = store.prune_sessions()?;
+    clock.set(u64::try_from(at + 1)?);
     let replay = store.apply_lifecycle(&restart)?;
     // Assert
     assert_eq!(pruned, 1);

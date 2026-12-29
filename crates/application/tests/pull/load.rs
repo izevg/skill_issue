@@ -203,6 +203,37 @@ fn guide_request() -> ReadResourceRequest {
     }
 }
 
+fn seed_resource_digest(
+    fs: &MemoryFs,
+    path: &str,
+    section: &str,
+    bytes: &str,
+    body_hex: &str,
+    fp_hex: &str,
+) {
+    fs.set_digest(bytes.as_bytes(), body_hex);
+    let mut selector = Vec::new();
+    skill_issue_domain::identity::encode_length_framed(&mut selector, path.as_bytes());
+    skill_issue_domain::identity::encode_length_framed(&mut selector, path.as_bytes());
+    skill_issue_domain::identity::encode_length_framed(&mut selector, section.as_bytes());
+    let mut input = Vec::new();
+    for field in [
+        CATALOG_SHA.as_bytes(),
+        selector.as_slice(),
+        bytes.as_bytes(),
+    ] {
+        skill_issue_domain::identity::encode_length_framed(&mut input, field);
+    }
+    fs.set_digest(input, fp_hex);
+}
+
+fn guide_with_digest(fs: &MemoryFs, body: &str, hex: &str) -> ReadFileResult {
+    seed_resource_digest(fs, "guide.md", "", body, hex, hex);
+    let mut res = guide(body);
+    res.sha256 = hex.into();
+    res
+}
+
 #[test]
 fn resource_read_anchored_in_skill_dir_slices_utf8_window() -> Result<(), String> {
     let sref = root_session("ld-res")?;
@@ -211,7 +242,7 @@ fn resource_read_anchored_in_skill_dir_slices_utf8_window() -> Result<(), String
     seed_skill_file(&fs);
     fs.resources.borrow_mut().insert(
         ("skills/sql-opt".into(), "guide.md".into()),
-        guide("alpha-beta-gamma"),
+        guide_with_digest(&fs, "alpha-beta-gamma", "11".repeat(32).as_str()),
     );
     let deps = LoadDeps {
         store: &store,
@@ -244,18 +275,20 @@ fn audit_resource_continuation_rejects_changed_bytes_at_same_catalog_revision() 
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
     seed_skill_file(&fs);
     let key = ("skills/sql-opt".into(), "guide.md".into());
-    fs.resources
-        .borrow_mut()
-        .insert(key.clone(), guide("alpha-beta-gamma"));
+    fs.resources.borrow_mut().insert(
+        key.clone(),
+        guide_with_digest(&fs, "alpha-beta-gamma", "11".repeat(32).as_str()),
+    );
     let deps = LoadDeps {
         store: &store,
         fs: &fs,
         clock: &clock,
     };
     let first = read_skill_resource(&deps, &guide_request()).map_err(|err| err.to_string())?;
-    fs.resources
-        .borrow_mut()
-        .insert(key, guide("wholly different bytes"));
+    fs.resources.borrow_mut().insert(
+        key,
+        guide_with_digest(&fs, "wholly different bytes", "22".repeat(32).as_str()),
+    );
     let continuation = ReadResourceRequest {
         offset_bytes: first
             .next_offset

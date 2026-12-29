@@ -1,6 +1,5 @@
 use super::*;
 use skill_issue_application::ports::ScorerWireOutcome;
-use skill_issue_domain::breaker::{BreakerMode, BreakerState, TripOrigin};
 
 #[test]
 fn audit_bound_search_rejects_project_claim_different_from_live_session() -> Result<(), String> {
@@ -45,17 +44,9 @@ fn auth_origin_opening_at_admission_prevents_lexical_fallback() -> Result<(), St
         FixedClock::at(2_000),
     );
     let cfg = StaticConfig::valid()?;
-    let endpoint = cfg.endpoint.clone().map_err(|error| error.to_string())?;
-    store.admission_breaker_override.borrow_mut().insert(
-        endpoint.canonical_identity().into(),
-        BreakerState {
-            mode: BreakerMode::Open,
-            epoch: 1,
-            open_until_ms: 60_000,
-            trip_origin: Some(TripOrigin::Auth),
-            ..BreakerState::closed()
-        },
-    );
+    store.admit_queue.borrow_mut().push_back(Ok(
+        skill_issue_application::ports::PermitAdmission::AuthOrigin,
+    ));
     let deps = SearchDeps {
         store: &store,
         cache: &cache,

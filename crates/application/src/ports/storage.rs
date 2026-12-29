@@ -192,8 +192,8 @@ pub struct SemanticAnchor {
     pub endpoint_key: String,
     /// Relevant product controls at the time of the complete observation.
     pub controls: SemanticControls,
-    /// Non-empty normalized topic signature terms.
-    pub topic_terms: Vec<String>,
+    /// Non-empty versioned irreversible topic signature token hashes (`R02`).
+    pub topic_hashes: Vec<String>,
     /// True when a later substantive prompt has not been resolved semantically.
     pub unresolved_substantive: bool,
 }
@@ -281,6 +281,8 @@ pub enum PromptReservationOutcome {
         owner_token: String,
         /// Catalog revision frozen at reservation time.
         catalog_revision: u64,
+        /// Post-reap session snapshot captured atomically with reservation (`R09`).
+        snapshot: Box<SessionSnapshot>,
     },
     /// Duplicate, conflicting turn/digest, stale, tombstoned, or invalid session reference.
     Duplicate,
@@ -355,6 +357,8 @@ pub struct ScoredTurnCommit {
     pub consume_focus: bool,
     /// True on substantive topic/goal reset (expires prior recommendations & replaces covered).
     pub topic_reset: bool,
+    /// True when an explicit goal change discards prior-task snapshot touches (`R10`).
+    pub goal_change: bool,
     /// Authenticated prompt timestamp in milliseconds.
     pub event_ts_ms: i64,
     /// Updated complete-semantic anchor (`None` on incomplete/partial batches).
@@ -639,6 +643,8 @@ pub trait StateStorePort {
 pub trait ScorerCachePort {
     /// Computes the irreversible versioned hex digest of `key` for debounce/cache identity (`B02`).
     fn batch_key_digest(&self, key: &AbstractCacheKey) -> String;
+    /// Computes a versioned irreversible per-scope token digest for topic drift (`R02`).
+    fn hash_topic_token(&self, scope_key: &str, token: &str) -> String;
     /// Looks up a cached batch by exact `AbstractCacheKey`.
     fn get_cached_batch(
         &self,

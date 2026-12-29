@@ -187,14 +187,14 @@ fn online_context(
     deps: &EvalDeps<'_>,
     project: &str,
 ) -> Result<OnlinePlanContext, ApplicationError> {
-    let (_, endpoint) = validate_startup_config(deps.config, false)?;
+    let (_, endpoint) = validate_startup_config(deps.config)?;
     let cfg = load_scoped_config(deps.config, project)?;
-    let Some(endpoint) = endpoint.filter(|_| cfg.scorer_enabled) else {
+    if !cfg.scorer_enabled {
         return Err(ApplicationError::ScorerUnavailable {
             reason: "scorer_disabled".into(),
             detail: "online eval requires scorer_enabled = true".into(),
         });
-    };
+    }
     let privacy = deps
         .config
         .load_endpoint_privacy(endpoint.canonical_identity())?;
@@ -316,6 +316,7 @@ fn plan_run<'a>(
     project: &str,
     requests: &'a [ParityCaseRequest],
 ) -> Result<EvalRunPlan<'a>, ApplicationError> {
+    validate_startup_config(deps.config)?;
     let mut ids = std::collections::BTreeSet::new();
     if requests.iter().any(|case| {
         case.run_id != run_id || case.project_root != project || !ids.insert(case.case_id.as_str())

@@ -23,12 +23,26 @@ fn search_request(operation_id: &str) -> SearchRequest {
 
 #[test]
 fn in_progress_search_debit_refuses_doctor_at_shared_minute_cap() -> Result<(), String> {
+    use skill_issue_application::ports::PermitAdmission;
+    use skill_issue_domain::governor::{CommittedPermit, OperationScope, SkipReason};
+
     let mut h = DoctorHarness::new(ProbeMode::Noul, MockScorer::score_single(0, 8_000))?;
     h.cfg.global.invocation.max_posts_per_minute = PostLimit::AtMost(nonzero(1));
     h.store
         .skills
         .borrow_mut()
         .push(make_skill_record("sql-opt", "SQL tuning"));
+    h.store.admit_queue.borrow_mut().extend([
+        Ok(PermitAdmission::Admitted(CommittedPermit {
+            id: 1,
+            scope: OperationScope::UnboundSearch {
+                operation_id: "search".into(),
+            },
+            charged_ms: 1_000,
+            consumed: true,
+        })),
+        Ok(PermitAdmission::Denied(SkipReason::Budget)),
+    ]);
     h.scorer
         .set_noul(vec![0], MockScorer::score_single(0, 8_000));
     let nested = RefCell::new(None);
@@ -68,8 +82,30 @@ fn in_progress_search_debit_refuses_doctor_at_shared_minute_cap() -> Result<(), 
 #[test]
 fn endpoint_switch_refreshes_minute_room_and_preserves_doctor_operation_cap() -> Result<(), String>
 {
+    use skill_issue_application::ports::PermitAdmission;
+    use skill_issue_domain::governor::{CommittedPermit, OperationScope, SkipReason};
+
     let mut h = DoctorHarness::new(ProbeMode::Noul, MockScorer::score_single(0, 8_000))?;
     h.cfg.global.invocation.max_posts_per_minute = PostLimit::AtMost(nonzero(1));
+    h.store.admit_queue.borrow_mut().extend([
+        Ok(PermitAdmission::Admitted(CommittedPermit {
+            id: 1,
+            scope: OperationScope::DoctorProbe {
+                operation_id: "original".into(),
+            },
+            charged_ms: 1_000,
+            consumed: true,
+        })),
+        Ok(PermitAdmission::Denied(SkipReason::Budget)),
+        Ok(PermitAdmission::Admitted(CommittedPermit {
+            id: 2,
+            scope: OperationScope::DoctorProbe {
+                operation_id: "fresh".into(),
+            },
+            charged_ms: 1_000,
+            consumed: true,
+        })),
+    ]);
     let first = h
         .run("original", false, None)
         .map_err(|error| error.to_string())?;
@@ -99,18 +135,38 @@ fn endpoint_switch_refreshes_minute_room_and_preserves_doctor_operation_cap() ->
 
 #[test]
 fn doctor_half_open_request_carries_lease_and_consumed_permit() -> Result<(), String> {
+    use skill_issue_application::ports::ClaimedProbe;
+    use skill_issue_domain::breaker::ProbeLease;
+
     let mut h = DoctorHarness::new(ProbeMode::Noul, MockScorer::score_single(0, 8_000))?;
     h.cfg.global.breaker.probe_lease_ms = 75;
     let endpoint = h.cfg.endpoint.clone().map_err(|error| error.to_string())?;
-    h.store.breakers.borrow_mut().insert(
-        endpoint.canonical_identity().into(),
-        BreakerState {
-            mode: BreakerMode::Open,
-            open_until_ms: 900,
-            trip_origin: Some(TripOrigin::Transport),
-            ..BreakerState::closed()
-        },
-    );
+    let open = BreakerState {
+        mode: BreakerMode::Open,
+        open_until_ms: 900,
+        trip_origin: Some(TripOrigin::Transport),
+        ..BreakerState::closed()
+    };
+    h.store
+        .breakers
+        .borrow_mut()
+        .insert(endpoint.canonical_identity().into(), open.clone());
+    h.store
+        .claim_probe_queue
+        .borrow_mut()
+        .push_back(Some(ClaimedProbe {
+            epoch: 1,
+            breaker: BreakerState {
+                mode: BreakerMode::HalfOpen(ProbeLease {
+                    owner: "probe-lease".into(),
+                    epoch: 1,
+                    lease_until_ms: 1_075,
+                }),
+                epoch: 1,
+                ..open
+            },
+            owner: "probe-lease".into(),
+        }));
 
     let report = h
         .run("lease", false, None)

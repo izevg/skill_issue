@@ -110,6 +110,10 @@ impl ScorerCachePort for Runtime {
         )
     }
 
+    fn hash_topic_token(&self, scope_key: &str, token: &str) -> String {
+        format!("t1:{scope_key}#{token}")
+    }
+
     fn get_cached_batch(
         &self,
         _key: &AbstractCacheKey,

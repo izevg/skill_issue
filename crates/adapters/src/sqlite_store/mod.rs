@@ -3,6 +3,7 @@
 mod admission;
 mod catalog;
 mod feed;
+mod migrate;
 mod session;
 
 use std::{
@@ -75,15 +76,20 @@ impl SqliteStore {
             busy_timeout,
             clock,
         };
-        let vacuum = store.write(migrate)?;
-        if vacuum {
-            let db = store.connect()?;
-            db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
-                .map_err(sql_error)?;
-        }
-        let now = store.now_i64();
-        store.write(|db| session::recover(db, now))?;
+        store.write(|db| migrate::run(db, store.now_i64()))?;
+        migrate::try_finish_cleanup(&store)?;
+        store.write(|db| session::recover(db, store.now_i64()))?;
         Ok(store)
+    }
+
+    /// True while post-migration VACUUM/WAL-truncate cleanup is still pending (`R03`).
+    pub fn cleanup_pending(&self) -> Result<bool, ApplicationError> {
+        self.read(migrate::pending_cleanup)
+    }
+
+    /// Retries pending VACUUM/WAL-truncate cleanup, returning true once complete (`R03`).
+    pub fn finish_pending_cleanup(&self) -> Result<bool, ApplicationError> {
+        migrate::try_finish_cleanup(self)
     }
 
     pub fn path(&self) -> &Path {
@@ -144,62 +150,6 @@ impl SqliteStore {
     ) -> Result<T, ApplicationError> {
         self.transaction(TransactionBehavior::Deferred, op)
     }
-}
-
-fn init_v3_schema(db: &Connection) -> Result<bool, ApplicationError> {
-    db.execute_batch(include_str!("schema.sql"))
-        .map_err(sql_error)?;
-    db.execute_batch("PRAGMA user_version = 3;")
-        .map_err(sql_error)?;
-    Ok(false)
-}
-
-fn migrate(db: &Connection) -> Result<bool, ApplicationError> {
-    let version = db
-        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
-        .map_err(sql_error)?;
-    match version {
-        0 => init_v3_schema(db),
-        1 => {
-            migrate_v2(db)?;
-            migrate_v3(db)?;
-            Ok(true)
-        }
-        2 => migrate_v3(db).map(|()| true),
-        3 => Ok(false),
-        _ => Err(ApplicationError::StoreUnavailable(format!(
-            "Unsupported SQLite schema version {version}"
-        ))),
-    }
-}
-
-fn migrate_v2(db: &Connection) -> Result<(), ApplicationError> {
-    db.execute_batch(
-        "ALTER TABLE sessions ADD COLUMN last_admitted_batch_json TEXT;
-         UPDATE skills SET file_sha256 = 'sha256:' || file_sha256 WHERE length(file_sha256) = 64;
-         UPDATE session_skill_states SET pending_file_sha256 = 'sha256:' || pending_file_sha256
-          WHERE length(pending_file_sha256) = 64;
-         CREATE INDEX IF NOT EXISTS idx_touch_history_session ON touch_history(session_pk, touch_seq);
-         PRAGMA user_version = 2;",
-    )
-    .map_err(sql_error)
-}
-
-fn migrate_v3(db: &Connection) -> Result<(), ApplicationError> {
-    db.execute_batch(
-        "UPDATE sessions SET last_admitted_batch_key = NULL, last_admitted_ms = -1,
-            last_admitted_batch_json = NULL;
-         ALTER TABLE sessions DROP COLUMN last_admitted_batch_json;
-         ALTER TABLE turn_reservations ADD COLUMN owner_expires_ms INTEGER;
-         ALTER TABLE turn_reservations ADD COLUMN substantive INTEGER NOT NULL DEFAULT 1
-            CHECK (substantive IN (0, 1));
-         ALTER TABLE turn_reservations ADD COLUMN reset_pending INTEGER NOT NULL DEFAULT 0
-            CHECK (reset_pending IN (0, 1));",
-    )
-    .map_err(sql_error)?;
-    session::migrate_session_pks_v3(db)?;
-    db.execute_batch("PRAGMA user_version = 3;")
-        .map_err(sql_error)
 }
 
 fn sql_error(error: rusqlite::Error) -> ApplicationError {
@@ -281,13 +231,11 @@ impl StateStorePort for SqliteStore {
         target: &SessionRef,
         now_ms: u64,
     ) -> Result<Option<SessionSnapshot>, ApplicationError> {
-        let trusted_u64 = now_ms.max(self.now_ms());
-        let trusted_i64 = i64::try_from(trusted_u64).unwrap_or(i64::MAX);
-        let needs_expiry = self.read(|db| session::has_overdue_load(db, target, trusted_i64))?;
+        let needs_expiry = self.read(|db| session::has_overdue_load(db, target, self.now_i64()))?;
         if needs_expiry {
-            self.write(|db| session::expire_overdue_loads(db, Some(target), trusted_i64))?;
+            self.write(|db| session::expire_overdue_loads(db, Some(target), self.now_i64()))?;
         }
-        self.read(|db| session::snapshot(db, target, trusted_u64))
+        self.read(|db| session::snapshot(db, target, now_ms))
     }
 
     fn reserve_and_claim_prompt(

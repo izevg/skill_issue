@@ -360,7 +360,7 @@ fn verify_auth_origin(deps: &DoctorDeps<'_>, endpoint_key: &str) -> Result<(), A
 
 fn dispatch_doctor_probe(
     deps: &DoctorDeps<'_>,
-    endpoint: Option<&SystemOneEndpointConfig>,
+    endpoint: &SystemOneEndpointConfig,
     cfg: &GlobalConfig,
     req: &DoctorRequest,
     wal_and_fts_ok: bool,
@@ -374,9 +374,9 @@ fn dispatch_doctor_probe(
         }
         return Ok((ProbeStatus::SkippedUnhealthyStore, 0));
     }
-    let Some(endpoint) = endpoint.filter(|_| cfg.scorer_enabled) else {
+    if !cfg.scorer_enabled {
         return Ok((ProbeStatus::SkippedDisabled, 0));
-    };
+    }
     if should_probe {
         run_single_probe(deps, endpoint, cfg, req)
     } else {
@@ -390,19 +390,15 @@ pub fn run_doctor(
     deps: &DoctorDeps<'_>,
     req: &DoctorRequest,
 ) -> Result<DoctorReport, ApplicationError> {
-    let (_, endpoint) = validate_startup_config(deps.config, false)?;
+    let (_, endpoint) = validate_startup_config(deps.config)?;
     let cfg = load_scoped_config(deps.config, &req.project_root)?;
     let health = deps.store.health_check()?;
     let (probe_status, posts_sent) =
-        dispatch_doctor_probe(deps, endpoint.as_ref(), &cfg, req, health.wal_and_fts_ok)?;
-    let (model_pin, request_url) = endpoint.as_ref().map_or_else(
-        || (String::new(), String::new()),
-        |ep| (ep.model_pin().to_string(), ep.request_url()),
-    );
+        dispatch_doctor_probe(deps, &endpoint, &cfg, req, health.wal_and_fts_ok)?;
     Ok(DoctorReport {
         config_path: cfg.config_path,
-        model_pin,
-        request_url,
+        model_pin: endpoint.model_pin().to_string(),
+        request_url: endpoint.request_url(),
         effective_invocation: cfg.invocation,
         store_healthy: health.wal_and_fts_ok,
         indexed_skills: health.indexed_skills,

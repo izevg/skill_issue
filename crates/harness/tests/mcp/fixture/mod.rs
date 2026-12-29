@@ -105,6 +105,16 @@ impl Fixture {
 
     pub fn with_score(mut self, score: u16) -> Self {
         self.runtime = system::Runtime::scored(score);
+        if score == 0 {
+            self.store.scored_decision = skill_issue_application::ports::FenceResult::Accepted(
+                skill_issue_domain::session::CommittedTurnDecision {
+                    required: Vec::new(),
+                    optional: Vec::new(),
+                    frame: String::new(),
+                    reason: skill_issue_domain::activation::PackReason::Abstention,
+                },
+            );
+        }
         self
     }
 
@@ -233,10 +243,25 @@ impl Fixture {
         self.run_hook(stdin, binding, None, None)
     }
 
+    pub fn run_prompt_event(&self, stdin: &str, binding: HookBinding, event_id: &str) -> Response {
+        self.run_hook_event(stdin, binding, event_id, None, None)
+    }
+
     pub fn run_hook(
         &self,
         stdin: &str,
         binding: HookBinding,
+        parent: Option<SessionRef>,
+        update: Option<&dyn UpdatePort>,
+    ) -> Response {
+        self.run_hook_event(stdin, binding, "start-9", parent, update)
+    }
+
+    pub fn run_hook_event(
+        &self,
+        stdin: &str,
+        binding: HookBinding,
+        event_id: &str,
         parent: Option<SessionRef>,
         update: Option<&dyn UpdatePort>,
     ) -> Response {
@@ -252,11 +277,12 @@ impl Fixture {
                 update,
             },
         };
+        let event_id = event_id.to_owned();
         run_hook(adapter_for(HarnessId::Codex).as_ref(), stdin, &deps, |_| {
             Some(HookEventEvidence {
                 binding,
                 parent,
-                event_id: "start-9".into(),
+                event_id,
                 host_turn_id: None,
                 event_ts_ms: 1000,
             })

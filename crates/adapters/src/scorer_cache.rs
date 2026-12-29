@@ -44,6 +44,14 @@ impl ScorerCachePort for SqliteScorerCache {
         batch_key_digest(key)
     }
 
+    fn hash_topic_token(&self, scope_key: &str, token: &str) -> String {
+        let mut preimage = Vec::with_capacity(16 + scope_key.len() + token.len());
+        skill_issue_domain::identity::encode_length_framed(&mut preimage, b"topic-v1");
+        skill_issue_domain::identity::encode_length_framed(&mut preimage, scope_key.as_bytes());
+        skill_issue_domain::identity::encode_length_framed(&mut preimage, token.as_bytes());
+        format!("t1:{}", crate::digest::sha256_hex(&preimage))
+    }
+
     fn get_cached_batch(
         &self,
         key: &AbstractCacheKey,

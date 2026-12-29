@@ -198,10 +198,16 @@ pub fn observe_touch(focus: TouchFocus, touch: TouchSet, event_ms: u64) -> Touch
 
 /// Returns a live strong-bit snapshot if nonempty and unexpired at `now_ms`.
 pub fn snapshot_domains(focus: TouchFocus, now_ms: u64) -> Option<(u64, u64, u64)> {
+    let (touch, rev, exp) = snapshot_touch(focus, now_ms)?;
+    Some((touch.strong, rev, exp))
+}
+
+/// Returns a live `(pending, revision, expires_ms)` snapshot if nonempty and unexpired at `now_ms`.
+pub fn snapshot_touch(focus: TouchFocus, now_ms: u64) -> Option<(TouchSet, u64, u64)> {
     if focus.pending.is_empty() || focus.is_expired_at(now_ms) {
         return None;
     }
-    Some((focus.pending.strong, focus.revision, focus.expires_ms))
+    Some((focus.pending, focus.revision, focus.expires_ms))
 }
 
 /// Consumes snapshot `P` with exact partial clear `(P | N) & !P` when live and fenced.
@@ -270,6 +276,42 @@ pub fn consume_used_focus(focus: TouchFocus, req: FocusConsumption) -> TouchFocu
             weak: focus.pending.weak & !req.used_weak,
         },
         covered,
+        revision: focus.revision,
+        expires_ms: focus.expires_ms,
+    }
+}
+
+/// Parameters for fenced discard of prior-task touches on an explicit goal change (`R10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusDiscard {
+    /// Snapshot pending strong and weak bits belonging to the prior task.
+    pub snapshot: TouchSet,
+    /// Expected focus window revision.
+    pub expected_revision: u64,
+    /// Expected focus window expiry timestamp.
+    pub expected_expires_ms: u64,
+    /// Trusted commit timestamp in milliseconds.
+    pub now_ms: u64,
+}
+
+/// Discards prior-task snapshot bits and replaces coverage on explicit goal change while
+/// preserving concurrent intervening touches and replacement windows (`R10`).
+pub fn discard_prior_task_focus(focus: TouchFocus, req: FocusDiscard) -> TouchFocus {
+    let window_matches = focus.revision == req.expected_revision
+        && focus.expires_ms == req.expected_expires_ms
+        && !focus.is_expired_at(req.now_ms);
+    if !window_matches {
+        return TouchFocus {
+            covered: 0,
+            ..focus
+        };
+    }
+    TouchFocus {
+        pending: TouchSet {
+            strong: focus.pending.strong & !req.snapshot.strong,
+            weak: focus.pending.weak & !req.snapshot.weak,
+        },
+        covered: 0,
         revision: focus.revision,
         expires_ms: focus.expires_ms,
     }

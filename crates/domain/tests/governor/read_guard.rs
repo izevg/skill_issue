@@ -142,3 +142,40 @@ fn consume_snapshot_clears_only_snapshot_preserving_concurrent_touch() {
     assert_eq!(consumed.pending.strong, sql.strong);
     assert_eq!(consumed.covered, rust.strong);
 }
+
+#[test]
+fn goal_change_discards_prior_task_snapshot_and_preserves_concurrent_or_replaced_window() {
+    // Arrange
+    let sql = map_workspace_path("migrations/001.sql");
+    let rust = map_workspace_path("src/main.rs");
+    let f1 = observe_touch(TouchFocus::empty(0), sql, 1_000);
+    let f2 = observe_touch(f1, rust, 2_000);
+    let replaced = observe_touch(f1, rust, 1_000 + TOUCH_WINDOW_MS);
+
+    // Act
+    let discarded_same = skill_issue_domain::governor::discard_prior_task_focus(
+        f2,
+        skill_issue_domain::governor::FocusDiscard {
+            snapshot: f1.pending,
+            expected_revision: f1.revision,
+            expected_expires_ms: f1.expires_ms,
+            now_ms: 3_000,
+        },
+    );
+    let discarded_replaced = skill_issue_domain::governor::discard_prior_task_focus(
+        replaced,
+        skill_issue_domain::governor::FocusDiscard {
+            snapshot: f1.pending,
+            expected_revision: f1.revision,
+            expected_expires_ms: f1.expires_ms,
+            now_ms: 1_000 + TOUCH_WINDOW_MS + 10,
+        },
+    );
+
+    // Assert
+    assert_eq!(discarded_same.pending, rust);
+    assert_eq!(discarded_same.covered, 0);
+    assert_eq!(discarded_replaced.pending, rust);
+    assert_eq!(discarded_replaced.covered, 0);
+    assert_eq!(discarded_replaced.revision, 1);
+}

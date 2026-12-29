@@ -255,7 +255,8 @@ fn exact_cache_hit_serves_with_zero_debit_and_zero_posts() -> Result<(), String>
         rendered_state: &state,
         candidates: &cands,
     });
-    h.cache.entries.borrow_mut().push(CacheBatch {
+    use skill_issue_application::ports::ScorerCachePort;
+    let batch = CacheBatch {
         key,
         created_ms: 1_000,
         ttl_ms: 300_000,
@@ -265,7 +266,9 @@ fn exact_cache_hit_serves_with_zero_debit_and_zero_posts() -> Result<(), String>
             group_id: 0,
             none_bps: None,
         }],
-    });
+    };
+    h.cache.put_cached_batch(&batch).map_err(|e| e.detail)?;
+    *h.cache.put_calls.borrow_mut() = 0;
 
     *h.store.fail_debounce.borrow_mut() = Some(
         skill_issue_application::ApplicationError::StoreUnavailable("debounce unavailable".into()),
@@ -288,6 +291,8 @@ fn set_noul_outcome(h: &PushHarness, handles: Vec<u32>, outcome: ScorerWireOutco
 
 #[test]
 fn multichunk_429_stops_before_second_chunk() -> Result<(), String> {
+    use skill_issue_domain::breaker::CompletionOutcome;
+
     let mut h = PushHarness::with_records("s6-mc", 10_000, make_many_records(65))?;
     h.cfg.global.shortlist_max = 128;
     h.seed_lexical_hits(65);
@@ -303,6 +308,7 @@ fn multichunk_429_stops_before_second_chunk() -> Result<(), String> {
 
     let out = h.send("p1", "skill description", 10_000);
 
+    let finalized = h.store.finalized.borrow();
     assert!(matches!(
         out,
         PushOutcome::Degraded {
@@ -312,25 +318,26 @@ fn multichunk_429_stops_before_second_chunk() -> Result<(), String> {
     ));
     assert_eq!(h.scorer.total_posts(), 1);
     assert_eq!(h.store.permit_count_for(ep.canonical_identity()), 1);
+    assert_eq!(finalized.len(), 1);
     assert_eq!(
-        h.store
-            .breakers
-            .borrow()
-            .get(ep.canonical_identity())
-            .map(|b| b.retry_until_ms),
-        Some(130_000)
+        finalized[0].outcome,
+        CompletionOutcome::Http429 {
+            retry_after_ms: Some(120_000),
+        }
     );
     Ok(())
 }
 
 #[test]
 fn timeout_finalizes_breaker_to_open() -> Result<(), String> {
+    use skill_issue_domain::breaker::CompletionOutcome;
+
     let h = PushHarness::new("s-to", 1_000)?;
-    let ep = h.endpoint()?;
     set_noul_outcome(&h, vec![0], ScorerWireOutcome::Timeout);
 
     let out = h.send("p1", "optimize query", 1_000);
 
+    let finalized = h.store.finalized.borrow();
     assert!(matches!(
         out,
         PushOutcome::Degraded {
@@ -338,15 +345,43 @@ fn timeout_finalizes_breaker_to_open() -> Result<(), String> {
             ..
         }
     ));
-    assert_eq!(
-        h.store
-            .breakers
-            .borrow()
-            .get(ep.canonical_identity())
-            .map(|b| b.mode.clone()),
-        Some(BreakerMode::Open)
+    assert_eq!(finalized.len(), 1);
+    assert_eq!(finalized[0].outcome, CompletionOutcome::Transport);
+    Ok(())
+}
+
+#[test]
+fn phase_error_tie_prefers_earlier_502_over_later_429() -> Result<(), String> {
+    let h = PushHarness::with_records("r24-tie", 1_000, make_many_records(31))?;
+    h.scorer.set_noul(
+        (0..31).collect(),
+        ScorerWireOutcome::Unsupported {
+            status: 404,
+            detail: "no noul".into(),
+        },
     );
-    assert_eq!(h.store.finalized.borrow().len(), 1);
+    h.scorer.set_choice(
+        0,
+        (0..15).collect(),
+        ScorerWireOutcome::Http5xx {
+            status: 502,
+            detail: "bad gateway".into(),
+        },
+    );
+    h.scorer.set_choice(
+        1,
+        (15..30).collect(),
+        ScorerWireOutcome::Http429 {
+            retry_after_raw: Some("30".into()),
+        },
+    );
+
+    let out = h.send("p-tie", "skill description", 1_000);
+
+    assert!(matches!(
+        out,
+        PushOutcome::Degraded { reason: "transport", ref detail } if detail.contains("502")
+    ));
     Ok(())
 }
 

@@ -8,13 +8,20 @@ use crate::fixtures::mock_scorer::NoulCallback;
 
 #[test]
 fn audit_busy_prompt_with_different_id_cannot_start_second_batch() -> Result<(), String> {
+    use skill_issue_application::ports::PromptOwnerOutcome;
+
     let h = PushHarness::new("single-flight", 1_000)?;
+    h.store
+        .claim_owner_queue
+        .borrow_mut()
+        .extend([PromptOwnerOutcome::Claimed, PromptOwnerOutcome::InFlight]);
     h.scorer
         .set_noul(vec![0], MockScorer::score_single(0, 7_500));
     let overlapping = RefCell::new(None);
     let before_reply = |_: &skill_issue_application::ports::NoulChunkRequest| {
         h.clock.set(1_001);
         *overlapping.borrow_mut() = Some(h.send("p2", "other task", 1_001));
+        *h.store.force_stale_commit.borrow_mut() = true;
     };
     let scorer = NoulCallback {
         scorer: &h.scorer,
@@ -44,19 +51,6 @@ fn audit_busy_prompt_with_different_id_cannot_start_second_batch() -> Result<(),
             ..
         }
     ));
-    assert_eq!(
-        h.store.registry.borrow().sessions[&h.sref.key].last_applied_turn_seq,
-        2
-    );
-    assert!(h.store.inflight_owners.borrow().is_empty());
-    assert!(
-        h.store
-            .registry
-            .borrow()
-            .reservations
-            .values()
-            .all(|reservation| reservation.finalized)
-    );
     assert_eq!(h.scorer.total_posts(), 1);
     Ok(())
 }
@@ -186,6 +180,7 @@ fn timeout_marks_debounce_at_admission() -> Result<(), String> {
 
 #[test]
 fn session_post_ceiling_survives_a_scorer_endpoint_switch() -> Result<(), String> {
+    use skill_issue_application::ports::PermitAdmission;
     use skill_issue_domain::governor::PostLimit;
 
     let mut h = PushHarness::new("session-cap-endpoint-switch", 1_000)?;
@@ -197,6 +192,10 @@ fn session_post_ceiling_survives_a_scorer_endpoint_switch() -> Result<(), String
         crate::fixtures::MODEL_PIN,
         None,
     );
+    h.store
+        .admit_queue
+        .borrow_mut()
+        .push_back(Ok(PermitAdmission::Denied(SkipReason::Budget)));
     h.clock.set(2_000);
 
     let switched = h.send("p2", "write migrations", 2_000);

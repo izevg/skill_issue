@@ -70,7 +70,7 @@ struct AnchorData {
     endpoint_key: String,
     #[serde(with = "Controls")]
     controls: SemanticControls,
-    topic_terms: Vec<String>,
+    topic_hashes: Vec<String>,
     unresolved_substantive: bool,
 }
 

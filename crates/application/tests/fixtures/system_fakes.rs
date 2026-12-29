@@ -1,8 +1,7 @@
 //! Deterministic fakes for `ClockPort`, `ConfigPort`, `LibraryFsPort`, and lock-scoped `UpdatePort`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::{BTreeMap, VecDeque};
 
 use skill_issue_application::ApplicationError;
 use skill_issue_application::ports::{
@@ -105,21 +104,6 @@ impl MemoryFs {
     }
 }
 
-fn fallback_digest(bytes: &[u8]) -> String {
-    let mut a = DefaultHasher::new();
-    bytes.hash(&mut a);
-    let mut b = DefaultHasher::new();
-    bytes.len().hash(&mut b);
-    bytes.hash(&mut b);
-    format!(
-        "{:016x}{:016x}{:016x}{:016x}",
-        a.finish(),
-        b.finish(),
-        a.finish().rotate_left(17),
-        b.finish().rotate_right(13)
-    )
-}
-
 impl LibraryFsPort for MemoryFs {
     fn scan_root(&self, root: &ScopedSkillRoot) -> Result<Vec<RawSkillFile>, ApplicationError> {
         Ok(self
@@ -176,7 +160,9 @@ impl LibraryFsPort for MemoryFs {
             .borrow()
             .get(bytes)
             .cloned()
-            .unwrap_or_else(|| fallback_digest(bytes))
+            .unwrap_or_else(|| {
+                panic!("missing digest fixture for {} bytes", bytes.len()); // test-panic: fail visibly on missing digest vector
+            })
     }
 
     fn create_durable_backup(&self, req: &BackupCreateRequest) -> Result<String, ApplicationError> {
@@ -262,7 +248,7 @@ pub struct MockUpdate {
     pub smoke_calls: RefCell<usize>,
     pub install_calls: RefCell<Vec<UpdateInstallRequest>>,
     pub claimed_keys: RefCell<Vec<String>>,
-    pub notice_error: RefCell<Option<ApplicationError>>,
+    pub notice_queue: RefCell<VecDeque<Result<Option<UpdateEvent>, ApplicationError>>>,
 }
 
 struct MockLockedHandle<'a>(&'a MockUpdate);
@@ -341,13 +327,11 @@ impl UpdatePort for MockUpdate {
         &self,
         claim_key: &str,
     ) -> Result<Option<UpdateEvent>, ApplicationError> {
-        self.notice_error.borrow_mut().take().map_or(Ok(()), Err)?;
-        let mut keys = self.claimed_keys.borrow_mut();
-        if keys.iter().any(|key| key == claim_key) {
-            return Ok(None);
-        }
-        keys.push(claim_key.to_string());
-        Ok(self.state.borrow_mut().take_pending())
+        self.claimed_keys.borrow_mut().push(claim_key.to_string());
+        self.notice_queue
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Ok(None))
     }
 }
 

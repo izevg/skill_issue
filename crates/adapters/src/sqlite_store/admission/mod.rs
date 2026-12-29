@@ -53,15 +53,15 @@ pub(super) fn admit(
     clock: &dyn ClockPort,
 ) -> Result<PermitAdmission, ApplicationError> {
     let live = breaker(db, &req.endpoint_key)?;
-    let (id, prior_clock) = db
+    let id: u64 = db
         .query_row(
-            "SELECT next_id, last_clock_ms FROM permit_clock WHERE singleton = 1",
+            "SELECT next_id FROM permit_clock WHERE singleton = 1",
             [],
-            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+            |row| row.get(0),
         )
         .map_err(sql_error)?;
     let endpoint_floor = circuit::updated_floor(db, &req.endpoint_key)?;
-    let now = clock.now_ms().max(prior_clock).max(endpoint_floor);
+    let now = clock.now_ms().max(endpoint_floor);
     let timestamp = i64::try_from(now)
         .map_err(|_| ApplicationError::InvalidArgs("POST timestamp out of range".into()))?;
     if let Some(denial) = check_breaker(req, &live, timestamp) {

@@ -31,7 +31,7 @@ fn mock_updater(
         smoke_calls: RefCell::new(0),
         install_calls: RefCell::new(Vec::new()),
         claimed_keys: RefCell::new(Vec::new()),
-        notice_error: RefCell::new(None),
+        notice_queue: RefCell::default(),
     })
 }
 
