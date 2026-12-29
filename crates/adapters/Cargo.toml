@@ -1,0 +1,32 @@
+[package]
+name = "skill-issue-adapters"
+description = "Production driven adapters for skill-issue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+skill-issue-domain.workspace = true
+skill-issue-application.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+sha2 = "0.11"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+toml_edit = { version = "0.23", default-features = false, features = ["parse", "serde"] }
+dunce = "1"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+same-file = "1"
+
+[lints]
+workspace = true
