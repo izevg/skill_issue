@@ -1,7 +1,8 @@
-//! Pure circuit breaker transitions and RFC 7231 `Retry-After` parser (`THM-CB-01`..`03`).
+//! Pure circuit breaker transitions and strict RFC 7231 `Retry-After` parser (`THM-CB-01`..`03`).
 
 use super::model::{
-    BreakerMode, BreakerParams, BreakerState, FailureClass, ProbeLease, TripOrigin,
+    BreakerMode, BreakerParams, BreakerState, CompletionOutcome, FailureClass, ProbeLease,
+    RetryAfterDiagnostic, TripOrigin,
 };
 
 const MONTHS: [(&str, u8); 12] = [
@@ -18,6 +19,9 @@ const MONTHS: [(&str, u8); 12] = [
     ("Nov", 11),
     ("Dec", 12),
 ];
+
+/// Weekdays indexed by `(days_since_unix_epoch + 4).rem_euclid(7)` (0 = Sun, 4 = Thu).
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 /// Returns `true` iff a request may be admitted at `now_ms` (`THM-CB-01`).
 pub fn allow_request(state: &BreakerState, now_ms: i64) -> bool {
@@ -118,6 +122,60 @@ pub fn record_success(
     })
 }
 
+fn release_policy_denied(state: &BreakerState, params: BreakerParams, now_ms: i64) -> BreakerState {
+    match state.mode {
+        BreakerMode::Closed => state.clone(),
+        BreakerMode::HalfOpen(_) => BreakerState {
+            mode: BreakerMode::Open,
+            epoch: state.epoch.saturating_add(1),
+            consecutive_failures: state.consecutive_failures,
+            opened_at_ms: state.opened_at_ms,
+            open_until_ms: state
+                .open_until_ms
+                .max(now_ms.saturating_add(params.cooldown_ms)),
+            retry_until_ms: state.retry_until_ms,
+            trip_origin: state.trip_origin,
+        },
+        BreakerMode::Open => state.clone(),
+    }
+}
+
+/// Unified fenced completion handling all `CompletionOutcome` variants (`THM-CB-03`).
+pub fn complete_fenced(
+    state: &BreakerState,
+    params: BreakerParams,
+    owner: Option<&str>,
+    epoch: u64,
+    outcome: CompletionOutcome,
+    now_ms: i64,
+) -> Option<BreakerState> {
+    if !fence_matches(state, owner, epoch, now_ms) {
+        return None;
+    }
+    match outcome {
+        CompletionOutcome::Success => record_success(state, owner, epoch, now_ms),
+        CompletionOutcome::LocalPolicyDenied => Some(release_policy_denied(state, params, now_ms)),
+        CompletionOutcome::Http429 { retry_after_ms } => {
+            record_http_429(state, params, owner, epoch, retry_after_ms, now_ms)
+        }
+        CompletionOutcome::Transport => {
+            record_failure(state, params, FailureClass::Transport, owner, epoch, now_ms)
+        }
+        CompletionOutcome::Timeout => {
+            record_failure(state, params, FailureClass::Timeout, owner, epoch, now_ms)
+        }
+        CompletionOutcome::Http5xx => {
+            record_failure(state, params, FailureClass::Http5xx, owner, epoch, now_ms)
+        }
+        CompletionOutcome::Parse => {
+            record_failure(state, params, FailureClass::Parse, owner, epoch, now_ms)
+        }
+        CompletionOutcome::Auth => {
+            record_failure(state, params, FailureClass::Auth, owner, epoch, now_ms)
+        }
+    }
+}
+
 /// Records a fenced failure outcome (`THM-CB-02`, `THM-CB-03`).
 pub fn record_failure(
     state: &BreakerState,
@@ -184,50 +242,97 @@ pub fn record_http_429(
     Some(next)
 }
 
-/// Parses an HTTP `Retry-After` header into a non-negative delta in milliseconds.
+/// Parses `Retry-After` returning `(effective_delta_ms, diagnostic)`.
 ///
-/// Supports integer delta-seconds and RFC 7231 IMF-fixdate HTTP-dates, saturating on overflow.
-/// Returns `None` for empty, malformed, negative, or past values.
-pub fn parse_retry_after_delta_ms(header: &str, now_ms: i64) -> Option<i64> {
+/// Falls back to `cooldown_ms` for empty, malformed, negative, or past headers.
+pub fn parse_retry_after(
+    header: &str,
+    now_ms: i64,
+    cooldown_ms: i64,
+) -> (i64, RetryAfterDiagnostic) {
     let trimmed = header.trim();
     if trimmed.is_empty() {
-        return None;
+        return (cooldown_ms, RetryAfterDiagnostic::MalformedFallbackCooldown);
     }
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        let secs = trimmed.parse::<u128>().unwrap_or(u128::MAX);
-        let ms = secs.saturating_mul(1_000);
-        return Some(i64::try_from(ms).unwrap_or(i64::MAX));
+        return parse_delta_seconds(trimmed);
     }
-    let target_ms = parse_imf_fixdate_ms(trimmed)?;
-    let delta = target_ms.saturating_sub(now_ms);
-    (delta > 0).then_some(delta)
+    match parse_imf_fixdate_ms(trimmed) {
+        Some(target_ms) => {
+            let delta = target_ms.saturating_sub(now_ms);
+            if delta > 0 {
+                (delta, RetryAfterDiagnostic::ValidHttpDate)
+            } else {
+                (cooldown_ms, RetryAfterDiagnostic::MalformedFallbackCooldown)
+            }
+        }
+        None => (cooldown_ms, RetryAfterDiagnostic::MalformedFallbackCooldown),
+    }
 }
 
-fn split_imf_fields(text: &str) -> Option<(&str, &str, &str, &str)> {
-    let (_, rest) = text.split_once(", ")?;
-    let mut parts = rest.split_ascii_whitespace();
-    let day = parts.next()?;
-    let month = parts.next()?;
-    let year = parts.next()?;
-    let time = parts.next()?;
-    let gmt = parts.next()?;
-    (gmt == "GMT" && parts.next().is_none()).then_some((day, month, year, time))
+/// Parses a valid `Retry-After` header into a strictly positive delta in milliseconds.
+pub fn parse_retry_after_delta_ms(header: &str, now_ms: i64) -> Option<i64> {
+    let (delta, diag) = parse_retry_after(header, now_ms, 0);
+    match diag {
+        RetryAfterDiagnostic::ValidDelta
+        | RetryAfterDiagnostic::ValidHttpDate
+        | RetryAfterDiagnostic::OverflowSaturated => Some(delta),
+        RetryAfterDiagnostic::MalformedFallbackCooldown => None,
+    }
+}
+
+fn parse_delta_seconds(trimmed: &str) -> (i64, RetryAfterDiagnostic) {
+    let Ok(secs) = trimmed.parse::<u128>() else {
+        return (i64::MAX, RetryAfterDiagnostic::OverflowSaturated);
+    };
+    let Some(ms) = secs.checked_mul(1_000) else {
+        return (i64::MAX, RetryAfterDiagnostic::OverflowSaturated);
+    };
+    match i64::try_from(ms) {
+        Ok(delta) => (delta, RetryAfterDiagnostic::ValidDelta),
+        Err(_) => (i64::MAX, RetryAfterDiagnostic::OverflowSaturated),
+    }
+}
+
+fn split_imf_fields(text: &str) -> Option<(&str, &str, &str, &str, &str)> {
+    let (weekday, rest) = text.split_once(", ")?;
+    let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
+    let [day, month, year, time, gmt] = parts.as_slice() else {
+        return None;
+    };
+    if *gmt != "GMT" || day.len() != 2 || year.len() != 4 {
+        return None;
+    }
+    Some((weekday, day, month, year, time))
+}
+
+fn weekday_for_days(days: i64) -> &'static str {
+    let idx = usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0);
+    WEEKDAYS[idx]
+}
+
+fn checked_unix_ms(days: i64, hms: (u32, u32, u32)) -> Option<i64> {
+    let (hour, minute, second) = hms;
+    let day_offset = i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
+    days.checked_mul(86_400)?
+        .checked_add(day_offset)?
+        .checked_mul(1_000)
 }
 
 fn parse_imf_fixdate_ms(text: &str) -> Option<i64> {
-    let (day_s, month_s, year_s, time_s) = split_imf_fields(text)?;
+    let (weekday, day_s, month_s, year_s, time_s) = split_imf_fields(text)?;
     let day = parse_digits_u32(day_s)?;
     let month = parse_month(month_s)?;
     let year = parse_digits_i64(year_s)?;
-    let (hour, minute, second) = parse_hms(time_s)?;
-    if !(1..=days_in_month(year, month)).contains(&day) {
+    let hms = parse_hms(time_s)?;
+    if year < 1970 || !(1..=days_in_month(year, month)).contains(&day) {
         return None;
     }
     let days = days_from_civil(year, u32::from(month), day);
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?;
-    Some(secs.saturating_mul(1_000))
+    if weekday != weekday_for_days(days) {
+        return None;
+    }
+    checked_unix_ms(days, hms)
 }
 
 fn parse_digits_u32(text: &str) -> Option<u32> {
@@ -262,8 +367,7 @@ fn parse_hms(time: &str) -> Option<(u32, u32, u32)> {
         parse_two_digits(ms)?,
         parse_two_digits(ss)?,
     );
-    let valid = h <= 23 && m <= 59 && s <= 60;
-    valid.then_some((h, m, s.min(59)))
+    (h <= 23 && m <= 59 && s <= 59).then_some((h, m, s))
 }
 
 fn parse_two_digits(text: &str) -> Option<u32> {

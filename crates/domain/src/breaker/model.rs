@@ -63,6 +63,43 @@ impl FailureClass {
     }
 }
 
+/// Distinct fenced completion outcomes matching `THM-CB-03`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionOutcome {
+    /// Valid logical batch succeeded.
+    Success,
+    /// DNS/TCP/TLS transport error.
+    Transport,
+    /// Connect or read timeout.
+    Timeout,
+    /// HTTP 5xx / 408 transient failure.
+    Http5xx,
+    /// Non-tripping parse/shape/unsupported-exhausted outcome.
+    Parse,
+    /// HTTP 429 rate-limit response with optional parsed `Retry-After` delta.
+    Http429 {
+        /// Optional parsed delta in milliseconds.
+        retry_after_ms: Option<i64>,
+    },
+    /// HTTP 401/403 authentication failure.
+    Auth,
+    /// Local privacy/transport policy denial (releases `HalfOpen` back to `Open` with prior origin).
+    LocalPolicyDenied,
+}
+
+/// Explicit diagnostic emitted when parsing an HTTP `Retry-After` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryAfterDiagnostic {
+    /// Valid integer delta-seconds header parsed.
+    ValidDelta,
+    /// Valid RFC 7231 IMF-fixdate HTTP-date in the future parsed.
+    ValidHttpDate,
+    /// Header was missing, malformed, negative, or in the past; fell back to cooldown.
+    MalformedFallbackCooldown,
+    /// Numeric delta overflowed integer range and was saturated conservatively.
+    OverflowSaturated,
+}
+
 /// Validated circuit breaker tuning parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BreakerParams {

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use super::path_walk::ObjId;
 use crate::DomainError;
 
 /// A single key/payload entry inside a config container.
@@ -53,13 +54,47 @@ pub struct OwnershipKeyedPatch {
     pub containers: Vec<Vec<String>>,
 }
 
-/// Guarded replacement plan checking exact pre-image before committing.
+/// Present or absent target file image matching Lean `Safety/Patch.lean`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileImage {
+    /// Target entry does not exist.
+    Absent,
+    /// Target entry exists with stable object identity and SHA-256 digest.
+    Present {
+        /// Opened target object identity.
+        identity: ObjId,
+        /// Exact content SHA-256 digest.
+        sha256: String,
+    },
+}
+
+/// Guarded target snapshot binding parent directory identity to target image (`THM-PATCH-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedTargetSnapshot {
+    /// Parent directory object identity.
+    pub parent_dir_identity: ObjId,
+    /// Exact target image.
+    pub image: FileImage,
+}
+
+/// Platform replacement capability under cooperative/conditional locking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplacementCapability {
+    /// Conditional replacement verifying exact pre-image and directory entry is available.
+    Conditional,
+    /// Conditional replacement unavailable; automated apply must refuse.
+    Unavailable,
+}
+
+/// Guarded replacement plan checking exact parent identity and pre/post images (`THM-PATCH-05`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchPlan {
-    /// Expected pre-image digest (or `None` for file creation).
-    pub expected_pre_sha256: Option<String>,
-    /// Expected post-image digest (or `None` for removal).
-    pub expected_post_sha256: Option<String>,
+    /// Expected parent directory identity.
+    pub expected_parent_dir: ObjId,
+    /// Expected pre-image snapshot.
+    pub expected_pre: FileImage,
+    /// Expected post-image snapshot.
+    pub expected_post: FileImage,
     /// Whether parsing succeeded before planning.
     pub parse_ok: bool,
 }
@@ -71,9 +106,11 @@ pub enum PatchOutcome {
     Applied,
     /// Parse failed before any replacement.
     ParseFailed,
-    /// Live pre-image did not match the plan.
+    /// Platform lacks conditional/cooperative replacement; operator confirmation required.
+    GuardedWriteRequired,
+    /// Live pre-image or parent identity did not match the plan.
     PreImageMismatch,
-    /// Resulting post-image failed verification.
+    /// Resulting post-image or target identity failed verification.
     PostImageMismatch,
 }
 
@@ -178,19 +215,31 @@ pub fn remove_patch(own: &Ownership, doc: &Doc) -> Doc {
     }
 }
 
-/// Validates a guarded replacement against live pre/post-image hashes (`THM-PATCH-05`).
+fn snapshot_matches(parent: ObjId, image: &FileImage, snap: &GuardedTargetSnapshot) -> bool {
+    snap.parent_dir_identity == parent && snap.image == *image
+}
+
+/// Validates guarded replacement across pre-check, live target, and post-read (`THM-PATCH-05`).
 pub fn verify_guarded_replace(
     plan: &PatchPlan,
-    live_pre: Option<&str>,
-    observed_post: Option<&str>,
+    capability: ReplacementCapability,
+    pre_check: &GuardedTargetSnapshot,
+    live: &GuardedTargetSnapshot,
+    post_read: &GuardedTargetSnapshot,
 ) -> PatchOutcome {
     if !plan.parse_ok {
         return PatchOutcome::ParseFailed;
     }
-    if plan.expected_pre_sha256.as_deref() != live_pre {
+    if !snapshot_matches(plan.expected_parent_dir, &plan.expected_pre, pre_check) {
         return PatchOutcome::PreImageMismatch;
     }
-    if plan.expected_post_sha256.as_deref() != observed_post {
+    if capability == ReplacementCapability::Unavailable {
+        return PatchOutcome::GuardedWriteRequired;
+    }
+    if !snapshot_matches(plan.expected_parent_dir, &plan.expected_pre, live) {
+        return PatchOutcome::PreImageMismatch;
+    }
+    if !snapshot_matches(plan.expected_parent_dir, &plan.expected_post, post_read) {
         return PatchOutcome::PostImageMismatch;
     }
     PatchOutcome::Applied

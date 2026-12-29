@@ -1,6 +1,63 @@
-//! Core data types for session identity, skill bindings, and FSM events.
+//! Core data types for namespaced sessions, authoritative catalog, and receipts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+use crate::DomainError;
+
+/// Inclusive replay-horizon pruning window (7 days in milliseconds).
+pub const PRUNE_HORIZON_MS: i64 = 604_800_000;
+
+/// Verified harness namespace isolating session IDs across coding agents.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HarnessNamespace {
+    /// OpenAI Codex harness.
+    Codex,
+    /// Claude Code harness.
+    Claude,
+    /// Cursor harness.
+    Cursor,
+    /// Antigravity harness.
+    Antigravity,
+    /// Other explicitly named harness.
+    Custom(String),
+}
+
+impl HarnessNamespace {
+    /// True when the harness identifier is non-empty.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Custom(name) => !name.is_empty(),
+            Self::Codex | Self::Claude | Self::Cursor | Self::Antigravity => true,
+        }
+    }
+}
+
+/// Typed host session identity distinguishing root from child/subagent sessions.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HostIdentity {
+    /// Top-level session ID.
+    Root(String),
+    /// Subagent/child session ID.
+    Child(String),
+}
+
+impl HostIdentity {
+    /// True when the underlying host identifier is non-empty.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Root(id) | Self::Child(id) => !id.is_empty(),
+        }
+    }
+}
+
+/// Namespaced session lookup key (matches Lean `SessionKey`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionKey {
+    /// Harness namespace.
+    pub harness: HarnessNamespace,
+    /// Typed root or child host identity.
+    pub host: HostIdentity,
+}
 
 /// Project and worktree scope isolating sessions across repositories.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,62 +83,74 @@ impl ScopeKey {
     }
 }
 
-/// Verified session reference including scope, optional child ID, and generation.
+/// Verified namespaced session reference including scope and generation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionRef {
+    /// Harness-namespaced host identity.
+    pub key: SessionKey,
     /// Project/worktree scope.
     pub scope: ScopeKey,
-    /// Host-issued session identifier (never derived from CWD).
-    pub session_id: String,
-    /// Optional subagent/child session identifier.
-    pub child_id: Option<String>,
     /// Context generation (starts at 1 and increases monotonically).
     pub generation: u64,
 }
 
 impl SessionRef {
-    /// Creates a root session reference starting at generation 1.
-    pub fn root(scope: ScopeKey, session_id: impl Into<String>) -> Self {
-        Self {
-            scope,
-            session_id: session_id.into(),
-            child_id: None,
-            generation: 1,
-        }
-    }
-
-    /// Creates a child session reference starting at generation 1.
-    pub fn child(
+    /// Validates and constructs a root session reference at generation 1.
+    pub fn try_root(
+        harness: HarnessNamespace,
         scope: ScopeKey,
-        session_id: impl Into<String>,
-        child_id: impl Into<String>,
-    ) -> Self {
-        Self {
+        host_id: impl Into<String>,
+    ) -> Result<Self, DomainError> {
+        let host = HostIdentity::Root(host_id.into());
+        let candidate = Self {
+            key: SessionKey { harness, host },
             scope,
-            session_id: session_id.into(),
-            child_id: Some(child_id.into()),
             generation: 1,
+        };
+        candidate.validate()?;
+        Ok(candidate)
+    }
+
+    /// Validates and constructs a child session reference at generation 1.
+    pub fn try_child(
+        harness: HarnessNamespace,
+        scope: ScopeKey,
+        child_id: impl Into<String>,
+    ) -> Result<Self, DomainError> {
+        let host = HostIdentity::Child(child_id.into());
+        let candidate = Self {
+            key: SessionKey { harness, host },
+            scope,
+            generation: 1,
+        };
+        candidate.validate()?;
+        Ok(candidate)
+    }
+
+    /// Validates all identity fields and `generation >= 1`.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if !self.key.harness.is_valid() {
+            return Err(DomainError::EmptyField("harness"));
         }
+        if !self.key.host.is_valid() {
+            return Err(DomainError::EmptyField("host_id"));
+        }
+        if !self.scope.is_valid() {
+            return Err(DomainError::EmptyField("scope"));
+        }
+        if self.generation < 1 {
+            return Err(DomainError::EmptyField("generation"));
+        }
+        Ok(())
     }
 
-    /// True when scope, session ID, optional child ID, and generation are valid.
-    pub fn is_valid(&self) -> bool {
-        let child_ok = self.child_id.as_deref().is_none_or(|c| !c.is_empty());
-        self.scope.is_valid() && !self.session_id.is_empty() && child_ok && self.generation >= 1
-    }
-
-    /// Returns the identity key without generation for session lookup and tombstones.
-    pub fn identity(&self) -> (ScopeKey, String, Option<String>) {
-        (
-            self.scope.clone(),
-            self.session_id.clone(),
-            self.child_id.clone(),
-        )
-    }
-
-    /// True when `other` matches this session's exact scope, ID, child ID, and generation.
-    pub fn matches_exact(&self, other: &Self) -> bool {
-        self == other
+    /// Returns a copy targeting `generation`.
+    pub fn with_generation(&self, generation: u64) -> Self {
+        Self {
+            key: self.key.clone(),
+            scope: self.scope.clone(),
+            generation,
+        }
     }
 }
 
@@ -110,10 +179,37 @@ impl SkillKey {
         }
     }
 
+    /// Returns the unversioned `(scope_root_id, skill_id)` map key.
+    pub fn slot_id(&self) -> (String, String) {
+        (self.scope_root_id.clone(), self.skill_id.clone())
+    }
+
     /// True when all key components are non-empty.
     pub fn is_valid(&self) -> bool {
         !self.scope_root_id.is_empty() && !self.skill_id.is_empty() && !self.version_hash.is_empty()
     }
+}
+
+/// Authoritative catalog entry separated from per-session bindings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogEntry {
+    /// Active scoped key and fingerprint.
+    pub key: SkillKey,
+    /// Canonical file digest.
+    pub digest: String,
+    /// Canonical UTF-8 byte count.
+    pub bytes: u64,
+    /// Whether the skill is currently readable and active.
+    pub available: bool,
+}
+
+/// Authoritative catalog snapshot guarded by monotonic revision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveCatalog {
+    /// Monotonic catalog revision.
+    pub revision: u64,
+    /// Active entries indexed by `(scope_root_id, skill_id)`.
+    pub entries: BTreeMap<(String, String), CatalogEntry>,
 }
 
 /// Verified delivery channel for full skill contents.
@@ -125,6 +221,79 @@ pub enum DeliveryChannel {
     Cli,
     /// Delivered via verified full native file read.
     Native,
+}
+
+/// Disjoint typed event receipt namespaces preventing aliasing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EventReceipt {
+    /// Initial session start.
+    Start { source_id: String },
+    /// Fork creating a distinct child identity.
+    Fork { generation: u64, child: SessionKey },
+    /// Context invalidation advancing generation.
+    Invalidate { generation: u64, source_id: String },
+    /// Turn skipped by governor.
+    TurnSkipped { generation: u64, turn_seq: u64 },
+    /// Turn scored commit.
+    TurnScored { generation: u64, turn_seq: u64 },
+    /// Correlated load request.
+    RequestLoad { generation: u64, invocation_id: u64 },
+    /// Correlated terminal load result.
+    LoadTerminal {
+        generation: u64,
+        invocation_id: u64,
+        class: TerminalClass,
+    },
+    /// Unsolicited verified native read.
+    NativeRead { generation: u64, tool_id: String },
+    /// Session retirement.
+    Retire { generation: u64, source_id: String },
+}
+
+/// Disjoint terminal report classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TerminalClass {
+    /// Full verified model-visible delivery.
+    FullSuccess,
+    /// Correlated partial read.
+    Partial,
+    /// Correlated failure.
+    Failed,
+    /// Scheduler-reported timeout after deadline.
+    TimedOut,
+}
+
+/// Immutable origin key fencing native read promotion across timeout/failure.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NativeOriginKey {
+    /// Namespaced session key.
+    pub session: SessionKey,
+    /// Originating generation.
+    pub generation: u64,
+    /// Authenticated immutable host tool-use identifier.
+    pub tool_id: String,
+}
+
+/// Retained pending native origin preventing late receipt reinterpretation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingNativeOrigin {
+    /// Originating invocation ID.
+    pub invocation_id: u64,
+    /// Recorded terminal class once closed (retained across replay horizon).
+    pub terminal: Option<TerminalClass>,
+}
+
+/// Reserved turn sequence awaiting score or skip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnReservation {
+    /// Authenticated immutable prompt event timestamp.
+    pub event_ts_ms: i64,
+    /// Allocated generation-scoped turn sequence.
+    pub turn_seq: u64,
+    /// Digest of the prompt payload.
+    pub request_digest: String,
+    /// True once finalized by `TurnScored` or `TurnSkipped`.
+    pub finalized: bool,
 }
 
 /// Pending load correlation slot while awaiting a terminal receipt.
@@ -219,131 +388,42 @@ pub enum TerminalPayload {
         whole_untransformed: bool,
     },
     /// Correlated partial read result.
-    Partial {
-        /// Diagnostic reason.
-        reason: String,
-    },
+    Partial { reason: String },
     /// Correlated load failure.
-    Failed {
-        /// Diagnostic reason.
-        reason: String,
-    },
+    Failed { reason: String },
     /// Scheduler-reported timeout strictly after deadline.
-    TimedOut {
-        /// Sampled scheduler timestamp in milliseconds.
-        sampled_ms: i64,
-    },
+    TimedOut { sampled_ms: i64 },
 }
 
-/// Events accepted by the pure session state machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionEvent {
-    /// Record a push recommendation for `key` at `turn_seq`.
-    EmitRecommendation {
-        /// Target session reference (exact generation required).
-        target: SessionRef,
-        /// Immutable event identifier for replay deduplication.
-        event_id: String,
-        /// Target scoped skill key.
-        key: SkillKey,
-        /// Turn sequence allocating this recommendation.
-        turn_seq: u64,
-        /// Explicit same-turn user re-ask override.
-        explicit_reask: bool,
-    },
-    /// Stage a correlated load request.
-    RequestLoad {
-        /// Target session reference (exact generation required).
-        target: SessionRef,
-        /// Immutable event identifier.
-        event_id: String,
-        /// Target scoped skill key.
-        key: SkillKey,
-        /// Pending correlation slot.
-        slot: PendingSlot,
-    },
-    /// Apply a correlated terminal load report.
-    LoadTerminal {
-        /// Target session reference (exact generation required).
-        target: SessionRef,
-        /// Immutable event identifier.
-        event_id: String,
-        /// Target scoped skill key.
-        key: SkillKey,
-        /// Invocation identifier matching the active pending slot.
-        invocation_id: u64,
-        /// Channel matching the active pending slot.
-        channel: DeliveryChannel,
-        /// Terminal outcome evidence.
-        payload: TerminalPayload,
-    },
-    /// Observe an unsolicited verified full native read.
-    NativeReadObserved {
-        /// Target session reference (exact generation required).
-        target: SessionRef,
-        /// Immutable event identifier.
-        event_id: String,
-        /// Target scoped skill key.
-        key: SkillKey,
-        /// Authenticated host tool-use identifier.
-        tool_id: String,
-        /// Digest of full canonical bytes.
-        digest: String,
-        /// Byte count of full canonical bytes.
-        bytes: u64,
-        /// Receipt timestamp in milliseconds.
-        receipt_ts_ms: i64,
-        /// Confirmed whole-file untransformed visibility.
-        whole_untransformed: bool,
-    },
-    /// Advance active binding version hash (catalog update), invalidating prior delivery.
-    CatalogUpdated {
-        /// Target session reference (exact generation required).
-        target: SessionRef,
-        /// Immutable event identifier.
-        event_id: String,
-        /// New active versioned key for the same `(scope_root_id, skill_id)`.
-        new_key: SkillKey,
-    },
-    /// Deactivate a binding explicitly.
-    Deactivate {
-        /// Target session reference (exact generation required).
-        target: SessionRef,
-        /// Immutable event identifier.
-        event_id: String,
-        /// Target scoped skill key.
-        key: SkillKey,
-    },
-    /// Arm or clear re-entry on a `Recommended` binding after EMA drops below exit threshold.
-    SetReentryArmed {
-        /// Target session reference (exact generation required).
-        target: SessionRef,
-        /// Immutable event identifier.
-        event_id: String,
-        /// Target scoped skill key.
-        key: SkillKey,
-        /// Desired flag value.
-        armed: bool,
-    },
+impl TerminalPayload {
+    /// Returns the disjoint terminal class.
+    pub fn class(&self) -> TerminalClass {
+        match self {
+            Self::FullSuccess { .. } => TerminalClass::FullSuccess,
+            Self::Partial { .. } => TerminalClass::Partial,
+            Self::Failed { .. } => TerminalClass::Failed,
+            Self::TimedOut { .. } => TerminalClass::TimedOut,
+        }
+    }
 }
 
-/// Complete pure state for a single live (or retired) session.
+/// Complete pure state for a single live session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionState {
     /// Verified session reference and current generation.
     pub session_ref: SessionRef,
-    /// Optional parent session identity for forked children.
-    pub parent_id: Option<(ScopeKey, String, Option<String>)>,
-    /// True once retired; tombstoned sessions never revive (`THM-SM-07`).
-    pub retired: bool,
+    /// Optional parent session key for forked children.
+    pub parent_key: Option<SessionKey>,
     /// Active bindings indexed by `(scope_root_id, skill_id)`.
     pub bindings: BTreeMap<(String, String), BindingRecord>,
-    /// Deduplicated immutable event identifiers already applied.
-    pub seen_events: BTreeSet<String>,
-    /// Seen invocation identifiers preventing reuse.
-    pub seen_invocations: BTreeSet<u64>,
-    /// Retained `(generation, tool_id)` origins from pending native loads.
-    pub pending_native_origins: BTreeSet<(u64, String)>,
+    /// Inclusive replay watermark timestamp (`event_ts <= watermark` rejected).
+    pub watermark_ms: i64,
+    /// Latest reserved prompt timestamp.
+    pub latest_prompt_ts_ms: i64,
+    /// Next generation-scoped turn sequence (starts at 1).
+    pub next_turn_seq: u64,
+    /// Highest committed turn sequence fencing older completions.
+    pub last_applied_turn_seq: u64,
     /// Default cooldown turns before an armed re-entry may push again.
     pub cooldown_turns: u64,
 }
@@ -353,12 +433,12 @@ impl SessionState {
     pub fn new(session_ref: SessionRef) -> Self {
         Self {
             session_ref,
-            parent_id: None,
-            retired: false,
+            parent_key: None,
             bindings: BTreeMap::new(),
-            seen_events: BTreeSet::new(),
-            seen_invocations: BTreeSet::new(),
-            pending_native_origins: BTreeSet::new(),
+            watermark_ms: -1,
+            latest_prompt_ts_ms: -1,
+            next_turn_seq: 1,
+            last_applied_turn_seq: 0,
             cooldown_turns: 2,
         }
     }
@@ -384,11 +464,11 @@ pub enum SuppressionDecision {
     Suppress(SuppressionReason),
 }
 
-/// Result of applying a single event to a session state.
+/// Result of applying a single event to the session registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionOutcome {
-    /// Event was admitted and mutated session state.
+    /// Event was admitted and mutated registry state.
     Applied,
-    /// Event was rejected (stale generation, wrong scope/child, duplicate, retired, or invalid).
+    /// Event was rejected before mutating state.
     NoOp,
 }

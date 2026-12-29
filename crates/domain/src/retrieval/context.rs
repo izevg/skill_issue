@@ -1,27 +1,75 @@
-//! Secret redaction and deterministic judge state budget packing.
+//! Pre-assembly secret redaction, typed approved context, and exact budget packing.
+
+use crate::governor::touch_set::domain_tags_for_mask;
 
 /// Minimum allowed judge state character budget.
 pub const MIN_STATE_MAX_CHARS: usize = 1_000;
 /// Clipping ellipsis marker inserted between head and tail slices.
 const CLIP_MARKER: &str = " \u{2026} ";
-/// Secret token prefixes redacted before outbound encoding.
-const SECRET_PREFIXES: &[&str] = &["sk-", "ghp_", "gho_", "AKIA", "Bearer "];
+/// Secret token prefixes redacted before tokenization or assembly.
+const SECRET_PREFIXES: &[&str] = &["sk-", "ghp_", "gho_", "AKIA", "eyJ"];
+/// Secret key=value assignment markers redacted before tokenization or assembly.
+const SECRET_ASSIGNMENTS: &[&str] = &["api_key=", "password=", "secret=", "token="];
+
+/// Explicitly approved outbound context fields governed by endpoint privacy policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovedContext<'a> {
+    /// Approved redacted current request (omitted if denied by policy).
+    pub current_request: Option<&'a str>,
+    /// Approved redacted project instructions (omitted if denied by policy).
+    pub project_instructions: Option<&'a str>,
+    /// Approved dialogue turns oldest to newest (empty if denied by policy).
+    pub dialogue_turns: &'a [&'a str],
+    /// Verified strong domain bitmask from `TouchSet` (never raw paths or strings).
+    pub read_domain_mask: u64,
+    /// Explicit endpoint opt-in for `READ DOMAINS` section.
+    pub allow_read_signals: bool,
+    /// Extra operator-configured literal secret substrings to redact.
+    pub extra_secrets: &'a [&'a str],
+}
 
 /// Inputs used to assemble the outbound `/v1/systemone` `"state"` string.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JudgeContextInput<'a> {
-    /// Current user prompt or pull query.
-    pub current_request: &'a str,
-    /// Optional project role/instruction block.
-    pub project_instructions: Option<&'a str>,
-    /// Optional recent dialogue turns (oldest to newest).
-    pub dialogue_turns: &'a [&'a str],
-    /// Allowlisted domain tags from `TouchSet`.
-    pub read_domain_tags: &'a [&'a str],
-    /// Explicit endpoint opt-in for `READ DOMAINS` section.
-    pub allow_read_signals: bool,
+    /// Policy-approved context fields.
+    pub approved: ApprovedContext<'a>,
     /// Total state budget in Unicode scalar values.
     pub state_max_chars: usize,
+}
+
+fn strip_pem_blocks(text: &str) -> String {
+    let mut lines = Vec::new();
+    let mut in_key = false;
+    for line in text.lines() {
+        if line.contains("BEGIN") && line.contains("PRIVATE KEY") {
+            in_key = true;
+            lines.push("[REDACTED_KEY]".to_string());
+        } else if in_key {
+            if line.contains("END") && line.contains("PRIVATE KEY") {
+                in_key = false;
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+fn redact_bearer_pairs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find("Bearer ") {
+        let abs = cursor + rel;
+        out.push_str(&text[cursor..abs]);
+        out.push_str("Bearer [REDACTED]");
+        let after = abs + "Bearer ".len();
+        let tok_len = text[after..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')'))
+            .unwrap_or(text.len() - after);
+        cursor = after + tok_len;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 fn is_secret_token(word: &str) -> bool {
@@ -29,27 +77,17 @@ fn is_secret_token(word: &str) -> bool {
     if SECRET_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
         return true;
     }
+    if trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
-    lower.contains("api_key=") || lower.contains("password=") || lower.contains("secret=")
+    SECRET_ASSIGNMENTS.iter().any(|k| lower.contains(k))
 }
 
-/// Redacts common credential token patterns from untrusted text prior to packing.
-pub fn redact_secrets(text: &str) -> String {
+fn redact_tokens(text: &str) -> String {
     let mut lines = Vec::new();
-    let mut in_private_key = false;
     for line in text.lines() {
-        if line.contains("BEGIN") && line.contains("PRIVATE KEY") {
-            in_private_key = true;
-            lines.push("[REDACTED_KEY]".to_string());
-            continue;
-        }
-        if in_private_key {
-            if line.contains("END") && line.contains("PRIVATE KEY") {
-                in_private_key = false;
-            }
-            continue;
-        }
-        let redacted_words: Vec<String> = line
+        let words: Vec<String> = line
             .split_whitespace()
             .map(|w| {
                 if is_secret_token(w) {
@@ -59,9 +97,22 @@ pub fn redact_secrets(text: &str) -> String {
                 }
             })
             .collect();
-        lines.push(redacted_words.join(" "));
+        lines.push(words.join(" "));
     }
     lines.join("\n")
+}
+
+/// Redacts PEM blocks, configured literal secrets, `Bearer <tok>`, JWTs, and token patterns
+/// before any tokenization, clipping, or formatting.
+pub fn redact_secrets(text: &str, extra_secrets: &[&str]) -> String {
+    let mut stage = strip_pem_blocks(text);
+    for secret in extra_secrets {
+        if !secret.is_empty() {
+            stage = stage.replace(secret, "[REDACTED]");
+        }
+    }
+    let bearer_clean = redact_bearer_pairs(&stage);
+    redact_tokens(&bearer_clean)
 }
 
 fn clip_middle(text: &str, max_chars: usize) -> String {
@@ -83,7 +134,7 @@ fn clip_middle(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn pack_dialogue(turns: &[&str], room: usize) -> Option<String> {
+fn pack_dialogue(turns: &[&str], extra_secrets: &[&str], room: usize) -> Option<String> {
     let header = "RECENT DIALOGUE:\n";
     let header_len = header.chars().count();
     if turns.is_empty() || room <= header_len {
@@ -92,7 +143,7 @@ fn pack_dialogue(turns: &[&str], room: usize) -> Option<String> {
     let mut used = header_len;
     let mut picked: Vec<String> = Vec::new();
     for raw in turns.iter().rev() {
-        let cleaned = clip_middle(&redact_secrets(raw), 600);
+        let cleaned = clip_middle(&redact_secrets(raw, extra_secrets), 600);
         if cleaned.is_empty() {
             continue;
         }
@@ -110,51 +161,72 @@ fn pack_dialogue(turns: &[&str], room: usize) -> Option<String> {
     Some(format!("{header}{}", picked.join("\n")))
 }
 
-/// Deterministically redacts and packs the judge state within `max(state_max_chars, 1000)`.
+fn section_with_budget(
+    header: &str,
+    body: Option<&str>,
+    extra: &[&str],
+    cap: usize,
+) -> Option<String> {
+    let text = body.map(str::trim).filter(|s| !s.is_empty())?;
+    let cleaned = redact_secrets(text, extra);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let body_cap = cap.saturating_sub(header.chars().count());
+    Some(format!("{header}{}", clip_middle(&cleaned, body_cap)))
+}
+
+fn used_with_separators(sections: &[Option<&String>]) -> usize {
+    let present: Vec<&String> = sections.iter().filter_map(|s| *s).collect();
+    let body_len: usize = present.iter().map(|s| s.chars().count()).sum();
+    let gaps = present.len().saturating_sub(1);
+    body_len + gaps * 2
+}
+
+/// Deterministically redacts and packs the judge state strictly within `max(state_max_chars, 1000)`.
 ///
-/// The `READ DOMAINS:` section is packed last and emitted only when `allow_read_signals = true`.
+/// Accounts for exact inter-section `"\n\n"` separator lengths before packing dialogue,
+/// and derives `READ DOMAINS` strictly from the static 64-bit domain bitmask table.
 pub fn pack_judge_state(input: &JudgeContextInput<'_>) -> String {
     let budget = input.state_max_chars.max(MIN_STATE_MAX_CHARS);
-    let req_header = "CURRENT REQUEST:\n";
-    let req_budget = (budget / 2).saturating_sub(req_header.chars().count());
-    let req_body = redact_secrets(input.current_request.trim());
-    let req_section = (!req_body.is_empty())
-        .then(|| format!("{req_header}{}", clip_middle(&req_body, req_budget)));
-    let req_len = req_section.as_deref().map_or(0, |s| s.chars().count());
+    let extra = input.approved.extra_secrets;
+    let req = section_with_budget(
+        "CURRENT REQUEST:\n",
+        input.approved.current_request,
+        extra,
+        budget / 2,
+    );
+    let req_len = req.as_deref().map_or(0, |s| s.chars().count());
     let unused_req = (budget / 2).saturating_sub(req_len);
-    let role_header = "AGENT ROLE:\n";
-    let role_budget =
-        ((budget * 35) / 100 + unused_req).saturating_sub(role_header.chars().count());
-    let role_section = input
-        .project_instructions
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            format!(
-                "{role_header}{}",
-                clip_middle(&redact_secrets(s), role_budget)
-            )
-        });
-    let fixed_len = req_len + role_section.as_deref().map_or(0, |s| s.chars().count() + 2);
-    let dialogue_section = pack_dialogue(input.dialogue_turns, budget.saturating_sub(fixed_len));
+    let role_cap = (budget * 35) / 100 + unused_req;
+    let role = section_with_budget(
+        "AGENT ROLE:\n",
+        input.approved.project_instructions,
+        extra,
+        role_cap,
+    );
+    let read_section = (input.approved.allow_read_signals && input.approved.read_domain_mask != 0)
+        .then(|| {
+            let tags = domain_tags_for_mask(input.approved.read_domain_mask);
+            (!tags.is_empty()).then(|| format!("READ DOMAINS: {}", tags.join(", ")))
+        })
+        .flatten();
+    let fixed_count = usize::from(req.is_some()) + usize::from(role.is_some());
+    let dialogue_gap = usize::from(fixed_count > 0) * 2;
+    let fixed_len = used_with_separators(&[role.as_ref(), req.as_ref()]);
+    let dialogue_room = budget.saturating_sub(fixed_len + dialogue_gap);
+    let dialogue = pack_dialogue(input.approved.dialogue_turns, extra, dialogue_room);
     let mut sections: Vec<String> = Vec::new();
-    if let Some(s) = role_section {
-        sections.push(s);
+    for opt in [role, dialogue, req].into_iter().flatten() {
+        sections.push(opt);
     }
-    if let Some(s) = dialogue_section {
-        sections.push(s);
-    }
-    if let Some(s) = req_section {
-        sections.push(s);
-    }
-    if input.allow_read_signals && !input.read_domain_tags.is_empty() {
-        let used: usize = sections.iter().map(|s| s.chars().count()).sum::<usize>()
-            + sections.len().saturating_mul(2);
-        let remaining = budget.saturating_sub(used);
-        let read_section = format!("READ DOMAINS: {}", input.read_domain_tags.join(", "));
-        if read_section.chars().count() <= remaining {
-            sections.push(read_section);
+    if let Some(read) = read_section {
+        let cur_len = sections.join("\n\n").chars().count();
+        let sep = usize::from(!sections.is_empty()) * 2;
+        if cur_len + sep + read.chars().count() <= budget {
+            sections.push(read);
         }
     }
-    sections.join("\n\n")
+    let rendered = sections.join("\n\n");
+    clip_middle(&rendered, budget)
 }

@@ -1,4 +1,4 @@
-//! Deferred 64-bit workspace domain evidence masks (`THM-RG-03`).
+//! Deferred 64-bit workspace domain evidence masks with expiry replacement (`THM-RG-03`).
 
 /// Non-sliding pending touch window duration (5 minutes in milliseconds).
 pub const TOUCH_WINDOW_MS: u64 = 300_000;
@@ -14,6 +14,23 @@ pub const DOMAIN_BITS: &[(u32, &str)] = &[
     (6, "python"),
     (7, "typescript"),
     (8, "git"),
+];
+
+const EXACT_FILE_BITS: &[(&str, &str)] = &[
+    ("cargo.toml", "rust"),
+    ("cargo.lock", "rust"),
+    ("dockerfile", "docker"),
+];
+
+const EXT_BITS: &[(&str, &str)] = &[
+    (".rs", "rust"),
+    (".sql", "sql"),
+    (".lean", "lean"),
+    (".tla", "tla"),
+    (".cfg", "tla"),
+    (".py", "python"),
+    (".ts", "typescript"),
+    (".tsx", "typescript"),
 ];
 
 /// Bounded 64-bit strong and weak domain touch masks.
@@ -52,7 +69,7 @@ pub struct TouchFocus {
     pub covered: u64,
     /// Revision incremented only when replacing a window (never on ordinary OR).
     pub revision: u64,
-    /// Non-sliding expiry timestamp in milliseconds.
+    /// Non-sliding expiry timestamp in milliseconds (exclusive: expired at `now >= expires_ms`).
     pub expires_ms: u64,
 }
 
@@ -67,6 +84,11 @@ impl TouchFocus {
         }
     }
 
+    /// True when a nonempty window has expired at `now_ms`.
+    pub fn is_expired_at(&self, now_ms: u64) -> bool {
+        !self.pending.is_empty() && now_ms >= self.expires_ms
+    }
+
     /// True iff pending strong bits contain at least one bit not yet in `covered`.
     pub fn has_material_delta(&self) -> bool {
         (self.pending.strong & !self.covered) != 0
@@ -79,23 +101,6 @@ fn bit_for_tag(tag: &str) -> u64 {
         .find(|(_, name)| *name == tag)
         .map_or(0, |(idx, _)| 1_u64 << idx)
 }
-
-const EXACT_FILE_BITS: &[(&str, &str)] = &[
-    ("cargo.toml", "rust"),
-    ("cargo.lock", "rust"),
-    ("dockerfile", "docker"),
-];
-
-const EXT_BITS: &[(&str, &str)] = &[
-    (".rs", "rust"),
-    (".sql", "sql"),
-    (".lean", "lean"),
-    (".tla", "tla"),
-    (".cfg", "tla"),
-    (".py", "python"),
-    (".ts", "typescript"),
-    (".tsx", "typescript"),
-];
 
 fn strong_bit_for_file(filename: &str) -> u64 {
     let lower = filename.to_ascii_lowercase();
@@ -159,33 +164,59 @@ pub fn domain_tags_for_mask(mask: u64) -> Vec<&'static str> {
         .collect()
 }
 
-/// Records an idempotent workspace touch without changing `revision` (`THM-RG-03`).
+/// Records an idempotent workspace touch (`THM-RG-03`).
+///
+/// When the prior window is empty OR expired (`event_ms >= focus.expires_ms`), starts a fresh
+/// 5-minute window and increments `revision` on replacement of an expired nonempty window.
 pub fn observe_touch(focus: TouchFocus, touch: TouchSet, event_ms: u64) -> TouchFocus {
     if touch.is_empty() {
         return focus;
     }
-    let expires_ms = if focus.pending.is_empty() {
-        event_ms.saturating_add(TOUCH_WINDOW_MS)
-    } else {
-        focus.expires_ms
-    };
+    if focus.is_expired_at(event_ms) {
+        return TouchFocus {
+            pending: touch,
+            covered: focus.covered,
+            revision: focus.revision.saturating_add(1),
+            expires_ms: event_ms.saturating_add(TOUCH_WINDOW_MS),
+        };
+    }
+    if focus.pending.is_empty() {
+        return TouchFocus {
+            pending: touch,
+            covered: focus.covered,
+            revision: focus.revision,
+            expires_ms: event_ms.saturating_add(TOUCH_WINDOW_MS),
+        };
+    }
     TouchFocus {
         pending: focus.pending.union(touch),
         covered: focus.covered,
         revision: focus.revision,
-        expires_ms,
+        expires_ms: focus.expires_ms,
     }
 }
 
-/// Consumes snapshot `P` with exact partial clear `(P | N) & !P` when `(revision, expires_ms)` match.
+/// Returns a live strong-bit snapshot if nonempty and unexpired at `now_ms`.
+pub fn snapshot_domains(focus: TouchFocus, now_ms: u64) -> Option<(u64, u64, u64)> {
+    if focus.pending.is_empty() || focus.is_expired_at(now_ms) {
+        return None;
+    }
+    Some((focus.pending.strong, focus.revision, focus.expires_ms))
+}
+
+/// Consumes snapshot `P` with exact partial clear `(P | N) & !P` when live and fenced.
 pub fn consume_snapshot(
     focus: TouchFocus,
     snapshot_strong: u64,
     expected_revision: u64,
     expected_expires_ms: u64,
+    now_ms: u64,
     reset_covered: bool,
 ) -> TouchFocus {
-    if focus.revision != expected_revision || focus.expires_ms != expected_expires_ms {
+    if focus.revision != expected_revision
+        || focus.expires_ms != expected_expires_ms
+        || focus.is_expired_at(now_ms)
+    {
         return focus;
     }
     let covered = if reset_covered {

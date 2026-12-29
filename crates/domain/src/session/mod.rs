@@ -5,9 +5,10 @@ pub mod suppression;
 pub mod transitions;
 
 pub use model::{
-    BindingRecord, BindingStatus, DeliveryChannel, PendingSlot, ScopeKey, SessionEvent, SessionRef,
-    SessionState, SkillKey, SuppressionDecision, SuppressionReason, TerminalPayload,
-    TransitionOutcome,
+    ActiveCatalog, BindingRecord, BindingStatus, CatalogEntry, DeliveryChannel, EventReceipt,
+    HarnessNamespace, HostIdentity, NativeOriginKey, PRUNE_HORIZON_MS, PendingNativeOrigin,
+    PendingSlot, ScopeKey, SessionKey, SessionRef, SessionState, SkillKey, SuppressionDecision,
+    SuppressionReason, TerminalClass, TerminalPayload, TransitionOutcome, TurnReservation,
 };
 pub use suppression::{is_present, should_suppress, should_suppress_reentry};
-pub use transitions::{apply_event, compact_generation, fork_session, retire_session};
+pub use transitions::{SessionRegistry, TerminalReport};

@@ -4,9 +4,9 @@ pub mod context;
 pub mod shortlist;
 pub mod tokenize;
 
-pub use context::{JudgeContextInput, pack_judge_state, redact_secrets};
+pub use context::{ApprovedContext, JudgeContextInput, pack_judge_state, redact_secrets};
 pub use shortlist::{
-    DEFAULT_SHORTLIST_MAX, MAX_SHORTLIST_CAP, ShortlistCandidate, ShortlistOutcome,
-    keyword_rank_score, select_shortlist,
+    DEFAULT_SHORTLIST_MAX, MAX_SHORTLIST_CAP, ShortlistCandidate, ShortlistOutcome, Stage1Mode,
+    baseline_keyword_rank, select_shortlist,
 };
-pub use tokenize::{enrich_tokens_ru_en, tokenize_query, topic_drift_bps};
+pub use tokenize::{build_fts_terms, enrich_tokens_ru_en, tokenize_query, topic_drift_bps};

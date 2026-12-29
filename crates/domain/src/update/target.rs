@@ -1,4 +1,4 @@
-//! Official release targets, archive naming, and `SHA256SUMS` lookup.
+//! Official release targets, archive naming, and strict `SHA256SUMS` lookup.
 
 use super::Version;
 
@@ -87,12 +87,39 @@ impl Target {
     }
 }
 
-/// Parses a lowercase 64-hex-char SHA-256 digest for exact asset name `asset`.
+fn split_canonical_sum_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.len() < 67 {
+        return None;
+    }
+    let (hash, rest) = line.split_at(64);
+    let name = rest
+        .strip_prefix("  ")
+        .or_else(|| rest.strip_prefix(" *"))?;
+    Some((hash, name))
+}
+
+fn is_valid_sha256_hex(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Strictly parses a lowercase 64-hex-char SHA-256 digest for exact asset name `asset`.
+///
+/// Requires canonical separator (`"  "` or `" *"`), scans all lines, and rejects
+/// duplicate or conflicting entries for `asset` (must appear exactly once with valid hex).
 pub fn checksum_of(sums: &str, asset: &str) -> Option<String> {
-    sums.lines().find_map(|line| {
-        let (hash, name) = line.split_once(char::is_whitespace)?;
-        let clean_name = name.trim_start().trim_start_matches('*');
-        let valid = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
-        (clean_name == asset && valid).then(|| hash.to_ascii_lowercase())
-    })
+    let mut found: Option<String> = None;
+    for line in sums.lines() {
+        let Some((hash, name)) = split_canonical_sum_line(line) else {
+            continue;
+        };
+        if name != asset {
+            continue;
+        }
+        if !is_valid_sha256_hex(hash) || found.is_some() {
+            return None;
+        }
+        found = Some(hash.to_ascii_lowercase());
+    }
+    found
 }

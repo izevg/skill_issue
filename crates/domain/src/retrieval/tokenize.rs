@@ -1,4 +1,4 @@
-//! Unicode tokenizer, RU/EN synonym enrichment, and deterministic topic drift.
+//! Unicode tokenizer, RU/EN synonym enrichment, FTS query builder, and topic drift.
 
 use std::collections::BTreeSet;
 
@@ -55,27 +55,44 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("\u{0440}\u{0430}\u{0441}\u{0442}", "rust"),
 ];
 
+fn is_valid_hyphenated_slug(cleaned: &str) -> bool {
+    if !cleaned.contains('-') {
+        return false;
+    }
+    let mut count = 0_usize;
+    for seg in cleaned.split('-') {
+        if seg.is_empty() || !seg.chars().any(char::is_alphanumeric) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+fn push_if_valid_part(part: &str, out: &mut Vec<String>) {
+    if part.chars().count() >= 2 && !STOPWORDS.contains(&part) {
+        out.push(part.to_string());
+    }
+}
+
 fn push_alnum_parts(slug: &str, out: &mut Vec<String>) {
     let mut start: Option<usize> = None;
     for (idx, ch) in slug.char_indices() {
         if ch.is_alphanumeric() {
             start.get_or_insert(idx);
         } else if let Some(s) = start.take() {
-            let part = &slug[s..idx];
-            if part.chars().count() >= 2 && !STOPWORDS.contains(&part) {
-                out.push(part.to_string());
-            }
+            push_if_valid_part(&slug[s..idx], out);
         }
     }
     if let Some(s) = start {
-        let part = &slug[s..];
-        if part.chars().count() >= 2 && !STOPWORDS.contains(&part) {
-            out.push(part.to_string());
-        }
+        push_if_valid_part(&slug[s..], out);
     }
 }
 
-/// Splits text into lowercased Unicode tokens while preserving hyphenated slugs.
+/// Splits text into lowercased Unicode tokens while preserving valid hyphenated slugs.
+///
+/// Punctuation-only tokens like `"---"` and malformed slugs like `"-a-"` or `"a--b"`
+/// are never emitted as hyphenated slugs.
 pub fn tokenize_query(text: &str) -> Vec<String> {
     let lowered = text.to_lowercase();
     let mut tokens = Vec::new();
@@ -84,7 +101,7 @@ pub fn tokenize_query(text: &str) -> Vec<String> {
         if cleaned.is_empty() {
             continue;
         }
-        if cleaned.contains('-') && cleaned.chars().count() >= 3 {
+        if is_valid_hyphenated_slug(cleaned) {
             tokens.push(cleaned.to_string());
         }
         push_alnum_parts(cleaned, &mut tokens);
@@ -105,6 +122,31 @@ pub fn enrich_tokens_ru_en(tokens: &[String]) -> Vec<String> {
                 out.push((*en).to_string());
             } else if tok == *en && seen.insert((*ru).to_string()) {
                 out.push((*ru).to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Constructs normalized Stage 1 FTS5 query terms: exact terms (quoted if hyphenated)
+/// plus `<token>*` prefix variants for plain alphanumeric tokens of length `>= 4`.
+pub fn build_fts_terms(text: &str) -> Vec<String> {
+    let tokens = enrich_tokens_ru_en(&tokenize_query(text));
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for tok in tokens {
+        let exact = if tok.contains('-') {
+            format!("\"{tok}\"")
+        } else {
+            tok.clone()
+        };
+        if seen.insert(exact.clone()) {
+            out.push(exact);
+        }
+        if !tok.contains('-') && tok.chars().count() >= 4 {
+            let prefix = format!("{tok}*");
+            if seen.insert(prefix.clone()) {
+                out.push(prefix);
             }
         }
     }

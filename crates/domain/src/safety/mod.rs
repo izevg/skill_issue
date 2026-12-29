@@ -5,12 +5,13 @@ pub mod path_walk;
 pub mod skill_doc;
 
 pub use patch::{
-    Doc, Entry, Ownership, OwnershipKeyedPatch, PatchOutcome, PatchPlan, ScopedEntry, apply_patch,
-    plan_patch, remove_patch,
+    Doc, Entry, FileImage, GuardedTargetSnapshot, Ownership, OwnershipKeyedPatch, PatchOutcome,
+    PatchPlan, ReplacementCapability, ScopedEntry, apply_patch, plan_patch, remove_patch,
+    verify_guarded_replace,
 };
 pub use path_walk::{
-    MAX_EXPANSIONS, MAX_STEPS, ObjId, PathComponent, WalkOutcome, check_contained_walk,
-    is_path_under, validate_relative_path,
+    MAX_EXPANSIONS, MAX_STEPS, ObjId, PathComponent, PinnedFileIdentity, WalkOutcome,
+    WalkStepObservation, is_path_under, validate_relative_path, walk_observations,
 };
 pub use skill_doc::{
     MAX_DESCRIPTION_CHARS, MAX_INDEXED_BODY_BYTES, SkillDiagnostic, SkillFrontmatter,

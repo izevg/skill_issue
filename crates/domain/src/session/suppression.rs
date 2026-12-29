@@ -9,16 +9,12 @@ use super::model::{
 ///
 /// Delivery via `Mcp`, `Cli`, and `Native` all establish the exact same presence predicate.
 pub fn is_present(session: &SessionState, binding: &BindingRecord, active_key: &SkillKey) -> bool {
-    !session.retired
-        && binding.status == BindingStatus::Delivered
+    binding.status == BindingStatus::Delivered
         && binding.generation == session.session_ref.generation
         && binding.key == *active_key
 }
 
 /// Determines whether a push recommendation for `active_key` must be suppressed.
-///
-/// Suppresses when the binding is currently delivered for the exact version and generation,
-/// when a correlated load is pending, or when already recommended without re-ask/re-entry.
 pub fn should_suppress(session: &SessionState, active_key: &SkillKey) -> SuppressionDecision {
     should_suppress_reentry(session, active_key, 0, false)
 }
@@ -30,11 +26,7 @@ pub fn should_suppress_reentry(
     turn_seq: u64,
     explicit_reask: bool,
 ) -> SuppressionDecision {
-    let map_key = (
-        active_key.scope_root_id.clone(),
-        active_key.skill_id.clone(),
-    );
-    let Some(binding) = session.bindings.get(&map_key) else {
+    let Some(binding) = session.bindings.get(&active_key.slot_id()) else {
         return SuppressionDecision::Allow;
     };
     if is_present(session, binding, active_key) {

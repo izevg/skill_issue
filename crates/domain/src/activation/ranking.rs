@@ -1,7 +1,7 @@
-//! Strict total ordering, conflict exclusion, prerequisite promotion, and budget packing.
+//! Canonical integer ranking, shadowing resolution, prerequisite promotion, and frame packing.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::policy::{
     Candidate, PackReason, PackResult, PolicyParams, Tier, frame_tokens_ceil, render_compact_frame,
@@ -13,14 +13,10 @@ use super::policy::{
 pub struct ScopedCandidateKey<'a> {
     /// Score in basis points (sorted descending).
     pub score_bps: u16,
-    /// Scope priority (sorted descending: project > extra > global).
-    pub scope_priority: u16,
     /// Scope root identifier (sorted ascending bytewise UTF-8).
     pub scope_root_id: &'a str,
     /// Skill identifier (sorted ascending bytewise UTF-8).
     pub skill_id: &'a str,
-    /// Relative path inside the scope root (sorted ascending bytewise UTF-8).
-    pub rel_path: &'a str,
 }
 
 impl<'a> ScopedCandidateKey<'a> {
@@ -28,22 +24,19 @@ impl<'a> ScopedCandidateKey<'a> {
     pub fn from_candidate(c: &'a Candidate) -> Self {
         Self {
             score_bps: c.ema_bps,
-            scope_priority: c.scope_priority,
             scope_root_id: &c.scope_root_id,
             skill_id: &c.skill_id,
-            rel_path: &c.rel_path,
         }
     }
 }
 
-/// Strict total comparator: `score DESC, scope_priority DESC, scope_root_id ASC, skill_id ASC, rel_path ASC`.
+/// Strict total comparator matching `THM-RANK-02`:
+/// `score_bps DESC, scope_root_id ASC, skill_id ASC`.
 pub fn compare_candidates(a: &Candidate, b: &Candidate) -> Ordering {
     b.ema_bps
         .cmp(&a.ema_bps)
-        .then_with(|| b.scope_priority.cmp(&a.scope_priority))
         .then_with(|| a.scope_root_id.cmp(&b.scope_root_id))
         .then_with(|| a.skill_id.cmp(&b.skill_id))
-        .then_with(|| a.rel_path.cmp(&b.rel_path))
 }
 
 /// Returns a new deterministically sorted candidate vector (`THM-RANK-01`).
@@ -51,6 +44,30 @@ pub fn sort_candidates(candidates: &[Candidate]) -> Vec<Candidate> {
     let mut ranked = candidates.to_vec();
     ranked.sort_by(compare_candidates);
     ranked
+}
+
+fn shadowing_cmp(a: &Candidate, b: &Candidate) -> Ordering {
+    b.scope_priority
+        .cmp(&a.scope_priority)
+        .then_with(|| a.scope_root_id.cmp(&b.scope_root_id))
+        .then_with(|| a.rel_path.cmp(&b.rel_path))
+}
+
+/// Resolves per-`skill_id` shadowing winners using `(scope_priority DESC, scope_root_id ASC, rel_path ASC)`.
+pub fn resolve_shadowing_winners(candidates: &[Candidate]) -> Vec<&Candidate> {
+    let mut winners: BTreeMap<&str, &Candidate> = BTreeMap::new();
+    for cand in candidates {
+        match winners.get(cand.skill_id.as_str()) {
+            None => {
+                winners.insert(cand.skill_id.as_str(), cand);
+            }
+            Some(cur) if shadowing_cmp(cand, cur) == Ordering::Less => {
+                winners.insert(cand.skill_id.as_str(), cand);
+            }
+            Some(_) => {}
+        }
+    }
+    winners.into_values().collect()
 }
 
 fn conflicts_sym(a: &Candidate, b: &Candidate) -> bool {
@@ -117,36 +134,47 @@ fn promote_prereqs_cycle_safe(req: &[Candidate], pool: &[Candidate]) -> Vec<Cand
     ordered
 }
 
+/// Forms ONE ranked Optional pool matching Lean `Activation/Policy.lean:118-155`.
+///
+/// Pin-only candidates below the Optional threshold never enter the Optional pool,
+/// and no separate overflow queue is prepended ahead of ranked Optional items.
 fn select_tiers(
     params: PolicyParams,
     reset: bool,
     ranked: &[Candidate],
 ) -> (Vec<Candidate>, Vec<Candidate>) {
-    let mut req = select_required(params, reset, ranked);
+    let req = select_required(params, reset, ranked);
     let req_ids: BTreeSet<(&str, &str)> = req.iter().map(Candidate::scoped_id).collect();
-    let mut overflow_opt: Vec<Candidate> = Vec::new();
-    let mut opt_pool: Vec<Candidate> = Vec::new();
-    for cand in ranked {
-        if req_ids.contains(&cand.scoped_id()) {
-            continue;
-        }
-        if qualifies_required(params, reset, cand) && req.len() == params.max_required {
-            let collides_req = req.iter().any(|r| conflicts_sym(r, cand));
-            if !collides_req {
-                overflow_opt.push(cand.clone());
-                continue;
-            }
-        }
-        if qualifies_optional(params, reset, cand) {
-            opt_pool.push(cand.clone());
+    let opt_pool: Vec<Candidate> = ranked
+        .iter()
+        .filter(|cand| {
+            !req_ids.contains(&cand.scoped_id()) && qualifies_optional(params, reset, cand)
+        })
+        .cloned()
+        .collect();
+    let mut opt = promote_prereqs_cycle_safe(&req, &opt_pool);
+    opt.truncate(params.max_optional);
+    (req, opt)
+}
+
+fn try_compact_or_exceeded(max_tokens: usize, required: Vec<Candidate>) -> PackResult {
+    if let Some(single) = required.first() {
+        let compact = render_compact_frame(single);
+        if frame_tokens_ceil(&compact) <= max_tokens {
+            return PackResult {
+                required,
+                optional: Vec::new(),
+                frame: compact,
+                reason: PackReason::PackedCompact,
+            };
         }
     }
-    let mut combined_pool = overflow_opt;
-    combined_pool.extend(opt_pool);
-    let mut opt = promote_prereqs_cycle_safe(&req, &combined_pool);
-    opt.truncate(params.max_optional);
-    req.truncate(params.max_required);
-    (req, opt)
+    PackResult {
+        required: Vec::new(),
+        optional: Vec::new(),
+        frame: String::new(),
+        reason: PackReason::BudgetExceeded,
+    }
 }
 
 fn pack_within_budget(
@@ -163,6 +191,9 @@ fn pack_within_budget(
         };
     }
     loop {
+        if required.is_empty() && optional.is_empty() {
+            return try_compact_or_exceeded(max_tokens, required);
+        }
         let full = render_full_frame(&required, &optional);
         if frame_tokens_ceil(&full) <= max_tokens {
             return PackResult {
@@ -172,31 +203,14 @@ fn pack_within_budget(
                 reason: PackReason::PackedFull,
             };
         }
-        if !optional.is_empty() {
-            optional.pop();
+        if optional.pop().is_some() {
             continue;
         }
         if required.len() > 1 {
             required.pop();
             continue;
         }
-        if let Some(single) = required.first() {
-            let compact = render_compact_frame(single);
-            if frame_tokens_ceil(&compact) <= max_tokens {
-                return PackResult {
-                    required,
-                    optional,
-                    frame: compact,
-                    reason: PackReason::PackedCompact,
-                };
-            }
-        }
-        return PackResult {
-            required: Vec::new(),
-            optional: Vec::new(),
-            frame: String::new(),
-            reason: PackReason::BudgetExceeded,
-        };
+        return try_compact_or_exceeded(max_tokens, required);
     }
 }
 

@@ -10,7 +10,6 @@ repository = "https://github.com/izevg/skill_issue"
 publish = false
 
 [workspace.dependencies]
-skill-issue-domain = { path = "crates/domain" }
 thiserror = "2"
 
 [workspace.lints.rust]

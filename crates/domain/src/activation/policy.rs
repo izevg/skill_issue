@@ -47,7 +47,7 @@ pub struct PolicyParams {
 impl Default for PolicyParams {
     fn default() -> Self {
         Self {
-            req_exit_bps: 5_500,
+            req_exit_bps: 5_000,
             req_enter_bps: 6_500,
             opt_exit_bps: 2_500,
             opt_enter_bps: 3_500,

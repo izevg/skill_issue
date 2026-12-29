@@ -1,8 +1,8 @@
-//! Pure non-recursive `ReadGuard` classifier and native promotion rule (`THM-RG-01`..`02`).
+//! Pure non-recursive `ReadGuard` classifier and proof-carrying native witness (`THM-RG-01`..`02`).
 
-/// Maximum input byte length permitted by the non-recursive scanner.
+/// Maximum input byte length permitted by the non-recursive scanner (inclusive).
 pub const MAX_SCAN_BYTES: usize = 16_384;
-/// Maximum shell token count permitted by the non-recursive scanner.
+/// Maximum shell token count permitted by the non-recursive scanner (inclusive).
 pub const MAX_TOKENS: usize = 128;
 
 /// Model-visible display completeness reported by the host.
@@ -70,28 +70,44 @@ const FILTER_COMMANDS: &[&str] = &[
 
 const SHELL_OPERATORS: &[char] = &['|', ';', '&', '>', '<', '`', '\n'];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteKind {
+    Unquoted,
+    Single,
+    Double,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Token<'a> {
     raw: &'a str,
-    quoted: bool,
+    quote: QuoteKind,
 }
 
-fn scan_quoted<'a>(
-    bytes: &[u8],
-    src: &'a str,
-    start: usize,
-    quote: u8,
-) -> Option<(&'a str, usize)> {
+fn scan_single_quoted<'a>(bytes: &[u8], src: &'a str, start: usize) -> Option<(&'a str, usize)> {
+    let mut idx = start + 1;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\'' {
+            return Some((&src[start + 1..idx], idx + 1));
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn scan_double_quoted<'a>(bytes: &[u8], src: &'a str, start: usize) -> Option<(&'a str, usize)> {
     let mut idx = start + 1;
     let mut escaped = false;
     while idx < bytes.len() {
         let b = bytes[idx];
-        if quote == b'"' && b == b'\\' && !escaped {
+        if !escaped && (b == b'$' || b == b'`') {
+            return None;
+        }
+        if b == b'\\' && !escaped {
             escaped = true;
             idx += 1;
             continue;
         }
-        if b == quote && !escaped {
+        if b == b'"' && !escaped {
             return Some((&src[start + 1..idx], idx + 1));
         }
         escaped = false;
@@ -100,8 +116,12 @@ fn scan_quoted<'a>(
     None
 }
 
+fn is_horizontal_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
 fn is_token_boundary(b: u8) -> bool {
-    b.is_ascii_whitespace() || SHELL_OPERATORS.contains(&(b as char))
+    is_horizontal_ws(b) || SHELL_OPERATORS.contains(&(b as char))
 }
 
 fn scan_next_token<'a>(cmd: &'a str, bytes: &[u8], idx: usize) -> Result<(Token<'a>, usize), ()> {
@@ -110,17 +130,27 @@ fn scan_next_token<'a>(cmd: &'a str, bytes: &[u8], idx: usize) -> Result<(Token<
         return Ok((
             Token {
                 raw: &cmd[idx..idx + 1],
-                quoted: false,
+                quote: QuoteKind::Unquoted,
             },
             idx + 1,
         ));
     }
-    if b == b'\'' || b == b'"' {
-        let (inner, next) = scan_quoted(bytes, cmd, idx, b).ok_or(())?;
+    if b == b'\'' {
+        let (inner, next) = scan_single_quoted(bytes, cmd, idx).ok_or(())?;
         return Ok((
             Token {
                 raw: inner,
-                quoted: true,
+                quote: QuoteKind::Single,
+            },
+            next,
+        ));
+    }
+    if b == b'"' {
+        let (inner, next) = scan_double_quoted(bytes, cmd, idx).ok_or(())?;
+        return Ok((
+            Token {
+                raw: inner,
+                quote: QuoteKind::Double,
             },
             next,
         ));
@@ -135,7 +165,7 @@ fn scan_next_token<'a>(cmd: &'a str, bytes: &[u8], idx: usize) -> Result<(Token<
     Ok((
         Token {
             raw: &cmd[idx..end],
-            quoted: false,
+            quote: QuoteKind::Unquoted,
         },
         end,
     ))
@@ -149,7 +179,7 @@ fn tokenize_shell(cmd: &str) -> Result<Vec<Token<'_>>, ()> {
     let mut tokens = Vec::new();
     let mut idx = 0;
     while idx < bytes.len() {
-        if bytes[idx].is_ascii_whitespace() {
+        if is_horizontal_ws(bytes[idx]) {
             idx += 1;
             continue;
         }
@@ -163,28 +193,43 @@ fn tokenize_shell(cmd: &str) -> Result<Vec<Token<'_>>, ()> {
     Ok(tokens)
 }
 
-fn has_unquoted_operator(tokens: &[Token<'_>]) -> bool {
+fn has_pipe_or_redirect(tokens: &[Token<'_>]) -> bool {
     tokens
         .iter()
-        .any(|t| !t.quoted && SHELL_OPERATORS.contains(&t.raw.chars().next().unwrap_or(' ')))
+        .any(|t| t.quote == QuoteKind::Unquoted && matches!(t.raw, "|" | ">" | "<"))
 }
 
-fn has_dynamic_shell_syntax(raw: &str, tokens: &[Token<'_>]) -> bool {
-    if raw.contains("$(") || raw.contains('`') || raw.contains("<<") {
-        return true;
-    }
+fn has_command_separator(tokens: &[Token<'_>]) -> bool {
+    tokens
+        .iter()
+        .any(|t| t.quote == QuoteKind::Unquoted && matches!(t.raw, ";" | "&" | "\n" | "`"))
+}
+
+fn has_unquoted_expansion(tokens: &[Token<'_>]) -> bool {
     tokens.iter().any(|t| {
-        !t.quoted
+        t.quote == QuoteKind::Unquoted
             && (t.raw.contains('*')
                 || t.raw.contains('?')
                 || t.raw.contains('[')
-                || t.raw.contains('$'))
+                || t.raw.contains('$')
+                || t.raw.contains('~')
+                || t.raw.contains('`'))
     })
 }
 
 fn is_partial_cat(args: &[Token<'_>]) -> bool {
-    args.first()
-        .is_some_and(|a| a.raw != "--" && a.raw != "-" && a.raw.starts_with('-'))
+    args.first().is_some_and(|a| {
+        a.quote == QuoteKind::Unquoted && a.raw != "--" && a.raw != "-" && a.raw.starts_with('-')
+    })
+}
+
+fn cat_literal_target<'a>(args: &[Token<'a>]) -> Option<&'a str> {
+    let file = match args {
+        [sep, file] if sep.quote == QuoteKind::Unquoted && sep.raw == "--" => file,
+        [file] => file,
+        _ => return None,
+    };
+    (file.quote != QuoteKind::Unquoted || file.raw != "-").then_some(file.raw)
 }
 
 fn classify_cat_target(target: &str, visible: Visibility) -> ReadClass<&str> {
@@ -198,29 +243,23 @@ fn classify_cat_target(target: &str, visible: Visibility) -> ReadClass<&str> {
     }
 }
 
-fn cat_literal_target<'a>(args: &[Token<'a>]) -> Option<&'a str> {
-    match args {
-        [sep, file] if sep.raw == "--" => Some(file.raw),
-        [file] if file.raw != "-" => Some(file.raw),
-        _ => None,
-    }
+fn is_disallowed_shell_shape(tokens: &[Token<'_>]) -> bool {
+    has_command_separator(tokens) || has_unquoted_expansion(tokens)
 }
 
-fn classify_tokens<'a>(
-    cmd: &'a str,
-    tokens: &[Token<'a>],
-    visible: Visibility,
-) -> ReadClass<&'a str> {
+fn classify_tokens<'a>(tokens: &[Token<'a>], visible: Visibility) -> ReadClass<&'a str> {
     let Some(first) = tokens.first() else {
         return ReadClass::UnverifiableRead;
     };
-    if (first.raw == "cat" && has_unquoted_operator(&tokens[1..]))
+    if is_disallowed_shell_shape(tokens) {
+        return ReadClass::UnverifiableRead;
+    }
+    if (first.raw == "cat" && has_pipe_or_redirect(&tokens[1..]))
         || FILTER_COMMANDS.contains(&first.raw)
     {
         return ReadClass::PartialOrFilteredRead(first.raw);
     }
-    if first.raw != "cat" || has_unquoted_operator(tokens) || has_dynamic_shell_syntax(cmd, tokens)
-    {
+    if first.raw != "cat" || has_pipe_or_redirect(tokens) {
         return ReadClass::UnverifiableRead;
     }
     let args = &tokens[1..];
@@ -235,20 +274,21 @@ fn classify_tokens<'a>(
 
 /// Non-recursively classifies a POSIX shell command string (`THM-RG-01`).
 ///
-/// Only a single `cat [--] <literal>` with exact visibility and verified success produces
-/// `FullReadCandidate`. Quoted literals containing `|` remain safe literal filenames.
+/// Newlines are treated as command separators (`UnverifiableRead`). Single-quoted tokens
+/// remain literal; double-quoted unescaped `$`/`` ` `` expansions are rejected; stdin `-`
+/// is rejected both before and after `--`.
 pub fn classify_shell_command(
     cmd: &str,
     success: Option<bool>,
     visible: Visibility,
 ) -> ReadClass<&str> {
-    if success != Some(true) || cmd.trim().is_empty() || cmd.len() > MAX_SCAN_BYTES {
+    if success != Some(true) || cmd.is_empty() || cmd.len() > MAX_SCAN_BYTES {
         return ReadClass::UnverifiableRead;
     }
     let Ok(tokens) = tokenize_shell(cmd) else {
         return ReadClass::UnverifiableRead;
     };
-    classify_tokens(cmd, &tokens, visible)
+    classify_tokens(&tokens, visible)
 }
 
 /// Immutable origin tag preventing a late pending receipt from firing as unsolicited.
@@ -314,6 +354,51 @@ pub enum NativePromotionOutcome {
     Reject,
 }
 
+/// Proof-carrying witness constructed ONLY by `verify_native_promotion`.
+///
+/// Required by both native delivery branches in `SessionRegistry` (`THM-RG-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedNativeReadWitness {
+    origin: NativeOrigin,
+    tool_id: String,
+    catalog_version: String,
+    utf8_bytes: u64,
+    digest: String,
+    file_handle: u64,
+}
+
+impl VerifiedNativeReadWitness {
+    /// Verified origin branch (`PendingLoad` vs `Unsolicited`).
+    pub fn origin(&self) -> NativeOrigin {
+        self.origin
+    }
+
+    /// Verified immutable host tool-use identifier.
+    pub fn tool_id(&self) -> &str {
+        &self.tool_id
+    }
+
+    /// Verified active catalog fingerprint/version.
+    pub fn catalog_version(&self) -> &str {
+        &self.catalog_version
+    }
+
+    /// Verified canonical UTF-8 byte count.
+    pub fn utf8_bytes(&self) -> u64 {
+        self.utf8_bytes
+    }
+
+    /// Verified file content digest.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// Verified opened file handle ID.
+    pub fn file_handle(&self) -> u64 {
+        self.file_handle
+    }
+}
+
 fn identity_matches(input: &NativePromotionInput<'_>) -> bool {
     let syntax_ok =
         matches!(input.syntax, ReadClass::FullReadCandidate(p) if p == input.expected_path);
@@ -334,7 +419,7 @@ fn content_matches(input: &NativePromotionInput<'_>) -> bool {
         && !input.digest.is_empty()
 }
 
-/// Verifies every containment, catalog, visibility, and immutable origin predicate (`THM-RG-02`).
+/// Evaluates native promotion classification without producing a witness.
 pub fn evaluate_native_promotion(input: &NativePromotionInput<'_>) -> NativePromotionOutcome {
     if !identity_matches(input) || !content_matches(input) {
         return NativePromotionOutcome::Reject;
@@ -352,4 +437,22 @@ pub fn evaluate_native_promotion(input: &NativePromotionInput<'_>) -> NativeProm
         }
         _ => NativePromotionOutcome::Reject,
     }
+}
+
+/// Verifies all native promotion invariants and mints a `VerifiedNativeReadWitness`.
+pub fn verify_native_promotion(
+    input: &NativePromotionInput<'_>,
+) -> Option<VerifiedNativeReadWitness> {
+    let outcome = evaluate_native_promotion(input);
+    if outcome == NativePromotionOutcome::Reject {
+        return None;
+    }
+    Some(VerifiedNativeReadWitness {
+        origin: input.origin,
+        tool_id: input.tool_id.to_string(),
+        catalog_version: input.catalog_version.to_string(),
+        utf8_bytes: input.utf8_bytes,
+        digest: input.digest.to_string(),
+        file_handle: input.file_handle,
+    })
 }

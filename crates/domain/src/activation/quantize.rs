@@ -1,14 +1,14 @@
-//! Exact integer basis-point quantization (`THM-RANK-02`, `THM-RANK-04`).
+//! Exact IEEE-754 binary64, overflow-free rational, and strict RFC 8259 decimal quantization.
 
 use crate::DomainError;
 
 /// Maximum canonical basis-point value representing `1.0000`.
 pub const MAX_BPS: u16 = 10_000;
 
-/// Quantizes a finite floating-point score in `[0.0, 1.0]` into integer basis points `[0..=10_000]`.
+/// Quantizes a finite IEEE-754 `f64` using its exact binary significand and exponent (`THM-RANK-04`).
 ///
-/// Rejects NaN and infinity, normalizes `-0.0` to `0`, clamps `< 0.0 -> 0` and `> 1.0 -> 10_000`,
-/// and rounds half-away-from-zero (`0.35005 -> 3501`, `0.64995 -> 6500`).
+/// Rejects NaN and infinity, normalizes `-0.0` to `0`, clamps `< 0.0 -> 0` and `> 1.0 -> 10_000`.
+/// For example, `0.64995_f64` (exact binary value `< 0.64995`) yields `6499`.
 pub fn quantize_score_bps(score: f64) -> Result<u16, DomainError> {
     if !score.is_finite() {
         return Err(DomainError::NonFiniteScore);
@@ -19,11 +19,53 @@ pub fn quantize_score_bps(score: f64) -> Result<u16, DomainError> {
     if score >= 1.0 {
         return Ok(MAX_BPS);
     }
-    let formatted = format!("{score}");
-    quantize_decimal_bps(&formatted)
+    let bits = score.to_bits();
+    let exp_bits = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
+    if exp_bits == 0 {
+        // Subnormal values are < 2^-1022, far below 0.00005.
+        return Ok(0);
+    }
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    let mant = u128::from((1_u64 << 52) | frac);
+    let shift = u32::try_from(1023 + 52 - exp_bits).unwrap_or(69);
+    if shift >= 69 {
+        return Ok(0);
+    }
+    let num = mant
+        .saturating_mul(2 * u128::from(MAX_BPS))
+        .saturating_add(1_u128 << shift);
+    let den = 1_u128 << (shift + 1);
+    let bps = (num / den).min(u128::from(MAX_BPS));
+    u16::try_from(bps).map_err(|_| DomainError::Overflow("quantize_score_bps"))
 }
 
-/// Quantizes an exact rational `num / den` (`den > 0`) into `[0..=10_000]` half-up.
+fn add_scaled_mod(quot: &mut u128, rem: &mut u128, term: u128, den: u128) {
+    if *rem >= den - term {
+        *rem -= den - term;
+        *quot += 1;
+    } else {
+        *rem += term;
+    }
+}
+
+fn mul_bps_round_half_up(n: u128, d: u128) -> u128 {
+    let mut quot = 0_u128;
+    let mut rem = 0_u128;
+    for bit in (0..14_u32).rev() {
+        quot *= 2;
+        let cur = rem;
+        add_scaled_mod(&mut quot, &mut rem, cur, d);
+        if ((u128::from(MAX_BPS) >> bit) & 1) == 1 {
+            add_scaled_mod(&mut quot, &mut rem, n, d);
+        }
+    }
+    if rem >= d - rem {
+        quot += 1;
+    }
+    quot
+}
+
+/// Overflow-free half-up quantization of `num / den` (`den > 0`) for all `i128` inputs.
 pub fn quantize_rational_bps(num: i128, den: i128) -> Result<u16, DomainError> {
     if den <= 0 {
         return Err(DomainError::InvalidDenominator);
@@ -34,12 +76,10 @@ pub fn quantize_rational_bps(num: i128, den: i128) -> Result<u16, DomainError> {
     if num >= den {
         return Ok(MAX_BPS);
     }
-    let scaled = num
-        .checked_mul(2 * i128::from(MAX_BPS))
-        .and_then(|v| v.checked_add(den))
-        .ok_or(DomainError::Overflow("quantize_rational_bps"))?;
-    let bps = scaled / (2 * den);
-    u16::try_from(bps).map_err(|_| DomainError::Overflow("quantize_rational_bps"))
+    let n = u128::try_from(num).map_err(|_| DomainError::Overflow("quantize_rational_bps"))?;
+    let d = u128::try_from(den).map_err(|_| DomainError::Overflow("quantize_rational_bps"))?;
+    let clamped = mul_bps_round_half_up(n, d).min(u128::from(MAX_BPS));
+    u16::try_from(clamped).map_err(|_| DomainError::Overflow("quantize_rational_bps"))
 }
 
 struct DecimalParts {
@@ -48,20 +88,60 @@ struct DecimalParts {
     exp10: i32,
 }
 
-fn parse_decimal_parts(lexeme: &str) -> Result<DecimalParts, DomainError> {
-    let trimmed = lexeme.trim();
-    if trimmed.is_empty() {
+fn validate_int_part(int_part: &str) -> bool {
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    !(int_part.len() > 1 && int_part.starts_with('0'))
+}
+
+fn parse_rfc8259_exponent<'a>(text: &'a str, full: &str) -> Result<(&'a str, i32), DomainError> {
+    let Some(pos) = text.find(['e', 'E']) else {
+        return Ok((text, 0));
+    };
+    let exp_raw = &text[pos + 1..];
+    let digits = exp_raw
+        .strip_prefix('+')
+        .or_else(|| exp_raw.strip_prefix('-'))
+        .unwrap_or(exp_raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DomainError::InvalidDecimal(full.to_string()));
+    }
+    let exp = exp_raw
+        .parse::<i32>()
+        .map_err(|_| DomainError::InvalidDecimal(full.to_string()))?;
+    Ok((&text[..pos], exp))
+}
+
+fn parse_rfc8259_mantissa(mantissa: &str, full: &str) -> Result<(Vec<u8>, i32), DomainError> {
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => (i, f),
+        Some(_) => return Err(DomainError::InvalidDecimal(full.to_string())),
+        None => (mantissa, ""),
+    };
+    if !validate_int_part(int_part) {
+        return Err(DomainError::InvalidDecimal(full.to_string()));
+    }
+    let digits: Vec<u8> = int_part
+        .bytes()
+        .chain(frac_part.bytes())
+        .map(|b| b - b'0')
+        .collect();
+    let frac_len = i32::try_from(frac_part.len())
+        .map_err(|_| DomainError::InvalidDecimal(full.to_string()))?;
+    Ok((digits, frac_len))
+}
+
+fn parse_json_decimal(lexeme: &str) -> Result<DecimalParts, DomainError> {
+    if lexeme.is_empty() || lexeme.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(DomainError::InvalidDecimal(lexeme.to_string()));
     }
-    let (negative, rest) = if let Some(s) = trimmed.strip_prefix('-') {
-        (true, s)
-    } else if let Some(s) = trimmed.strip_prefix('+') {
-        (false, s)
-    } else {
-        (false, trimmed)
+    let (negative, rest) = match lexeme.strip_prefix('-') {
+        Some(s) => (true, s),
+        None => (false, lexeme),
     };
-    let (mantissa, explicit_exp) = split_exponent(rest, lexeme)?;
-    let (digits, frac_len) = parse_mantissa(mantissa, lexeme)?;
+    let (mantissa, explicit_exp) = parse_rfc8259_exponent(rest, lexeme)?;
+    let (digits, frac_len) = parse_rfc8259_mantissa(mantissa, lexeme)?;
     let exp10 = explicit_exp
         .checked_sub(frac_len)
         .ok_or_else(|| DomainError::InvalidDecimal(lexeme.to_string()))?;
@@ -72,43 +152,12 @@ fn parse_decimal_parts(lexeme: &str) -> Result<DecimalParts, DomainError> {
     })
 }
 
-fn split_exponent<'a>(text: &'a str, full: &str) -> Result<(&'a str, i32), DomainError> {
-    let Some(pos) = text.find(['e', 'E']) else {
-        return Ok((text, 0));
-    };
-    let exp_str = &text[pos + 1..];
-    let exp = exp_str
-        .parse::<i32>()
-        .map_err(|_| DomainError::InvalidDecimal(full.to_string()))?;
-    Ok((&text[..pos], exp))
-}
-
-fn parse_mantissa(mantissa: &str, full: &str) -> Result<(Vec<u8>, i32), DomainError> {
-    let (int_part, frac_part) = match mantissa.split_once('.') {
-        Some((i, f)) if !f.contains('.') => (i, f),
-        Some(_) => return Err(DomainError::InvalidDecimal(full.to_string())),
-        None => (mantissa, ""),
-    };
-    if int_part.is_empty() && frac_part.is_empty() {
-        return Err(DomainError::InvalidDecimal(full.to_string()));
-    }
-    let mut digits = Vec::with_capacity(int_part.len() + frac_part.len());
-    for b in int_part.bytes().chain(frac_part.bytes()) {
-        if !b.is_ascii_digit() {
-            return Err(DomainError::InvalidDecimal(full.to_string()));
-        }
-        digits.push(b - b'0');
-    }
-    let frac_len = i32::try_from(frac_part.len())
-        .map_err(|_| DomainError::InvalidDecimal(full.to_string()))?;
-    Ok((digits, frac_len))
-}
-
-/// Quantizes an exact JSON decimal lexeme without intermediate binary float rounding.
+/// Quantizes a strict RFC 8259 JSON number lexeme with exact half-away-from-zero rounding.
 ///
-/// Rounds half-away-from-zero (`0.35005 -> 3501`, `0.350049999 -> 3500`).
-pub fn quantize_decimal_bps(lexeme: &str) -> Result<u16, DomainError> {
-    let parts = parse_decimal_parts(lexeme)?;
+/// Rejects leading `+`, leading zeros (`01`), `.5`, `1.`, `1e`, and whitespace.
+/// Rounds `"0.64995" -> 6500` and `"0.35005" -> 3501`.
+pub fn quantize_json_decimal_bps(lexeme: &str) -> Result<u16, DomainError> {
+    let parts = parse_json_decimal(lexeme)?;
     let Some(first_nz) = parts.digits.iter().position(|&d| d != 0) else {
         return Ok(0);
     };
@@ -116,7 +165,6 @@ pub fn quantize_decimal_bps(lexeme: &str) -> Result<u16, DomainError> {
         return Ok(0);
     }
     let sig = &parts.digits[first_nz..];
-    // Position (in base-10 powers relative to 10^-4) of the leading significant digit.
     let len_i32 = i32::try_from(sig.len()).unwrap_or(i32::MAX);
     let top_pos = parts.exp10.saturating_add(len_i32).saturating_add(3);
     if top_pos < -1 {
@@ -127,16 +175,14 @@ pub fn quantize_decimal_bps(lexeme: &str) -> Result<u16, DomainError> {
     }
     let mut acc: u32 = 0;
     for p in (0..=top_pos).rev() {
-        let idx_i32 = top_pos - p;
-        let idx = usize::try_from(idx_i32)
+        let idx = usize::try_from(top_pos - p)
             .map_err(|_| DomainError::InvalidDecimal(lexeme.to_string()))?;
-        let digit = sig.get(idx).copied().unwrap_or(0);
-        acc = acc * 10 + u32::from(digit);
+        acc = acc * 10 + u32::from(sig.get(idx).copied().unwrap_or(0));
     }
     let round_digit = usize::try_from(top_pos + 1)
         .map(|i| sig.get(i).copied().unwrap_or(0))
         .unwrap_or(0);
     let rounded = if round_digit >= 5 { acc + 1 } else { acc };
     let clamped = rounded.min(u32::from(MAX_BPS));
-    u16::try_from(clamped).map_err(|_| DomainError::Overflow("quantize_decimal_bps"))
+    u16::try_from(clamped).map_err(|_| DomainError::Overflow("quantize_json_decimal_bps"))
 }
