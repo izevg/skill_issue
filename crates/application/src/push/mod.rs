@@ -289,11 +289,7 @@ pub(super) fn build_candidate(
     obs: &CachedObservation,
 ) -> (Candidate, ScoreObservation) {
     let cfg = &env.cfg;
-    let binding = env
-        .snapshot
-        .bindings
-        .iter()
-        .find(|b| b.key.slot_id() == rec.key.slot_id() && b.key == rec.key);
+    let binding = env.snapshot.bindings.iter().find(|b| b.key == rec.key);
     let prior = binding.and_then(|b| b.score).filter(|_| !env.reset_topic);
     let prev_tier = prior.map_or(Tier::None, |score| score.tier);
     let observed_bps = obs.score_bps.saturating_sub(obs.none_bps.unwrap_or(0));

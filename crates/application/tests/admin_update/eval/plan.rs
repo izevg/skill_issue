@@ -140,6 +140,12 @@ fn online_choice_filters_failed_sentinels_and_ranks_margin_across_groups() -> Re
                     group_id: 0,
                     none_bps: Some(7_500),
                 },
+                CachedObservation {
+                    handle: 2,
+                    score_bps: 7_500,
+                    group_id: 0,
+                    none_bps: Some(7_500),
+                },
             ],
         }),
     );

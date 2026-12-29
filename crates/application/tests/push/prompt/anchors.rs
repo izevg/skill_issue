@@ -74,7 +74,8 @@ fn same_topic_partial_does_not_set_reset_pending() -> Result<(), String> {
 
 #[test]
 fn drifted_partial_requests_ema_reset_on_the_next_complete_score() -> Result<(), String> {
-    let h = anchored("partial-drift", InvocationProfile::Adaptive)?;
+    let mut h = anchored("partial-drift", InvocationProfile::Adaptive)?;
+    h.cfg.global.ema_alpha_bps = 5_000;
     let partial = h.send("p2", "redesign typography palettes", 5_000);
     let pending = h
         .store

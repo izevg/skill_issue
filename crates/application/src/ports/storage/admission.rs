@@ -170,3 +170,87 @@ impl BreakerFinalizeRequest {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use skill_issue_domain::breaker::TripOrigin;
+    use skill_issue_domain::governor::OperationScope;
+
+    use super::*;
+
+    fn consumed_permit(id: u64) -> CommittedPermit {
+        CommittedPermit {
+            id,
+            scope: OperationScope::UnboundSearch {
+                operation_id: "search".into(),
+            },
+            charged_ms: 1_000,
+            consumed: true,
+        }
+    }
+
+    fn auth_after_embargo() -> BreakerFinalizeRequest {
+        BreakerFinalizeRequest {
+            endpoint_key: "https://scorer.example.com/v1/systemone".into(),
+            params: BreakerParams::default(),
+            fence: BreakerFence::capture(&BreakerState::closed()),
+            permit: Some(consumed_permit(2)),
+            after_embargo: Some(consumed_permit(1)),
+            paired_auth: None,
+            outcome: CompletionOutcome::Auth,
+            now_ms: 1_001,
+        }
+    }
+
+    fn embargo_snapshot() -> BreakerState {
+        BreakerState {
+            mode: BreakerMode::Open,
+            epoch: 1,
+            consecutive_failures: 1,
+            opened_at_ms: Some(1_000),
+            open_until_ms: 61_000,
+            retry_until_ms: 121_000,
+            trip_origin: Some(TripOrigin::Transport),
+        }
+    }
+
+    #[test]
+    fn completion_rejects_a_superseded_embargo_snapshot() {
+        let request = auth_after_embargo();
+        let verified = embargo_snapshot();
+        let current = BreakerState {
+            epoch: 2,
+            ..verified.clone()
+        };
+
+        let result = request.complete(&current, Some(&verified));
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn completion_rejects_non_auth_outcome_after_embargo() {
+        let request = BreakerFinalizeRequest {
+            outcome: CompletionOutcome::Success,
+            ..auth_after_embargo()
+        };
+        let verified = embargo_snapshot();
+
+        let result = request.complete(&verified, Some(&verified));
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn completion_rejects_paired_auth_after_embargo() {
+        let request = BreakerFinalizeRequest {
+            paired_auth: Some(consumed_permit(3)),
+            ..auth_after_embargo()
+        };
+        let verified = embargo_snapshot();
+
+        let result = request.complete(&verified, Some(&verified));
+
+        assert_eq!(result, None);
+    }
+}

@@ -206,8 +206,38 @@ fn session_post_ceiling_survives_a_scorer_endpoint_switch() -> Result<(), String
 }
 
 #[test]
+fn same_topic_smooths_the_next_accepted_score() -> Result<(), String> {
+    let mut h = PushHarness::new("ema-same-topic", 1_000)?;
+    h.cfg.global.ema_alpha_bps = 5_000;
+    h.cfg.global.invocation.cache_ttl_ms = 0;
+    let topic = "tune database query";
+    h.scorer
+        .set_noul(vec![0], MockScorer::score_single(0, 9_000));
+    let first = h.send("p1", topic, 1_000);
+    h.scorer
+        .set_noul(vec![0], MockScorer::score_single(0, 4_000));
+    h.clock.set(5_000);
+
+    let second = h.send("p2", topic, 5_000);
+
+    let snapshot = h
+        .store
+        .load_session_snapshot(&h.sref, 5_000)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing session".to_string())?;
+    assert!(matches!(first, PushOutcome::Recommended(_)));
+    assert!(matches!(second, PushOutcome::Recommended(_)));
+    assert_eq!(
+        snapshot.bindings[0].score.map(|score| score.ema_bps),
+        Some(6_500)
+    );
+    Ok(())
+}
+
+#[test]
 fn unscored_drift_resets_ema_on_the_next_accepted_score() -> Result<(), String> {
     let mut h = PushHarness::new("ema-reset-pending", 1_000)?;
+    h.cfg.global.ema_alpha_bps = 5_000;
     h.cfg.global.invocation.cache_ttl_ms = 0;
     h.scorer
         .set_noul(vec![0], MockScorer::score_single(0, 9_000));

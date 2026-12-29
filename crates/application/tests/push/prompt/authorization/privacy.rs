@@ -114,6 +114,28 @@ fn matching_policy_can_still_deny_catalog_metadata() -> Result<(), String> {
 }
 
 #[test]
+fn candidate_metadata_requires_both_name_and_description() -> Result<(), String> {
+    let privacy = EndpointPrivacyPolicy::default();
+    let records = [
+        IndexedSkillRecord {
+            name: String::new(),
+            ..make_skill_record("missing-name", "Query planner")
+        },
+        make_skill_record("missing-description", ""),
+        make_skill_record("complete", "Query planner"),
+    ];
+
+    let candidates = redact_and_build_candidates(&records, &privacy).map_err(|e| e.to_string())?;
+
+    let skill_ids: Vec<_> = candidates
+        .iter()
+        .map(|item| item.skill_id.as_str())
+        .collect();
+    assert_eq!(skill_ids, ["complete"]);
+    Ok(())
+}
+
+#[test]
 fn judge_state_approved_by_a_stale_policy_is_denied() -> Result<(), String> {
     let mut f = PrivacyFixture::new()?;
     let rendered = state("SQL query", &f.cfg.privacy)?;

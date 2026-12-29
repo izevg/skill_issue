@@ -346,6 +346,7 @@ fn timeout_finalizes_breaker_to_open() -> Result<(), String> {
             .map(|b| b.mode.clone()),
         Some(BreakerMode::Open)
     );
+    assert_eq!(h.store.finalized.borrow().len(), 1);
     Ok(())
 }
 

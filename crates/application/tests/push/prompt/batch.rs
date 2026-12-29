@@ -1,4 +1,5 @@
 use super::*;
+use skill_issue_domain::breaker::CompletionOutcome;
 
 #[test]
 fn inflight_owner_skips_without_overwriting_active_turn() -> Result<(), String> {
@@ -124,6 +125,45 @@ fn rate_limit() -> ScorerWireOutcome {
     ScorerWireOutcome::Http429 {
         retry_after_raw: Some("120".into()),
     }
+}
+
+#[test]
+fn rate_limited_half_open_probe_finalizes_only_the_embargo() -> Result<(), String> {
+    let h = PushHarness::new("rate-limited-probe", 62_000)?;
+    let endpoint = h.endpoint()?;
+    h.store.breakers.borrow_mut().insert(
+        endpoint.canonical_identity().into(),
+        BreakerState {
+            mode: BreakerMode::Open,
+            epoch: 1,
+            consecutive_failures: 1,
+            opened_at_ms: Some(1_000),
+            open_until_ms: 61_000,
+            retry_until_ms: 0,
+            trip_origin: Some(TripOrigin::Transport),
+        },
+    );
+    h.scorer.set_noul(vec![0], rate_limit());
+
+    let outcome = h.send("p1", "optimize query", 62_000);
+
+    let finalized = h.store.finalized.borrow();
+    assert!(matches!(
+        outcome,
+        PushOutcome::Degraded {
+            reason: "transport",
+            ..
+        }
+    ));
+    assert_eq!(finalized.len(), 1);
+    assert!(finalized[0].fence.owner.is_some());
+    assert_eq!(
+        finalized[0].outcome,
+        CompletionOutcome::Http429 {
+            retry_after_ms: Some(120_000),
+        }
+    );
+    Ok(())
 }
 
 fn auth_error() -> ScorerWireOutcome {
