@@ -95,6 +95,8 @@ pub(crate) enum Skills {
 #[group(id = "repair_options", multiple = true)]
 pub(crate) struct Repair {
     #[arg(long)]
+    pub json: bool,
+    #[arg(long)]
     pub root: String,
     #[arg(long)]
     pub skill: String,

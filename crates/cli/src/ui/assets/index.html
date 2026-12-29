@@ -6,7 +6,7 @@
   <title>skill-issue</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
-  <script src="/app.js" defer></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
   <header>
@@ -15,19 +15,27 @@
     <span id="status" role="status"></span>
   </header>
   <main>
-    <nav aria-label="Dashboard sections">
+    <form id="handoff" hidden>
+      <label for="capability">Bootstrap capability</label>
+      <input id="capability" type="password" required autocomplete="off" spellcheck="false"
+        aria-describedby="handoff-help">
+      <button type="submit">Connect</button>
+      <p id="handoff-help">Paste the one-use capability printed by the dashboard command.</p>
+    </form>
+    <nav aria-label="Dashboard sections" hidden>
       <button data-page="overview" aria-current="page">Overview</button>
       <button data-page="library">Library</button>
       <button data-page="worktrees">Worktrees</button>
       <button data-page="setup">Setup &amp; Config</button>
     </nav>
-    <section aria-label="Dashboard data">
+    <section id="dashboard" aria-label="Dashboard data" hidden>
       <label for="session">Session</label>
       <select id="session">
-        <option value="">All sessions</option>
+        <option value="">Select a session</option>
       </select>
-      <p id="handoff" hidden>Launch with <code>skill-issue ui --open</code> to connect this browser.</p>
       <div id="details"></div>
+      <section id="inspection" aria-label="Skill inspection" aria-live="polite"></section>
+      <p id="feedback" role="status"></p>
     </section>
   </main>
 </body>

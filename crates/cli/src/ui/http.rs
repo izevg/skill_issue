@@ -179,7 +179,15 @@ fn parse_query(query: &str) -> Result<BTreeMap<String, String>, Failure> {
         let key = percent_decode(key)?;
         if !matches!(
             key.as_str(),
-            "session_pk" | "project_key" | "limit" | "q" | "issues_only" | "window_hours"
+            "session_pk"
+                | "project_key"
+                | "limit"
+                | "q"
+                | "issues_only"
+                | "window_hours"
+                | "offset_bytes"
+                | "max_bytes"
+                | "expected_fingerprint"
         ) {
             return Err(invalid());
         }

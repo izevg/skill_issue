@@ -11,7 +11,7 @@ use super::{
     http::{Request, Response},
 };
 
-pub(super) use controls::work;
+pub(super) use controls::{Operations, work};
 
 pub(super) fn handle(server: &Server, request: Request, mut stream: TcpStream) -> io::Result<()> {
     if request.method == "GET" && request.path == "/api/v1/events/stream" {

@@ -1,4 +1,34 @@
-use super::{Dashboard, Sandbox, TestResult, browser_launch, browser_url};
+use super::{Dashboard, Sandbox, TestResult, launch::interactive};
+
+#[test]
+fn browser_preconnect_can_send_the_shell_request_after_connecting() -> TestResult {
+    use std::{
+        io::{BufRead, BufReader, ErrorKind, Write},
+        net::TcpStream,
+        time::Duration,
+    };
+
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let dashboard = Dashboard::start(&sandbox)?;
+    let mut socket = TcpStream::connect(&dashboard.host)?;
+    socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+
+    // Act
+    let early = socket.peek(&mut [0]).map_err(|error| error.kind());
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    write!(socket, "GET / HTTP/1.1\r\nHost: {}\r\n\r\n", dashboard.host)?;
+    let mut status = String::new();
+    BufReader::new(socket).read_line(&mut status)?;
+
+    // Assert
+    assert!(matches!(
+        early,
+        Err(ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    ));
+    assert_eq!(status, "HTTP/1.1 200 Response\r\n");
+    Ok(())
+}
 
 #[test]
 fn dashboard_rejects_duplicate_authority_headers_and_ignores_cookie_auth() -> TestResult {
@@ -63,10 +93,10 @@ fn for_protected_headers<const N: usize>(responses: [&super::Http; N]) -> TestRe
 fn bootstrap_requires_origin_and_preserves_an_unconsumed_handoff() -> TestResult {
     // Arrange
     let sandbox = Sandbox::new()?;
-    let (command, handoff) = browser_launch(&sandbox)?;
-    let dashboard = Dashboard::from_command(command)?;
-    let url = browser_url(&handoff)?;
-    let (origin, capability) = url.split_once("/#bootstrap=").ok_or("Missing capability")?;
+    let mut command = sandbox.command();
+    command.arg("ui");
+    let (dashboard, _, capability) = interactive(&sandbox, command)?;
+    let origin = format!("http://{}", dashboard.host);
     let body = serde_json::json!({"capability":capability}).to_string();
     let length = body.len();
     let host = &dashboard.host;
@@ -75,11 +105,13 @@ fn bootstrap_requires_origin_and_preserves_an_unconsumed_handoff() -> TestResult
     let missing_origin = dashboard.complete(&format!(
         "POST /bootstrap HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
     ))?;
-    let correct_origin = dashboard.bootstrap(capability, origin)?;
+    let wrong_origin = dashboard.bootstrap(&capability, "http://localhost")?;
+    let correct_origin = dashboard.bootstrap(&capability, &origin)?;
 
     // Assert
     assert_eq!(missing_origin.status, 403);
     assert_eq!(missing_origin.json()?["error"]["code"], "INVALID_ORIGIN");
+    assert_eq!(wrong_origin.status, 403);
     assert_eq!(correct_origin.status, 200);
     Ok(())
 }

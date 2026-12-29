@@ -61,6 +61,7 @@ fn send_batch(
         let mut data = event.payload;
         data["schema_version"] = json!("1");
         data["event_seq"] = json!(event.event_seq);
+        data["event_type"] = json!(event.event_type);
         data["session_pk"] = json!(event.session_pk);
         write!(
             socket,

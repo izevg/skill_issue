@@ -178,22 +178,62 @@ fn cache_clear_preserves_durable_state_and_updater_locks() -> TestResult {
 
 #[test]
 fn repair_application_and_rollback_preserve_the_original_outside_cache() -> TestResult {
+    repair_cycle(
+        "repair-fixture",
+        "repair-fixture",
+        "---\ndescription: Test repair.\n---\n\n# Repair fixture\n",
+    )
+}
+
+#[test]
+fn repair_apply_and_rollback_accept_explicit_id_in_different_directory() -> TestResult {
+    repair_cycle(
+        "custom-dir",
+        "public-id",
+        "---\nid: public-id\ndescription: Test repair.\n---\n\n# Repair fixture\n",
+    )
+}
+
+#[test]
+fn repair_uses_the_directory_slug_when_the_explicit_id_is_invalid() -> TestResult {
     // Arrange
     let sandbox = Sandbox::new()?;
-    let original = "---\ndescription: Test repair.\n---\n\n# Repair fixture\n";
-    let skill = sandbox.write(".agents/skills/repair-fixture/SKILL.md", original)?;
-    let base = [
+    sandbox.write(
+        ".agents/invalid-id/SKILL.md",
+        "---\nid: Invalid Id\ndescription: Test fallback identity.\n---\n",
+    )?;
+
+    // Act
+    let output = sandbox.run(&[
         "skills",
         "repair",
         "--root",
         "global",
         "--skill",
-        "repair-fixture",
+        "invalid-id",
+        "--plan",
+        "--json",
+    ])?;
+    let report = json_response(&output)?;
+
+    // Assert
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(report["target"]["skill_id"], "invalid-id");
+    assert_eq!(report["target"]["rel_path"], "invalid-id/SKILL.md");
+    Ok(())
+}
+
+fn repair_cycle(slug: &str, id: &str, original: &str) -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let skill = sandbox.write(&format!(".agents/skills/{slug}/SKILL.md"), original)?;
+    let base = [
+        "skills", "repair", "--root", "global", "--skill", id, "--json",
     ];
 
     // Act
-    let plan = sandbox.run(&[base.as_slice(), &["--plan"]].concat())?;
-    let plan = json_response(&plan)?;
+    let planned = sandbox.run(&[base.as_slice(), &["--plan"]].concat())?;
+    let plan = json_response(&planned)?;
     let apply = [
         "--apply",
         "--plan-id",
@@ -204,8 +244,8 @@ fn repair_application_and_rollback_preserve_the_original_outside_cache() -> Test
             .ok_or("repair pre-image")?,
         "--confirm-maintenance",
     ];
-    let applied = sandbox.run(&[base.as_slice(), &apply].concat())?;
-    let applied = json_response(&applied)?;
+    let applied_output = sandbox.run(&[base.as_slice(), &apply].concat())?;
+    let applied = json_response(&applied_output)?;
     let backup_id = applied["backup_id"].as_str().ok_or("repair backup ID")?;
     let repaired = fs::read_to_string(&skill)?;
     let cleared = sandbox.run(&["cache", "clear", "--all"])?;
@@ -217,17 +257,24 @@ fn repair_application_and_rollback_preserve_the_original_outside_cache() -> Test
     ];
     let restored = sandbox.run(&[base.as_slice(), &rollback].concat())?;
     let live = fs::read_to_string(skill)?;
+    let restored_report = json_response(&restored)?;
 
     // Assert
+    assert_eq!(planned.status.code(), Some(0));
+    assert_eq!(applied_output.status.code(), Some(0));
     assert_eq!(plan["status"], "planned");
-    assert_eq!(applied["status"], "applied");
-    assert!(
-        repaired.contains("name: repair-fixture") || repaired.contains("name: \"repair-fixture\"")
+    assert_eq!(plan["target"]["skill_id"], id);
+    assert_eq!(
+        plan["target"]["rel_path"],
+        format!("skills/{slug}/SKILL.md")
     );
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(plan["proposed_content"], repaired);
+    assert_ne!(repaired, original);
     assert!(sandbox.path().join("data/backups/repair").is_dir());
     assert!(cleared.status.success());
     assert!(restored.status.success());
-    assert_eq!(json_response(&restored)?["status"], "rolled_back");
+    assert_eq!(restored_report["status"], "rolled_back");
     assert_eq!(live, original);
     Ok(())
 }

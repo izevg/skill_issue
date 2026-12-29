@@ -32,8 +32,17 @@ pub(crate) struct Local {
 impl Local {
     pub fn discover() -> Result<Self, Failure> {
         let paths = AppPaths::discover()?;
-        let config = CentralConfig::new(&paths.config_file);
+        let config =
+            CentralConfig::new(&paths.config_file).with_operator_home(operator_home(&paths)?);
         Ok(Self { paths, config })
+    }
+
+    pub fn setup_env(&self) -> Result<skill_issue_setup::Env, Failure> {
+        Ok(skill_issue_setup::Env {
+            home: Some(operator_home(&self.paths)?.into()),
+            data_dir: Some(self.paths.data_dir.clone()),
+            ..skill_issue_setup::Env::from_process()
+        })
     }
 
     pub fn gated() -> Result<Self, Failure> {
@@ -56,7 +65,8 @@ impl Local {
     fn roots(&self, global: &ScopedSkillRoot) -> Result<Vec<ScopedSkillRoot>, Failure> {
         let mut roots = self.config.load_global_config()?.extra_roots;
         match fs::metadata(&global.root_path) {
-            Ok(_) => roots.push(global.clone()),
+            Ok(metadata) if metadata.is_dir() => roots.push(global.clone()),
+            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -142,10 +152,10 @@ impl Runtime {
         }
     }
 
-    pub fn root_for(&self, skill: &str) -> Result<ScopedSkillRoot, Failure> {
+    pub fn root_for(&self, project: &str, skill: &str) -> Result<ScopedSkillRoot, Failure> {
         let record = self
             .store
-            .load_skill_record(self.project(), skill)?
+            .load_skill_record(project, skill)?
             .ok_or_else(|| ApplicationError::SkillNotFound(skill.into()))?;
         self.roots
             .iter()
@@ -153,6 +163,13 @@ impl Runtime {
             .cloned()
             .ok_or_else(|| ApplicationError::SkillNotFound(skill.into()).into())
     }
+}
+
+fn operator_home(paths: &AppPaths) -> Result<&Path, Failure> {
+    paths
+        .global_skill_root
+        .parent()
+        .ok_or_else(|| Failure::unavailable("Cannot determine the operator's home directory"))
 }
 
 pub(crate) fn current_project() -> Result<PathBuf, Failure> {

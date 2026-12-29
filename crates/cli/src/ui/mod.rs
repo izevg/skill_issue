@@ -4,13 +4,13 @@ mod launch;
 
 use std::{
     io,
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -22,7 +22,7 @@ use crate::{
 
 use self::{
     http::{Request, Response},
-    launch::{Credentials, Discovery},
+    launch::{Credentials, Discovery, open_browser},
 };
 
 struct Server {
@@ -31,6 +31,7 @@ struct Server {
     authority: String,
     origin: String,
     shutdown: Arc<AtomicBool>,
+    operations: api::Operations,
 }
 
 pub(crate) fn run(args: Ui) -> Result<(), Failure> {
@@ -38,35 +39,67 @@ pub(crate) fn run(args: Ui) -> Result<(), Failure> {
         return Carrier::Human.emit(result);
     }
     let (server, listener, discovery) = bind(&args)?;
-    server.credentials.open_browser(&server.origin)?;
-    discovery.announce(&server.origin, args.json_ready)?;
+    let handoff = server.credentials.handoff(&server.origin)?;
+    discovery.announce(
+        &server.origin,
+        handoff.as_ref().filter(|_| !args.json_ready),
+    )?;
+    if let Some(handoff) = &handoff
+        && args.open
+        && open_browser(&handoff.url).is_err()
+    {
+        diagnostic("skill-issue: could not open browser; use the printed handoff URL");
+    }
     serve(&Arc::new(server), listener).and(discovery.close())
 }
 
 fn bind(args: &Ui) -> Result<(Server, TcpListener, Discovery), Failure> {
-    let runtime = Runtime::open(Local::discover()?)?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, args.port))?;
-    listener.set_nonblocking(true)?;
-    let address = listener.local_addr()?;
+    let runtime = open_runtime()?;
+    let (listener, address) = listen(args.port)?;
     let authority = address.to_string();
     let origin = format!("http://{authority}");
-    let credentials = Credentials::new(args.open)?;
+    let credentials = Credentials::new(args.open, args.json_ready)?;
     let shutdown = shutdown_signal()?;
+    let isolated = args.port == 0 && args.json_ready;
     let discovery = Discovery::publish(
         &runtime.local.paths.cache_dir,
         &origin,
         &credentials,
         address.port(),
+        isolated,
     )?;
-    runtime.store.recover_ui_operations(api::PRINCIPAL)?;
+    let operations = api::Operations::new(&runtime, isolated)?;
     let server = Server {
         runtime,
         credentials,
         authority,
         origin,
         shutdown,
+        operations,
     };
     Ok((server, listener, discovery))
+}
+
+fn listen(port: u16) -> io::Result<(TcpListener, SocketAddr)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    listener.set_nonblocking(true)?;
+    let address = listener.local_addr()?;
+    Ok((listener, address))
+}
+
+fn open_runtime() -> Result<Runtime, Failure> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match Runtime::open(Local::gated()?) {
+            // Concurrent first launches can contend while SQLite switches to WAL.
+            Err(error)
+                if error.envelope["error"]["code"] == "STORE_BUSY" && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(30))
+            }
+            result => return result,
+        }
+    }
 }
 
 fn shutdown_signal() -> Result<Arc<AtomicBool>, Failure> {
@@ -88,7 +121,7 @@ fn serve(server: &Arc<Server>, listener: TcpListener) -> Result<(), Failure> {
     let finished = operations
         .join()
         .map_err(|_| Failure::unavailable("Dashboard worker stopped unexpectedly"));
-    result.and(finished)
+    result.and(finished.and_then(|work| work))
 }
 
 fn accept(
@@ -142,6 +175,9 @@ fn spawn_client(
 
 fn handle(server: &Server, mut stream: TcpStream) -> io::Result<()> {
     let timeout = Some(Duration::from_secs(3));
+    // A browser can establish a connection before sending its first request.
+    // On BSD sockets the connection can inherit the listener's nonblocking mode.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
     let request = match Request::read(&mut stream) {
@@ -179,6 +215,10 @@ fn static_content(request: &Request) -> Option<Response> {
         "/app.js" => (
             "text/javascript; charset=utf-8",
             include_bytes!("assets/app.js"),
+        ),
+        "/dashboard.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("assets/dashboard.js"),
         ),
         "/app.css" => ("text/css; charset=utf-8", include_bytes!("assets/app.css")),
         "/favicon.svg" => (

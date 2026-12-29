@@ -97,7 +97,7 @@ fn inspect_issues(
             "scope_root_id":root, "path":path,
             "skill_id":diagnostics.first().and_then(|issue| issue.get("skill_id")),
             "name":null,"description":null,"version":null,"token_estimate":null,
-            "keywords":[],"resource_count":0,"available":false,"validation_issues":diagnostics,
+            "keywords":[],"content_fingerprint":null,"resource_count":0,"available":false,"validation_issues":diagnostics,
         })
     }));
     if let Some(query) = query {
@@ -128,6 +128,6 @@ fn skill_json(record: &IndexedSkillRecord, diagnostics: Vec<Value>) -> Value {
         "scope_root_id":record.key.scope_root_id,"path":record.rel_path,
         "skill_id":record.key.skill_id,"name":record.name,"available":record.available,
         "description":record.description,"version":record.version,"token_estimate":record.token_estimate,
-        "keywords":record.keywords,"resource_count":record.resource_count,"validation_issues":diagnostics,
+        "keywords":record.keywords,"content_fingerprint":record.key.version_hash,"resource_count":record.resource_count,"validation_issues":diagnostics,
     })
 }

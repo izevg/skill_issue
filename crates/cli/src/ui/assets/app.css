@@ -10,12 +10,18 @@ header { display: flex; align-items: center; gap: .75rem; }
 h1 { font-size: 1.45rem; margin: 0; }
 header span { color: var(--accent); margin-left: auto; }
 nav { display: flex; flex-wrap: wrap; gap: .45rem; padding: 1rem 0; border-bottom: 1px solid var(--line); }
-button, select { font: inherit; border: 1px solid var(--line); border-radius: .3rem; padding: .35rem .7rem; }
-button { cursor: pointer; }
+[hidden] { display: none; }
+button, select, input { font: inherit; border: 1px solid var(--line); border-radius: .3rem; padding: .35rem .7rem; }
+button:enabled { cursor: pointer; }
 button[aria-current] { border-color: var(--accent); color: var(--accent); }
 label { margin-right: .5rem; font-weight: 600; }
-section { padding-top: 1rem; }
+section, form { padding-top: 1rem; }
 select { max-width: 75%; }
+#details { overflow-x: auto; }
+#inspection:empty { display: none; }
+#details h2 { font-size: 1.2rem; }
 table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
 th, td { border-bottom: 1px solid var(--line); padding: .45rem .5rem; text-align: left; }
+td { overflow-wrap: anywhere; }
+td button { margin: .15rem; }
 pre { padding: 1rem; border: 1px solid var(--line); overflow: auto; white-space: pre-wrap; }
