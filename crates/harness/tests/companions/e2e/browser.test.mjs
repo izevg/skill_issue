@@ -178,10 +178,8 @@ test('installed T3 preview hands off once and controls a real session from Chrom
   expect(library.viewHeading).toBe('H2');
   expect(new Set(library.detailHeadings)).toEqual(new Set(['H3']));
   expect(library.inspectionHeading).toBe('H3');
-  for (const { name, viewport, width, height } of library.buttonSizes) {
-    expect(width, `${name} width at ${viewport}px`).toBeGreaterThanOrEqual(44);
-    expect(height, `${name} height at ${viewport}px`).toBeGreaterThanOrEqual(44);
-  }
+  expect(library.buttonSizes).toHaveLength(4);
+  expect(library.buttonSizes.filter(({ width, height }) => !(width >= 44 && height >= 44))).toEqual([]);
   expect(sessionState(library.afterPreview)).toEqual(sessionState(library.before));
   expect(library.afterControls.skills[0]).toMatchObject({
     skill_id: skill, delivery_state: 'recommended', last_reason: 'required_match', pinned: true, muted: true,
