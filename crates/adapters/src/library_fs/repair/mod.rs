@@ -15,7 +15,7 @@ use skill_issue_domain::safety::{
 };
 use std::path::Path;
 
-use super::{Node, SKILL_LIMIT, contain_io, denied, walk};
+use super::{Node, SKILL_LIMIT, denied, walk};
 use crate::{clock::SystemClock, digest::sha256_hex};
 
 struct Target {
@@ -52,6 +52,10 @@ fn snapshot(parent: &Node, file: &Node) -> Result<GuardedTargetSnapshot, Applica
             sha256,
         },
     })
+}
+
+pub(super) fn canonical_path(root: Node, rel: &str) -> Result<String, ApplicationError> {
+    Ok(target(root, rel)?.file.path.to_string_lossy().into_owned())
 }
 
 pub(super) fn probe(
@@ -99,7 +103,8 @@ pub(super) fn replace(
     }
     let target = target(root.duplicate()?, &req.target.target_rel_path)?;
     let parent = &target.parent;
-    parent.file.lock().map_err(contain_io)?;
+    drop(target.file);
+    let _lock = parent.write_lock(directory, false)?;
     replace_locked(root, parent, (directory, cache_dir), req)
 }
 
@@ -127,9 +132,9 @@ fn replace_locked(
     if bytes.len() as u64 > SKILL_LIMIT || proposed != req.expected_post {
         return Ok(PatchOutcome::PostImageMismatch);
     }
-    let backup = backups::verify(directory, cache_dir, &file.path, req, &hash)?;
+    let (backup, _backup_lock) = backups::verify(directory, cache_dir, &file.path, req, &hash)?;
     let recheck = || verify_before_rename(root, req, &backup, cache_dir);
-    let Some(staged) = walk::replace(parent, "SKILL.md", &file, bytes, recheck)? else {
+    let Some(staged) = walk::replace(parent, "SKILL.md", file, bytes, recheck)? else {
         return Ok(PatchOutcome::PreImageMismatch);
     };
     verify_postimage(

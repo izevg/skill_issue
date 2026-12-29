@@ -14,6 +14,7 @@ use std::{
 
 use skill_issue_application::{
     ApplicationError,
+    library::resolve_repair_skill,
     ports::{
         ArtifactStat, BackupCreateRequest, GuardedReplaceRequest, LibraryFsPort, RawSkillFile,
         ReadFileResult, ScopedSkillRoot, SkillResourceReadRequest,
@@ -111,10 +112,18 @@ impl ContainedLibraryFs {
         backup_id: Option<&str>,
         confirm: bool,
     ) -> Result<Option<RollbackRepair>, ApplicationError> {
+        let (root, _) = self.root(&target.scope_root_id)?;
+        let Some(resolved) = resolve_repair_skill(self, root, &target.skill_id)? else {
+            return Ok(None);
+        };
+        let target = skill_issue_application::ports::SkillFileTarget {
+            target_rel_path: resolved.rel_path,
+            ..target.clone()
+        };
         repair::rollback(
             self.root_node(&target.scope_root_id)?,
             (&self.backups_dir, self.verify_backup_root()?),
-            target,
+            &target,
             backup_id,
             confirm,
         )
@@ -149,6 +158,14 @@ impl LibraryFsPort for ContainedLibraryFs {
             return Err(denied(WalkOutcome::EscapeDenied));
         }
         read(dir, &req.resource_rel_path, RESOURCE_LIMIT)
+    }
+
+    fn canonical_repair_path(
+        &self,
+        root: &ScopedSkillRoot,
+        rel_path: &str,
+    ) -> Result<String, ApplicationError> {
+        repair::canonical_path(self.registered(root)?, rel_path)
     }
 
     fn probe_target(

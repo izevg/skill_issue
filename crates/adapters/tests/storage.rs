@@ -1,9 +1,13 @@
 #[path = "storage/cache.rs"]
 mod cache;
+#[path = "storage/observability/mod.rs"]
+mod observability;
 #[path = "storage/permits.rs"]
 mod permits;
 #[path = "storage/prompts.rs"]
 mod prompts;
+#[path = "support/scored_turn.rs"]
+mod scored_turn;
 #[path = "storage/sessions.rs"]
 mod sessions;
 

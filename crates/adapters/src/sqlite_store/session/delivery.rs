@@ -1,7 +1,9 @@
 use rusqlite::Connection;
 use skill_issue_application::{
     ApplicationError,
-    ports::{LoadStageCommit, LoadStageOutcome, LoadTerminalCommit, NativeReadCommit},
+    ports::{
+        LoadStageCommit, LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, RuntimeTelemetry,
+    },
 };
 use skill_issue_domain::session::{
     BindingStatus, DeliveryChannel, EventReceipt, NativeReadReport, SessionRef, SessionRegistry,
@@ -9,6 +11,7 @@ use skill_issue_domain::session::{
 };
 
 use super::{catalog, event, pk, rows, sql_error, state};
+use crate::sqlite_store::feed::telemetry;
 
 struct OverdueRow {
     session_pk: String,
@@ -229,6 +232,9 @@ pub(in crate::sqlite_store) fn terminal(
     let outcome = reg.apply_load_terminal(report, commit.event_ts_ms, now_ms);
     if outcome == TransitionOutcome::Applied {
         save(db, &reg, &commit.session, now_ms)?;
+        if let TerminalPayload::FullSuccess { bytes, .. } = commit.payload {
+            record_loaded(db, &commit.session, bytes, now_ms)?;
+        }
     }
     Ok(outcome)
 }
@@ -253,8 +259,25 @@ pub(in crate::sqlite_store) fn native_read(
     });
     if outcome == TransitionOutcome::Applied {
         save(db, &reg, &commit.session, now_ms)?;
+        record_loaded(db, &commit.session, commit.witness.utf8_bytes(), now_ms)?;
     }
     Ok(outcome)
+}
+
+fn record_loaded(
+    db: &Connection,
+    target: &SessionRef,
+    bytes: u64,
+    now_ms: i64,
+) -> Result<(), ApplicationError> {
+    telemetry::write(
+        db,
+        Some(target),
+        RuntimeTelemetry::LoadedSkill {
+            tokens_est: bytes.div_ceil(4),
+        },
+        now_ms,
+    )
 }
 
 fn save(

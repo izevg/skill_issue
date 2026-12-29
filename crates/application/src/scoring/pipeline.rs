@@ -10,11 +10,12 @@ use skill_issue_domain::governor::{
 };
 
 use super::key_builder::{ApprovedJudgeState, KeyBuildParams, build_mode_key};
+use super::observe_telemetry;
 use super::phase::{ActiveLease, PhaseMode, PhaseState, finalize_breaker, run_phase};
 use crate::ApplicationError;
 use crate::ports::{
     BreakerFence, ClaimProbeRequest, ClockPort, ConfigPort, DebitSessionFence,
-    EndpointPrivacyPolicy, ScoredCandidateItem, ScorerCachePort, StateStorePort,
+    EndpointPrivacyPolicy, RuntimeTelemetry, ScoredCandidateItem, ScorerCachePort, StateStorePort,
     SystemOneEndpointConfig, SystemOneScorerPort,
 };
 
@@ -327,12 +328,14 @@ fn try_choice_fallback(
 ) -> ScoringOutcome {
     authorize_batch(deps, req, Some(&lease.fence))?;
     let choice_key = make_batch_key(req, "choice");
-    if let Some(batch) = read_valid_cache(
+    let cached = read_valid_cache(
         deps.cache,
         &choice_key,
         deps.clock.now_ms(),
         req.invocation.cache_ttl_ms,
-    ) {
+    );
+    record_cache_lookup(deps, req, cached.is_some());
+    if let Some(batch) = cached {
         if lease.fence.owner.is_some() {
             finalize_breaker(
                 deps,
@@ -390,7 +393,9 @@ pub fn preflight_and_check_cache(
     let breaker = authorize_batch(deps, req, None)?;
     let now_ms = deps.clock.now_ms();
     let noul_key = make_batch_key(req, "noul");
-    if let Some(hit) = serve_cached_noul(deps, &noul_key, now_ms, req.invocation.cache_ttl_ms) {
+    let cached = serve_cached_noul(deps, &noul_key, now_ms, req.invocation.cache_ttl_ms);
+    record_cache_lookup(deps, req, cached.is_some());
+    if let Some(hit) = cached {
         return Ok(PreflightOutcome::Cached(hit));
     }
     check_debounce(deps, req, &noul_key)?;
@@ -398,6 +403,12 @@ pub fn preflight_and_check_cache(
         breaker,
         noul_key: Box::new(noul_key),
     })
+}
+
+fn record_cache_lookup(deps: &ScoringDeps<'_>, req: &BatchRequest<'_>, hit: bool) {
+    if req.invocation.cache_ttl_ms != 0 {
+        observe_telemetry(deps, req, RuntimeTelemetry::CacheLookup { hit });
+    }
 }
 
 /// Executes live `/v1/systemone` scoring after preflight, cache miss, and optional live-owner claim.

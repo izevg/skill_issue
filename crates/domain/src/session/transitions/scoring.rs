@@ -91,14 +91,17 @@ fn build_live_candidates(
     session: &SessionState,
     turn_seq: u64,
     turn: ScoredTurn<'_>,
-) -> Vec<Candidate> {
-    turn.candidates
+) -> (Vec<Candidate>, u64) {
+    let mut suppressed = 0;
+    let candidates = turn
+        .candidates
         .iter()
         .map(|item| {
             let mut cand = item.candidate.clone();
             let allowed =
                 should_suppress_reentry(session, &item.key, turn_seq, turn.explicit_reask)
                     == SuppressionDecision::Allow;
+            suppressed += u64::from(!allowed && item.observation.eligible);
             let live_ok = session
                 .bindings
                 .get(&item.key.slot_id())
@@ -113,15 +116,16 @@ fn build_live_candidates(
             cand.push_emission_eligible = allowed && live_ok;
             cand
         })
-        .collect()
+        .collect();
+    (candidates, suppressed)
 }
 
 fn commit_decision_bindings(
     session: &mut SessionState,
     turn_seq: u64,
     turn: ScoredTurn<'_>,
-) -> CommittedTurnDecision {
-    let live_candidates = build_live_candidates(session, turn_seq, turn);
+) -> (CommittedTurnDecision, u64) {
+    let (live_candidates, suppressed) = build_live_candidates(session, turn_seq, turn);
     let act = evaluate_push(turn.policy, turn.topic_reset, &live_candidates);
     let key_by_slot: BTreeMap<_, _> = turn
         .candidates
@@ -138,12 +142,13 @@ fn commit_decision_bindings(
             })
             .collect::<Vec<_>>()
     };
-    CommittedTurnDecision {
+    let decision = CommittedTurnDecision {
         required: collect_tier(&act.required, Tier::Required),
         optional: collect_tier(&act.optional, Tier::Optional),
         frame: act.frame,
         reason: act.reason,
-    }
+    };
+    (decision, suppressed)
 }
 
 fn mark_recommended(session: &mut SessionState, key: &SkillKey, turn_seq: u64, tier: Tier) {
@@ -356,6 +361,18 @@ impl SessionRegistry {
         turn_seq: u64,
         turn: ScoredTurn<'_>,
     ) -> ScoredTurnOutcome {
+        self.apply_turn_scored_with_suppressions(target, prompt_id, turn_seq, turn)
+            .0
+    }
+
+    /// Also returns the count of eligible observations suppressed by live delivery state.
+    pub fn apply_turn_scored_with_suppressions(
+        &mut self,
+        target: &SessionRef,
+        prompt_id: &str,
+        turn_seq: u64,
+        turn: ScoredTurn<'_>,
+    ) -> (ScoredTurnOutcome, u64) {
         let res_key = (target.key.clone(), target.generation, prompt_id.to_string());
         if turn.catalog_revision != self.catalog.revision
             || !self
@@ -364,7 +381,7 @@ impl SessionRegistry {
                 .is_some_and(|r| r.catalog_revision == turn.catalog_revision)
             || !valid_candidates(&self.catalog, target, turn)
         {
-            return ScoredTurnOutcome::NoOp;
+            return (ScoredTurnOutcome::NoOp, 0);
         }
         let receipt = EventReceipt::TurnScored {
             generation: target.generation,
@@ -372,7 +389,7 @@ impl SessionRegistry {
         };
         let times = (turn.event_ts_ms, turn.now_ms);
         let Some(session) = self.finalize_turn(target, prompt_id, turn_seq, receipt, times) else {
-            return ScoredTurnOutcome::NoOp;
+            return (ScoredTurnOutcome::NoOp, 0);
         };
         if turn.topic_reset {
             expire_recommendations(session);
@@ -386,8 +403,8 @@ impl SessionRegistry {
                 turn.policy.req_exit_bps,
             );
         }
-        let decision = commit_decision_bindings(session, turn_seq, turn);
+        let (decision, suppressed) = commit_decision_bindings(session, turn_seq, turn);
         consume_turn_focus(session, turn);
-        ScoredTurnOutcome::Applied(decision)
+        (ScoredTurnOutcome::Applied(decision), suppressed)
     }
 }

@@ -37,6 +37,7 @@ pub struct StaticConfig {
     pub project: Option<ProjectInvocationOverride>,
     pub endpoint: Result<SystemOneEndpointConfig, ApplicationError>,
     pub privacy: EndpointPrivacyPolicy,
+    pub global_root_present: bool,
 }
 
 impl StaticConfig {
@@ -46,11 +47,16 @@ impl StaticConfig {
             project: None,
             endpoint: Ok(super::test_endpoint()?),
             privacy: EndpointPrivacyPolicy::default(),
+            global_root_present: false,
         })
     }
 }
 
 impl ConfigPort for StaticConfig {
+    fn global_skill_root_present(&self) -> Result<bool, ApplicationError> {
+        Ok(self.global_root_present)
+    }
+
     fn load_global_config(&self) -> Result<GlobalConfig, ApplicationError> {
         Ok(self.global.clone())
     }

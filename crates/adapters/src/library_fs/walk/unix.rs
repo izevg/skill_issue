@@ -118,7 +118,7 @@ pub(in crate::library_fs) const REPLACEMENT_AVAILABLE: bool = true;
 pub(in crate::library_fs) fn replace(
     parent: &Node,
     name: &str,
-    source: &Node,
+    source: Node,
     bytes: &[u8],
     recheck: impl FnOnce() -> Result<bool, ApplicationError>,
 ) -> Result<Option<ObjId>, ApplicationError> {

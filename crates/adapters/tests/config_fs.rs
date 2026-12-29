@@ -4,6 +4,8 @@ use std::{error::Error, fs, path::Path};
 mod application;
 #[path = "config_fs/guards.rs"]
 mod guards;
+#[path = "config_fs/scoped_repair.rs"]
+mod scoped_repair;
 
 use skill_issue_adapters::{config::CentralConfig, library_fs::ContainedLibraryFs};
 use skill_issue_application::{
@@ -24,6 +26,34 @@ fn central(dir: &Path, text: &str) -> TestResult<CentralConfig> {
     let config = dir.join("config.toml");
     fs::write(&config, text)?;
     Ok(CentralConfig::new(config))
+}
+
+#[test]
+fn global_skill_root_readiness_requires_an_agents_directory() -> TestResult {
+    // Arrange
+    let home = tempfile::tempdir()?;
+    let missing = home.path().join("missing");
+    let file = home.path().join("file");
+    let directory = home.path().join("directory");
+    fs::create_dir(&missing)?;
+    fs::create_dir(&file)?;
+    fs::write(file.join(".agents"), b"not a directory")?;
+    fs::create_dir_all(directory.join(".agents"))?;
+    let config = central(home.path(), "")?;
+    let homes = [missing, file, directory];
+
+    // Act
+    let [missing, file, directory] = homes.map(|path| {
+        config
+            .clone()
+            .with_operator_home(path)
+            .global_skill_root_present()
+    });
+    let readiness = [missing?, file?, directory?];
+
+    // Assert
+    assert_eq!(readiness, [false, false, true]);
+    Ok(())
 }
 
 #[test]
@@ -253,14 +283,12 @@ fn named_component_depth_is_bounded() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 fn repair_request(lib: &Library) -> TestResult<GuardedReplaceRequest> {
     prepare_repair(lib, |text| {
         text.replace("Format tables", "Format spreadsheet tables")
     })
 }
 
-#[cfg(unix)]
 fn prepare_repair(
     lib: &Library,
     proposed: impl FnOnce(&str) -> String,
@@ -298,7 +326,6 @@ fn prepare_repair(
 }
 
 #[test]
-#[cfg(unix)]
 fn guarded_replacement_keeps_the_original_under_durable_backups() -> TestResult {
     // Arrange
     let lib = library()?;
@@ -325,7 +352,6 @@ fn guarded_replacement_keeps_the_original_under_durable_backups() -> TestResult 
 }
 
 #[test]
-#[cfg(unix)]
 fn guarded_replacement_declines_changed_preimage() -> TestResult {
     // Arrange
     let lib = library()?;

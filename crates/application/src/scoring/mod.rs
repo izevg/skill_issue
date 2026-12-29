@@ -7,7 +7,25 @@ pub mod pipeline;
 use skill_issue_domain::governor::{CachedObservation, ScoredObservations, resolve_observations};
 
 use crate::ApplicationError;
-use crate::ports::{ClockPort, ConfigPort, ScorerCachePort, StateStorePort, SystemOneScorerPort};
+use crate::ports::{
+    ClockPort, ConfigPort, DebitSessionFence, RuntimeTelemetry, ScorerCachePort, StateStorePort,
+    SystemOneScorerPort,
+};
+
+fn observe_telemetry(
+    deps: &ScoringDeps<'_>,
+    req: &BatchRequest<'_>,
+    observation: RuntimeTelemetry,
+) {
+    let session = match &req.session_fence {
+        DebitSessionFence::PromptTurn { session, .. }
+        | DebitSessionFence::BoundSearch { session, .. } => Some(session),
+        DebitSessionFence::Unbound => None,
+    };
+    if let Err(error) = deps.store.record_runtime_telemetry(session, observation) {
+        eprintln!("Runtime telemetry unavailable: {error}");
+    }
+}
 
 /// Shared injected ports backing push prompts, pull search, and online evaluation.
 pub struct ScorerRuntimeDeps<'a> {

@@ -1,14 +1,15 @@
 //! Opt-in backup-first surgical `SKILL.md` repair with immutable plan ID and exact image hashes.
 
 use skill_issue_domain::safety::{
-    FileImage, GuardedTargetSnapshot, PatchOutcome, PatchPlan, SkillIssueCode, WalkOutcome,
-    parse_and_validate_skill_md, verify_guarded_replace, walk_observations,
+    FileImage, GuardedTargetSnapshot, PatchOutcome, PatchPlan, SkillIssueCode, SkillIssueSeverity,
+    WalkOutcome, frontmatter_text, parse_and_validate_skill_md, verify_guarded_replace,
+    walk_observations,
 };
 
 use crate::ApplicationError;
 use crate::ports::{
-    BackupCreateRequest, GuardedReplaceRequest, LibraryFsPort, ReadFileResult, RepairPlanId,
-    ScopedSkillRoot, SkillFileTarget,
+    BackupCreateRequest, GuardedReplaceRequest, LibraryFsPort, RawSkillFile, ReadFileResult,
+    RepairPlanId, ScopedSkillRoot, SkillFileTarget,
 };
 
 /// Injected ports required for skill repair planning and opt-in apply.
@@ -72,6 +73,106 @@ pub enum RepairOutcome {
         /// Verified post-image SHA-256 digest of the proposed bytes.
         post_image_sha256: String,
     },
+}
+
+/// Operator-visible preview of a scoped repair and its exact content hashes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillRepairPlan {
+    pub plan_id: RepairPlanId,
+    pub target: SkillFileTarget,
+    pub canonical_target_path: String,
+    pub frontmatter_diff: String,
+    pub pre_image_sha256: String,
+    pub post_image_sha256: String,
+    pub proposed_content: String,
+}
+
+/// Finds the deterministic candidate for a canonical skill ID in one trusted scope.
+pub fn resolve_repair_skill(
+    fs: &dyn LibraryFsPort,
+    root: &ScopedSkillRoot,
+    skill_id: &str,
+) -> Result<Option<RawSkillFile>, ApplicationError> {
+    let candidate = fs
+        .scan_root(root)?
+        .into_iter()
+        .filter(|raw| raw.root_id == root.scope_root_id)
+        .filter_map(|raw| {
+            let report = parse_and_validate_skill_md(&raw.content, &raw.dir_slug);
+            let has_error = report
+                .diagnostics
+                .iter()
+                .any(|diag| diag.severity == SkillIssueSeverity::Error);
+            (report.resolved_id == skill_id).then_some((has_error, raw))
+        })
+        .min_by(|(left_error, left), (right_error, right)| {
+            (left_error, &left.rel_path).cmp(&(right_error, &right.rel_path))
+        });
+    Ok(candidate.map(|(_, raw)| raw))
+}
+
+/// Plans a repair selected solely by its canonical scoped ID.
+pub fn plan_skill_repair(
+    deps: &RepairDeps<'_>,
+    root: &ScopedSkillRoot,
+    skill_id: &str,
+) -> Result<Option<SkillRepairPlan>, ApplicationError> {
+    let raw = resolve_repair_skill(deps.fs, root, skill_id)?
+        .ok_or_else(|| ApplicationError::SkillNotFound(skill_id.into()))?;
+    let req = RepairRequest {
+        root: root.clone(),
+        skill_id: skill_id.into(),
+        rel_path: raw.rel_path,
+        dir_slug: raw.dir_slug,
+        plan_id: None,
+        expected_sha256: None,
+        mode: RepairMode::DryRun,
+    };
+    let Some(prepared) = prepare(deps, &req)? else {
+        return Ok(None);
+    };
+    let frontmatter_diff =
+        frontmatter_diff(&req.rel_path, &prepared.read.content, &prepared.proposed);
+    Ok(Some(SkillRepairPlan {
+        plan_id: prepared.plan_id,
+        target: file_target(&req),
+        canonical_target_path: prepared.canonical_target_path,
+        frontmatter_diff,
+        pre_image_sha256: prepared.read.sha256,
+        post_image_sha256: prepared.post_sha256,
+        proposed_content: prepared.proposed,
+    }))
+}
+
+fn frontmatter_diff(path: &str, before: &str, after: &str) -> String {
+    let old = frontmatter_text(before).unwrap_or_default();
+    let new = frontmatter_text(after).unwrap_or_default();
+    let old_count = old.lines().count();
+    let old_start = usize::from(old_count > 0);
+    let new_count = new.lines().count();
+    let mut patch =
+        format!("--- a/{path}\n+++ b/{path}\n@@ -{old_start},{old_count} +1,{new_count} @@\n");
+    diff_lines(&mut patch, '-', old);
+    diff_lines(&mut patch, '+', new);
+    patch
+}
+
+fn diff_lines(patch: &mut String, prefix: char, text: &str) {
+    for line in text.split_inclusive('\n') {
+        patch.push(prefix);
+        patch.push_str(line);
+        if !line.ends_with('\n') {
+            patch.push_str("\n\\ No newline at end of file\n");
+        }
+    }
+}
+
+fn file_target(req: &RepairRequest) -> SkillFileTarget {
+    SkillFileTarget {
+        scope_root_id: req.root.scope_root_id.clone(),
+        skill_id: req.skill_id.clone(),
+        target_rel_path: req.rel_path.clone(),
+    }
 }
 
 fn verify_walk(
@@ -159,17 +260,19 @@ fn compute_plan_id(
     fs: &dyn LibraryFsPort,
     req: &RepairRequest,
     read: &ReadFileResult,
+    canonical_path: &str,
     post_sha256: &str,
 ) -> RepairPlanId {
     let identity = read.file_obj_id;
     let fields = [
         req.root.scope_root_id.as_str(),
-        req.root.root_path.as_str(),
+        req.skill_id.as_str(),
+        canonical_path,
         req.rel_path.as_str(),
         read.sha256.as_str(),
         post_sha256,
     ];
-    let mut input = format!("skill-repair-v1:{}:{}:", identity.dev, identity.ino);
+    let mut input = format!("skill-repair-v2:{}:{}:", identity.dev, identity.ino);
     for field in fields {
         input.push_str(&format!("{}:{field}", field.len()));
     }
@@ -189,16 +292,20 @@ fn check_proposed_document(proposed: &str, dir_slug: &str) -> Result<(), Applica
 fn apply_verified_repair(
     deps: &RepairDeps<'_>,
     req: &RepairRequest,
-    read: ReadFileResult,
-    proposed: String,
-    post_sha256: String,
+    prepared: PreparedRepair,
 ) -> Result<RepairOutcome, ApplicationError> {
+    let PreparedRepair {
+        read,
+        proposed,
+        post_sha256,
+        plan_id,
+        ..
+    } = prepared;
     check_proposed_document(&proposed, &req.dir_slug)?;
     let (pre_snap, capability) =
         deps.fs
             .probe_target(&req.root.scope_root_id, &req.skill_id, &req.rel_path)?;
     check_apply_pre_image(req, &read, &pre_snap)?;
-    let plan_id = compute_plan_id(deps.fs, req, &read, &post_sha256);
     if req.plan_id.as_ref() != Some(&plan_id) {
         return Err(ApplicationError::InvalidArgs(
             "repair plan does not match the live target and proposed image".into(),
@@ -224,11 +331,7 @@ fn apply_verified_repair(
         verify_guarded_replace(&plan, capability, &pre_snap, &pre_snap, &expected_post),
         &req.rel_path,
     )?;
-    let target = SkillFileTarget {
-        scope_root_id: req.root.scope_root_id.clone(),
-        skill_id: req.skill_id.clone(),
-        target_rel_path: req.rel_path.clone(),
-    };
+    let target = file_target(req);
     let backup_id = deps.fs.create_durable_backup(&BackupCreateRequest {
         target: target.clone(),
         original_content: read.content,
@@ -253,29 +356,64 @@ fn apply_verified_repair(
     })
 }
 
-/// Plans or applies a surgical frontmatter repair using separate backup and guarded replace steps.
-pub fn repair_skill(
+struct PreparedRepair {
+    read: ReadFileResult,
+    proposed: String,
+    post_sha256: String,
+    canonical_target_path: String,
+    plan_id: RepairPlanId,
+}
+
+fn prepare(
     deps: &RepairDeps<'_>,
     req: &RepairRequest,
-) -> Result<RepairOutcome, ApplicationError> {
+) -> Result<Option<PreparedRepair>, ApplicationError> {
     let read = verify_walk(&req.root, &req.rel_path, deps.fs)?;
     let report = parse_and_validate_skill_md(&read.content, &req.dir_slug);
+    if report.resolved_id != req.skill_id {
+        return Err(ApplicationError::PreImageMismatch(req.rel_path.clone()));
+    }
     if report.manual_resolution_required {
         return Err(ApplicationError::InvalidArgs(
             "mixed line endings require manual resolution".into(),
         ));
     }
     let Some(proposed) = report.proposed_repair else {
+        return Ok(None);
+    };
+    let canonical_target_path = deps.fs.canonical_repair_path(&req.root, &req.rel_path)?;
+    let post_sha256 = deps.fs.sha256_hex(proposed.as_bytes());
+    let plan_id = compute_plan_id(deps.fs, req, &read, &canonical_target_path, &post_sha256);
+    Ok(Some(PreparedRepair {
+        post_sha256,
+        canonical_target_path,
+        plan_id,
+        read,
+        proposed,
+    }))
+}
+
+/// Plans or applies a surgical frontmatter repair using separate backup and guarded replace steps.
+pub fn repair_skill(
+    deps: &RepairDeps<'_>,
+    req: &RepairRequest,
+) -> Result<RepairOutcome, ApplicationError> {
+    let mut resolved = req.clone();
+    if let Some(raw) = resolve_repair_skill(deps.fs, &req.root, &req.skill_id)? {
+        resolved.rel_path = raw.rel_path;
+        resolved.dir_slug = raw.dir_slug;
+    }
+    let req = &resolved;
+    let Some(prepared) = prepare(deps, req)? else {
         return Ok(RepairOutcome::NoRepairNeeded);
     };
-    let post_sha256 = deps.fs.sha256_hex(proposed.as_bytes());
     if req.mode == RepairMode::DryRun {
         return Ok(RepairOutcome::Planned {
-            plan_id: compute_plan_id(deps.fs, req, &read, &post_sha256),
-            pre_image_sha256: read.sha256,
-            post_image_sha256: post_sha256,
-            proposed_content: proposed,
+            plan_id: prepared.plan_id,
+            pre_image_sha256: prepared.read.sha256,
+            post_image_sha256: prepared.post_sha256,
+            proposed_content: prepared.proposed,
         });
     }
-    apply_verified_repair(deps, req, read, proposed, post_sha256)
+    apply_verified_repair(deps, req, prepared)
 }

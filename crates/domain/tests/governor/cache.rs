@@ -1,10 +1,11 @@
 use std::num::NonZeroU32;
 
 use skill_issue_domain::governor::{
-    AbstractCacheKey, AuthorizationState, CacheBatch, CachedObservation, ChoiceGroup, DebitLedger,
-    DecisionInputs, GovernorDecision, GrantRequest, InvocationConfig, InvocationProfile,
-    OperationScope, OrderedCandidateKey, OwnerState, PostLimit, ScoredObservations, SkipReason,
-    batch_complete_and_valid, cache_is_fresh, decide, is_stable_ack, resolve_observations,
+    AbstractCacheKey, AuthorizationState, CacheBatch, CachedObservation, ChoiceGroup,
+    ChoiceGroupObservation, DebitLedger, DecisionInputs, GovernorDecision, GrantRequest,
+    InvocationConfig, InvocationProfile, OperationScope, OrderedCandidateKey, OwnerState,
+    PostLimit, ScoredObservations, SkipReason, batch_complete_and_valid, cache_is_fresh, decide,
+    is_stable_ack, resolve_observations,
 };
 
 fn cfg_with_ttl(cache_ttl_ms: u64) -> InvocationConfig {
@@ -116,47 +117,56 @@ fn decide_with_fresh_cache(
 
 #[test]
 fn choice_group_ids_must_match_ordered_sequence() {
-    let valid = batch_complete_and_valid(
-        &[obs(0, 6_000, 0, Some(1_000)), obs(1, 6_000, 1, Some(1_000))],
-        &choice_key([1, 0]),
-    );
+    // Arrange
+    let key = choice_key([1, 0]);
+    let rows = [obs(0, 6_000, 0, Some(1_000)), obs(1, 6_000, 1, Some(1_000))];
+
+    // Act
+    let valid = batch_complete_and_valid(&rows, &key);
+
+    // Assert
     assert!(!valid);
 }
 
 #[test]
-fn auth_and_preflight_and_profile_gate_cache_hits() {
-    let config = cfg_with_ttl(60_000);
+fn only_authorized_adaptive_pushes_can_serve_fresh_cache() {
+    // Arrange
+    let adaptive = cfg_with_ttl(60_000);
+    let pull_only = InvocationConfig {
+        profile: InvocationProfile::PullOnly,
+        ..adaptive
+    };
+    let cases = [
+        (adaptive, AuthorizationState::AuthDenied, true),
+        (adaptive, AuthorizationState::Authorized, false),
+        (pull_only, AuthorizationState::Authorized, true),
+        (adaptive, AuthorizationState::Authorized, true),
+    ];
+
+    // Act
+    let decisions =
+        cases.map(|(config, state, preflight)| decide_with_fresh_cache(config, state, preflight));
+
+    // Assert
     assert_eq!(
-        decide_with_fresh_cache(config, AuthorizationState::AuthDenied, true),
-        GovernorDecision::SkipLocal(SkipReason::AuthFailed)
-    );
-    assert_eq!(
-        decide_with_fresh_cache(config, AuthorizationState::Authorized, false),
-        GovernorDecision::SkipLocal(SkipReason::PreflightDenied)
-    );
-    assert_eq!(
-        decide_with_fresh_cache(
-            InvocationConfig {
-                profile: InvocationProfile::PullOnly,
-                ..config
-            },
-            AuthorizationState::Authorized,
-            true
-        ),
-        GovernorDecision::SkipLocal(SkipReason::ObservationOnly)
-    );
-    assert_eq!(
-        decide_with_fresh_cache(config, AuthorizationState::Authorized, true),
-        GovernorDecision::ServeCache
+        decisions,
+        [
+            GovernorDecision::SkipLocal(SkipReason::AuthFailed),
+            GovernorDecision::SkipLocal(SkipReason::PreflightDenied),
+            GovernorDecision::SkipLocal(SkipReason::ObservationOnly),
+            GovernorDecision::ServeCache,
+        ]
     );
 }
 
 #[test]
 fn in_flight_owner_skips_without_debit() {
+    // Arrange
     let config = cfg_with_ttl(0);
     let key = choice_key([0, 1]);
     let ledger = DebitLedger::empty();
     let req = base_req(config);
+    // Act
     let decision = decide(&DecisionInputs {
         config: &config,
         is_push: true,
@@ -172,130 +182,207 @@ fn in_flight_owner_skips_without_debit() {
         ledger: &ledger,
         grant_req: &req,
     });
+    // Assert
     assert_eq!(decision, GovernorDecision::SkipLocal(SkipReason::InFlight));
 }
 
 #[test]
-fn cache_freshness_enforces_all_time_and_ttl_boundaries() {
+fn cache_freshness_enforces_time_and_ttl_boundaries() {
+    // Arrange
     let batch = CacheBatch {
         key: choice_key([0, 1]),
         created_ms: 100,
         ttl_ms: 10,
         observations: Vec::new(),
     };
-    assert!(!cache_is_fresh(&batch, 105, 0));
-    assert!(!cache_is_fresh(&batch, 99, 10));
-    assert!(cache_is_fresh(&batch, 100, 10));
-    assert!(cache_is_fresh(&batch, 105, 10));
-    assert!(!cache_is_fresh(&batch, 110, 10));
-    assert!(!cache_is_fresh(&batch, 111, 10));
-    assert!(!cache_is_fresh(&batch, 120, 10));
-    assert!(!cache_is_fresh(&batch, 105, 5));
-    assert!(!cache_is_fresh(&CacheBatch { ttl_ms: 5, ..batch }, 105, 10));
+    let cases = [
+        (105, 0),
+        (99, 10),
+        (100, 10),
+        (105, 10),
+        (110, 10),
+        (111, 10),
+        (120, 10),
+        (105, 5),
+    ];
+
+    // Act
+    let fresh = cases.map(|(now, ttl)| cache_is_fresh(&batch, now, ttl));
+    let stored_ttl_expired = cache_is_fresh(&CacheBatch { ttl_ms: 5, ..batch }, 105, 10);
+
+    // Assert
+    assert_eq!(
+        fresh,
+        [false, false, true, true, false, false, false, false]
+    );
+    assert!(!stored_ttl_expired);
 }
 
 #[test]
-fn choice_validation_enforces_sentinel_uniformity_bounds_and_group_membership() {
+fn choice_validation_requires_in_range_group_members_and_sentinels() {
+    // Arrange
     let key = choice_key([0, 1]);
-    assert!(batch_complete_and_valid(
-        &[obs(0, 6_000, 0, Some(1_000)), obs(1, 7_000, 1, Some(2_000))],
-        &key
-    ));
-    assert!(!batch_complete_and_valid(
-        &[obs(0, 6_000, 0, None), obs(1, 7_000, 1, Some(2_000))],
-        &key
-    ));
-    assert!(!batch_complete_and_valid(
-        &[obs(0, 6_000, 1, Some(1_000)), obs(1, 7_000, 0, Some(2_000))],
-        &key
-    ));
-    assert!(!batch_complete_and_valid(
-        &[
-            obs(0, 10_001, 0, Some(1_000)),
-            obs(1, 7_000, 1, Some(2_000))
-        ],
-        &key
-    ));
-    assert!(!batch_complete_and_valid(
-        &[
-            obs(0, 6_000, 0, Some(10_001)),
-            obs(1, 7_000, 1, Some(2_000))
-        ],
-        &key
-    ));
+    let first = obs(0, 6_000, 0, Some(1_000));
+    let second = obs(1, 7_000, 1, Some(2_000));
+    let cases = [
+        [first.clone(), second.clone()],
+        [obs(0, 6_000, 0, None), second.clone()],
+        [obs(0, 6_000, 1, Some(1_000)), obs(1, 7_000, 0, Some(2_000))],
+        [obs(0, 10_001, 0, Some(1_000)), second.clone()],
+        [obs(0, 6_000, 0, Some(10_001)), second],
+    ];
+
+    // Act
+    let valid = cases.map(|rows| batch_complete_and_valid(&rows, &key));
+
+    // Assert
+    assert_eq!(valid, [true, false, false, false, false]);
 }
 
-#[test]
-fn choice_group_joins_one_sentinel_to_every_member_and_rejects_mismatches() {
-    let mut multi_key = choice_key([0, 1]);
-    multi_key.authorized_request_bodies = vec!["g0".into()];
-    multi_key.choice_groups = vec![ChoiceGroup {
+fn multi_member_key() -> AbstractCacheKey {
+    let mut key = choice_key([0, 1]);
+    key.authorized_request_bodies = vec!["g0".into()];
+    key.choice_groups = vec![ChoiceGroup {
         id: 0,
         handles: vec![0, 1],
     }];
-    let uniform = [obs(0, 8_000, 0, Some(5_000)), obs(1, 4_000, 0, Some(5_000))];
-    let conflicting = [obs(0, 8_000, 0, Some(5_000)), obs(1, 4_000, 0, Some(4_500))];
-    let missing_second = [obs(0, 8_000, 0, Some(5_000)), obs(1, 4_000, 0, None)];
+    key
+}
 
-    assert!(batch_complete_and_valid(&uniform, &multi_key));
-    assert!(!batch_complete_and_valid(&conflicting, &multi_key));
-    assert!(!batch_complete_and_valid(&missing_second, &multi_key));
-
-    let resolved = resolve_observations("choice", &uniform);
-    assert!(matches!(resolved, Ok(ScoredObservations::Choice(ref g))
-        if g.len() == 1
-        && g[0].none_bps == 5_000
-        && g[0].passing_margin(8_000) == Some(3_000)
-        && g[0].passing_margin(5_000).is_none()
-        && g[0].passing_margin(4_000).is_none()));
-    assert!(resolve_observations("choice", &conflicting).is_err());
-    assert!(resolve_observations("choice", &missing_second).is_err());
+fn shared_sentinel_cases() -> [[CachedObservation; 2]; 3] {
+    [
+        [obs(0, 8_000, 0, Some(5_000)), obs(1, 4_000, 0, Some(5_000))],
+        [obs(0, 8_000, 0, Some(5_000)), obs(1, 4_000, 0, Some(4_500))],
+        [obs(0, 8_000, 0, Some(5_000)), obs(1, 4_000, 0, None)],
+    ]
 }
 
 #[test]
-fn resolve_observations_and_noul_batch_enforce_exact_bps_and_mode_boundaries() {
-    let noul_exact = [obs(0, 10_000, 0, None)];
-    let noul_over = [obs(0, 10_001, 0, None)];
-    let noul_with_sentinel = [obs(0, 5_000, 0, Some(1_000))];
-    let choice_exact = [obs(0, 10_000, 0, Some(10_000))];
-    let choice_score_over = [obs(0, 10_001, 0, Some(5_000))];
-    let choice_sentinel_over = [obs(0, 5_000, 0, Some(10_001))];
+fn choice_cache_validation_requires_one_shared_sentinel() {
+    // Arrange
+    let key = multi_member_key();
+    let cases = shared_sentinel_cases();
 
-    let mut noul_key = choice_key([0, 1]);
-    noul_key.mode = "noul".to_string();
-    noul_key.ordered_candidates.truncate(1);
-    noul_key.authorized_request_bodies = vec!["n0".to_string()];
-    noul_key.choice_groups.clear();
-    let mut noul_with_groups = noul_key.clone();
-    noul_with_groups.choice_groups = vec![ChoiceGroup {
+    // Act
+    let valid = cases.map(|rows| batch_complete_and_valid(&rows, &key));
+
+    // Assert
+    assert_eq!(valid, [true, false, false]);
+}
+
+#[test]
+fn choice_resolution_joins_a_shared_sentinel_to_the_group() {
+    // Arrange
+    let [uniform, conflicting, missing] = shared_sentinel_cases();
+
+    // Act
+    let resolved = resolve_observations("choice", &uniform);
+    let conflicting_rejected = resolve_observations("choice", &conflicting).is_err();
+    let missing_rejected = resolve_observations("choice", &missing).is_err();
+
+    // Assert
+    assert!(
+        matches!(resolved, Ok(ScoredObservations::Choice(ref groups))
+        if groups.len() == 1 && groups[0].none_bps == 5_000 && groups[0].candidates.len() == 2)
+    );
+    assert_eq!((conflicting_rejected, missing_rejected), (true, true));
+}
+
+#[test]
+fn choice_margin_requires_strictly_exceeding_the_sentinel() {
+    // Arrange
+    let group = ChoiceGroupObservation {
+        group_id: 0,
+        none_bps: 5_000,
+        candidates: Vec::new(),
+    };
+    let scores = [8_000, 5_000, 4_000];
+
+    // Act
+    let margins = scores.map(|score| group.passing_margin(score));
+
+    // Assert
+    assert_eq!(margins, [Some(3_000), None, None]);
+}
+
+#[test]
+fn noul_resolution_requires_in_range_scores_without_a_sentinel() {
+    // Arrange
+    let cases = [
+        [obs(0, 10_000, 0, None)],
+        [obs(0, 10_001, 0, None)],
+        [obs(0, 5_000, 0, Some(1_000))],
+    ];
+
+    // Act
+    let [valid, over, sentinel] = cases.map(|rows| resolve_observations("noul", &rows));
+
+    // Assert
+    assert!(matches!(valid, Ok(ScoredObservations::Noul(ref rows))
+        if rows.len() == 1 && rows[0].score_bps == 10_000));
+    assert!(over.is_err());
+    assert!(sentinel.is_err());
+}
+
+#[test]
+fn choice_resolution_bounds_candidate_and_sentinel_bps() {
+    // Arrange
+    let cases = [
+        [obs(0, 10_000, 0, Some(10_000))],
+        [obs(0, 10_001, 0, Some(5_000))],
+        [obs(0, 5_000, 0, Some(10_001))],
+    ];
+
+    // Act
+    let [valid, score_over, sentinel_over] =
+        cases.map(|rows| resolve_observations("choice", &rows));
+
+    // Assert
+    assert!(matches!(valid, Ok(ScoredObservations::Choice(ref groups))
+        if groups.len() == 1 && groups[0].none_bps == 10_000 && groups[0].candidates[0].raw_bps == 10_000));
+    assert!(score_over.is_err());
+    assert!(sentinel_over.is_err());
+}
+
+#[test]
+fn noul_cache_key_cannot_carry_groups_or_sentinel_observations() {
+    // Arrange
+    let mut key = choice_key([0, 1]);
+    key.mode = "noul".into();
+    key.ordered_candidates.truncate(1);
+    key.authorized_request_bodies = vec!["n0".into()];
+    key.choice_groups.clear();
+    let mut with_groups = key.clone();
+    with_groups.choice_groups = vec![ChoiceGroup {
         id: 0,
         handles: vec![0],
     }];
+    let noul = [obs(0, 10_000, 0, None)];
+    let with_sentinel = [obs(0, 5_000, 0, Some(1_000))];
 
-    assert!(matches!(
-        resolve_observations("noul", &noul_exact),
-        Ok(ScoredObservations::Noul(ref rows)) if rows.len() == 1 && rows[0].score_bps == 10_000
-    ));
-    assert!(resolve_observations("noul", &noul_over).is_err());
-    assert!(resolve_observations("noul", &noul_with_sentinel).is_err());
-    assert!(matches!(
-        resolve_observations("choice", &choice_exact),
-        Ok(ScoredObservations::Choice(ref groups))
-            if groups.len() == 1
-            && groups[0].none_bps == 10_000
-            && groups[0].candidates[0].raw_bps == 10_000
-    ));
-    assert!(resolve_observations("choice", &choice_score_over).is_err());
-    assert!(resolve_observations("choice", &choice_sentinel_over).is_err());
-    assert!(batch_complete_and_valid(&noul_exact, &noul_key));
-    assert!(!batch_complete_and_valid(&noul_exact, &noul_with_groups));
-    assert!(!batch_complete_and_valid(&noul_with_sentinel, &noul_key));
+    // Act
+    let invalid_group = batch_complete_and_valid(&noul, &with_groups);
+    let invalid_sentinel = batch_complete_and_valid(&with_sentinel, &key);
+    let valid = batch_complete_and_valid(&noul, &key);
+
+    // Assert
+    assert_eq!(
+        (invalid_group, invalid_sentinel, valid),
+        (false, false, true)
+    );
 }
 
 #[test]
 fn stable_ack_accepts_russian_thank_you_and_rejects_question() {
-    assert!(is_stable_ack(
-        "\u{0441}\u{043f}\u{0430}\u{0441}\u{0438}\u{0431}\u{043e}!"
-    ));
-    assert!(!is_stable_ack("SQL?"));
+    // Arrange
+    let messages = [
+        "\u{0441}\u{043f}\u{0430}\u{0441}\u{0438}\u{0431}\u{043e}!",
+        "SQL?",
+    ];
+
+    // Act
+    let recognized = messages.map(is_stable_ack);
+
+    // Assert
+    assert_eq!(recognized, [true, false]);
 }

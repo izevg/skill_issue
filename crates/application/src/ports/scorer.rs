@@ -192,6 +192,15 @@ pub enum ScorerPost {
 }
 
 impl ScorerPost {
+    /// Estimated outbound token cost of the authorized request body.
+    pub fn token_estimate(&self) -> u64 {
+        let wire_body = match self {
+            Self::Noul(req) => &req.wire_body,
+            Self::Choice(req) => &req.wire_body,
+        };
+        (wire_body.len() as u64).div_ceil(4)
+    }
+
     /// Unique consumed permit identifier for reply correlation.
     pub fn permit_id(&self) -> u64 {
         match self {

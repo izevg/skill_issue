@@ -30,7 +30,8 @@ pub use control::{
     ControlAction, ControlRequest, ControlResponse, OperationJob, OperationKind, SkillToggle,
 };
 pub use feed::{
-    FeedReplay, StateEvent, UiBindingMetadata, UiDashboard, UiSkillMetadata, UiSnapshot,
+    FeedReplay, LatencyPercentiles, StateEvent, UiBindingMetadata, UiDashboard, UiSessionSummary,
+    UiSkillMetadata, UiSnapshot,
 };
 pub use replay::{ReplayLoadWriter, WalReplay};
 pub use session::pk as session_primary_key;
@@ -210,6 +211,18 @@ impl SqliteStore {
 }
 
 impl StateStorePort for SqliteStore {
+    fn record_runtime_telemetry(
+        &self,
+        target: Option<&SessionRef>,
+        observation: RuntimeTelemetry,
+    ) -> Result<(), ApplicationError> {
+        let best_effort = Self {
+            busy_timeout: Duration::ZERO,
+            ..self.clone()
+        };
+        best_effort.record_telemetry(target, observation)
+    }
+
     fn admit_and_consume_post_permit(
         &self,
         req: &PostDebitRequest,
@@ -255,7 +268,11 @@ impl StateStorePort for SqliteStore {
         &self,
         req: &ReservePromptRequest,
     ) -> Result<PromptReservationOutcome, ApplicationError> {
-        self.write_at(req, session::reserve)
+        self.write_at(req, |db, req, now_ms| {
+            let outcome = session::reserve(db, req, now_ms)?;
+            feed::telemetry::reservation(db, req, &outcome, now_ms)?;
+            Ok(outcome)
+        })
     }
 
     fn claim_prompt_owner(

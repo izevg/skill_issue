@@ -8,7 +8,6 @@ use skill_issue_application::{
 
 use super::{TestResult, central, library};
 
-#[cfg(unix)]
 #[path = "backup_images.rs"]
 mod backup_images;
 

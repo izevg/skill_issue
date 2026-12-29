@@ -1,6 +1,46 @@
 use skill_issue_domain::safety::{SkillIssueCode, parse_and_validate_skill_md};
 
 #[test]
+fn library_diagnostic_wire_codes_round_trip_as_canonical_uppercase() {
+    // Arrange
+    use SkillIssueCode::*;
+    let contract = [
+        (InvalidFrontmatter, "INVALID_FRONTMATTER"),
+        (DuplicateKey, "DUPLICATE_KEY"),
+        (DuplicateSkillId, "DUPLICATE_SKILL_ID"),
+        (MissingName, "MISSING_NAME"),
+        (MissingDescription, "MISSING_DESCRIPTION"),
+        (DescriptionTooLong, "DESCRIPTION_TOO_LONG"),
+        (InvalidSkillId, "INVALID_SKILL_ID"),
+        (MissingKeywords, "MISSING_KEYWORDS"),
+        (OversizedBody, "OVERSIZED_BODY"),
+        (MixedLineEndings, "MIXED_LINE_ENDINGS"),
+    ];
+
+    // Act
+    let encoded = contract.map(|(code, _)| code.wire_code());
+    let decoded = contract.map(|(_, wire)| SkillIssueCode::parse_wire_code(wire));
+
+    // Assert
+    assert_eq!(encoded, contract.map(|(_, wire)| wire));
+    assert_eq!(decoded, contract.map(|(code, _)| Some(code)));
+}
+
+#[test]
+fn invalid_explicit_id_falls_back_to_the_directory_slug() {
+    // Arrange
+    let raw = "---\nid: 'invalid id'\ndescription: Used in repair\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "custom-dir");
+
+    // Assert
+    assert_eq!(report.resolved_id, "custom-dir");
+    assert_eq!(report.diagnostics[0].code, SkillIssueCode::InvalidSkillId);
+    assert!(!report.recommendable);
+}
+
+#[test]
 fn closing_delimiter_requires_exact_line_not_prefix() {
     // Arrange
     let raw = "---\nname: demo\n---foo\ndescription: hi\n";

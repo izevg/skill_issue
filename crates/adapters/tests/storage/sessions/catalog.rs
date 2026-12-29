@@ -3,12 +3,103 @@ use std::collections::BTreeMap;
 use rusqlite::Connection;
 use skill_issue_application::{
     ApplicationError,
-    ports::{RootKind, StateStorePort},
+    ports::{CatalogPublishRequest, RootKind, SkillIssueRecord, StateStorePort},
+};
+use skill_issue_domain::{
+    safety::{SkillIssueCode, SkillIssueSeverity},
+    session::ActiveCatalog,
 };
 
 use super::{TestResult, database, index, scoped_root};
 
 const STORAGE_DOC: &str = include_str!("../../../../../docs/arch/storage-and-cache.md");
+
+#[test]
+fn catalog_collision_persists_a_distinct_error_and_retains_the_first_path() -> TestResult {
+    // Arrange
+    let (dir, store, _clock) = database()?;
+    let root = scoped_root(dir.path(), RootKind::Global, "global", 10, None)?;
+    let root_path = std::path::Path::new(&root.root_path);
+    let skill = "---\nid: public-format\nname: Format\ndescription: Format tables\nkeywords: [format]\n---\n";
+    std::fs::create_dir(root_path.join("a-custom"))?;
+    std::fs::write(root_path.join("a-custom/SKILL.md"), skill)?;
+    std::fs::create_dir(root_path.join("z-custom"))?;
+    std::fs::write(root_path.join("z-custom/SKILL.md"), skill)?;
+
+    // Act
+    index(&store, dir.path(), &[root])?;
+    let winner = store
+        .load_skill_record("/project", "public-format")?
+        .ok_or("Missing winner")?;
+    let issues = store.list_skill_issues(Some("global"))?;
+    let row: (String, String) = Connection::open(store.path())?.query_row(
+        "SELECT code, severity FROM skill_issues WHERE skill_id = 'public-format'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+
+    // Assert
+    assert_eq!(winner.rel_path, "a-custom/SKILL.md");
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].path, "z-custom/SKILL.md");
+    assert_eq!(issues[0].code, SkillIssueCode::DuplicateSkillId);
+    assert_eq!(issues[0].severity, SkillIssueSeverity::Error);
+    assert_eq!(row, ("DUPLICATE_SKILL_ID".into(), "error".into()));
+    Ok(())
+}
+
+#[test]
+fn sqlite_stores_and_reads_each_canonical_diagnostic_code() -> TestResult {
+    // Arrange
+    use SkillIssueCode::*;
+    let (dir, store, _clock) = database()?;
+    let root = scoped_root(dir.path(), RootKind::Global, "global", 10, None)?;
+    let codes = [
+        (DescriptionTooLong, "DESCRIPTION_TOO_LONG"),
+        (DuplicateKey, "DUPLICATE_KEY"),
+        (DuplicateSkillId, "DUPLICATE_SKILL_ID"),
+        (InvalidFrontmatter, "INVALID_FRONTMATTER"),
+        (InvalidSkillId, "INVALID_SKILL_ID"),
+        (MissingDescription, "MISSING_DESCRIPTION"),
+        (MissingKeywords, "MISSING_KEYWORDS"),
+        (MissingName, "MISSING_NAME"),
+        (MixedLineEndings, "MIXED_LINE_ENDINGS"),
+        (OversizedBody, "OVERSIZED_BODY"),
+    ];
+    let issues = codes.map(|(code, wire)| SkillIssueRecord {
+        scope_root_id: root.scope_root_id.clone(),
+        path: format!("{wire}/SKILL.md"),
+        skill_id: None,
+        severity: SkillIssueSeverity::Error,
+        code,
+        message: "Test diagnostic".into(),
+        pre_image_sha256: "a".repeat(64),
+    });
+    let request = CatalogPublishRequest {
+        expected_revision: 0,
+        records: Vec::new(),
+        roots: vec![root],
+        catalog: ActiveCatalog {
+            revision: 1,
+            entries: BTreeMap::new(),
+        },
+        issues_by_root: vec![("global".into(), issues.to_vec())],
+    };
+
+    // Act
+    store.publish_catalog_atomic(&request)?;
+    let round_trip = store.list_skill_issues(Some("global"))?;
+    let db = Connection::open(store.path())?;
+    let wire_codes = db
+        .prepare("SELECT code FROM skill_issues ORDER BY path")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Assert
+    assert_eq!(round_trip, issues);
+    assert_eq!(wire_codes, codes.map(|(_, wire)| wire));
+    Ok(())
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct CanonicalSchema {

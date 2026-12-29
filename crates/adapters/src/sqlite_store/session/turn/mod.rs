@@ -309,7 +309,7 @@ fn apply_skip(
     if topic_reset {
         state::save_bindings(db, session, u64::try_from(now_ms).unwrap_or(0))?;
     }
-    verdict::skipped(db, commit)?;
+    verdict::skipped(db, commit, now_ms)?;
     event(db, &commit.session, "turn_committed", now_ms)?;
     Ok(FenceResult::Accepted(()))
 }
@@ -346,12 +346,18 @@ pub(in crate::sqlite_store) fn score(
         event_ts_ms: commit.event_ts_ms,
         now_ms,
     };
-    let ScoredTurnOutcome::Applied(decision) =
-        reg.apply_turn_scored(&commit.session, &commit.prompt_id, commit.turn_seq, scored)
+    let (ScoredTurnOutcome::Applied(decision), suppressed) = reg
+        .apply_turn_scored_with_suppressions(
+            &commit.session,
+            &commit.prompt_id,
+            commit.turn_seq,
+            scored,
+        )
     else {
         return Ok(FenceResult::StaleFence);
     };
     apply_score(db, &reg, commit, &decision, now_ms)?;
+    verdict::record_suppressions(db, &commit.session, suppressed, now_ms)?;
     Ok(FenceResult::Accepted(decision))
 }
 
@@ -386,7 +392,7 @@ fn apply_score(
         },
     )?;
     state::save_bindings(db, session, u64::try_from(now_ms).unwrap_or(0))?;
-    verdict::scored(db, commit, decision)?;
+    verdict::scored(db, commit, decision, now_ms)?;
     event(db, &commit.session, "turn_committed", now_ms)
 }
 

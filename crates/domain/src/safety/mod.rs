@@ -16,5 +16,5 @@ pub use path_walk::{
 pub use skill_doc::{
     MAX_DESCRIPTION_CHARS, MAX_INDEXED_BODY_BYTES, ParsedFrontmatter, SkillDiagnostic,
     SkillFrontmatter, SkillIssueCode, SkillIssueSeverity, SkillValidationReport, YamlValue,
-    parse_and_validate_skill_md, validate_parsed_frontmatter,
+    frontmatter_text, parse_and_validate_skill_md, validate_parsed_frontmatter,
 };
