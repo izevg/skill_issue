@@ -1,0 +1,42 @@
+{
+  "name": "skill-issue",
+  "displayName": "skill-issue",
+  "description": "Session skills, routing, token usage, and hook readiness for skill-issue.",
+  "publisher": "izevg",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other"],
+  "icon": "icon.svg",
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": false
+  },
+  "extensionKind": ["workspace"],
+  "activationEvents": ["onStartupFinished", "onView:skill-issue.dashboard"],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "skill-issue", "title": "skill-issue", "icon": "icon.svg" }]
+    },
+    "views": {
+      "skill-issue": [{ "id": "skill-issue.dashboard", "name": "Dashboard", "type": "webview", "icon": "icon.svg" }]
+    },
+    "commands": [
+      { "command": "skill-issue.openDashboard", "title": "skill-issue: Open Dashboard" },
+      { "command": "skill-issue.doctor", "title": "skill-issue: Run Doctor" },
+      { "command": "skill-issue.refresh", "title": "skill-issue: Refresh Dashboard" }
+    ],
+    "configuration": {
+      "title": "skill-issue",
+      "properties": {
+        "skill-issue.binary": {
+          "type": "string",
+          "scope": "machine",
+          "default": "skill-issue",
+          "description": "Path to the skill-issue executable on the extension host."
+        }
+      }
+    }
+  }
+}

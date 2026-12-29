@@ -1,4 +1,9 @@
+mod orca;
+mod vscode;
 mod wire;
+
+pub use orca::ORCA_PLUGIN_FILES;
+pub use vscode::VSCODE_EXTENSION_FILES;
 
 pub const OPENCODE_PLUGIN: &str = include_str!("opencode/plugin.ts");
 pub const HERMES_PLUGIN: &str = include_str!("hermes/plugin.py");
