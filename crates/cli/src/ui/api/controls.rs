@@ -98,12 +98,28 @@ pub(super) fn submit(server: &Server, request: &Request) -> Result<Response, Fai
         .header("idempotency-key")
         .filter(|key| valid_key(key))
         .ok_or_else(|| Failure::usage("A valid Idempotency-Key is required"))?;
+    reject_unconfirmed_apply(&server.runtime, &action)?;
     let response = server.runtime.store.apply_ui_control(&ControlRequest {
         principal: PRINCIPAL,
         key,
         action,
     })?;
     Ok(Response::json(response.status, response.body))
+}
+
+fn reject_unconfirmed_apply(runtime: &Runtime, action: &ControlAction) -> Result<(), Failure> {
+    if let ControlAction::Queue {
+        job:
+            job @ OperationKind::RepairApply {
+                confirm_maintenance: false,
+                ..
+            },
+        ..
+    } = action
+    {
+        execute(runtime, job.clone())?;
+    }
+    Ok(())
 }
 
 fn valid_key(key: &str) -> bool {

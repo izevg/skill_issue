@@ -1,5 +1,6 @@
 //! Cross-crate composition integration tests (`B11`, `P1`-`P10`, `R02`-`R24`).
 
+mod controls;
 mod hardening;
 mod probes_concurrency;
 mod probes_core;

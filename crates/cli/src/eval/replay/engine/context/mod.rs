@@ -1,7 +1,9 @@
+mod cache;
+
 use std::{collections::BTreeSet, fs, path::Path};
 
+use cache::{ArtifactKind, Entry, ReplayCache};
 use serde_json::{Value, json};
-use skill_issue_adapters::replay::{ArtifactKind, ReplayCache};
 
 use crate::output::Failure;
 
@@ -122,7 +124,7 @@ impl ContextReplay {
         scope: &str,
         seq: u64,
         path: &Path,
-    ) -> Result<(String, skill_issue_adapters::replay::Entry), Failure> {
+    ) -> Result<(String, Entry), Failure> {
         let text = fs::read_to_string(path)?;
         self.markers.extend(
             text.split(|ch: char| !(ch.is_ascii_uppercase() || ch == '_' || ch.is_ascii_digit()))

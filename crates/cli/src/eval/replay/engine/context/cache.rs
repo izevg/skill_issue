@@ -7,7 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use skill_issue_application::ApplicationError;
 
-use crate::digest::sha256_hex;
+use crate::eval::fixtures::hash;
 
 /// Metadata-only fixture cache. Generation advances only when the observed bytes change.
 pub struct ReplayCache {
@@ -53,7 +53,7 @@ impl ReplayCache {
         path: &Path,
     ) -> Result<Entry, ApplicationError> {
         let bytes = fs::read(path).map_err(io)?;
-        let digest = sha256_hex(&bytes);
+        let digest = hash(&bytes);
         let index = (kind, key.to_owned());
         let previous = self.entries.get(&index);
         if let Some(previous) = previous
@@ -86,7 +86,8 @@ impl ReplayCache {
     }
 
     fn path(&self, kind: ArtifactKind, key: &str) -> PathBuf {
-        let digest = sha256_hex(key.as_bytes());
+        let digest = hash(key.as_bytes());
+        let digest = digest.trim_start_matches("sha256:");
         self.directory
             .join(format!("{}-{digest}.json", kind.label()))
     }

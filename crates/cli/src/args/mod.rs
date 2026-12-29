@@ -25,10 +25,7 @@ pub(crate) enum Command {
         #[arg(value_parser = harness)]
         harness: HarnessId,
     },
-    Mcp {
-        #[arg(long)]
-        json: bool,
-    },
+    Mcp,
     Index {
         #[command(subcommand)]
         action: Index,

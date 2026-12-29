@@ -95,6 +95,12 @@ pub struct DoctorReport {
     pub posts_sent: u32,
 }
 
+/// A diagnostic report and any command failure produced by its single probe.
+pub struct DoctorDiagnostic {
+    pub report: DoctorReport,
+    pub failure: Option<ApplicationError>,
+}
+
 struct ProbeCtx<'a> {
     endpoint: &'a SystemOneEndpointConfig,
     breaker_params: BreakerParams,
@@ -265,9 +271,10 @@ fn run_single_probe(
     endpoint: &SystemOneEndpointConfig,
     cfg: &GlobalConfig,
     req: &DoctorRequest,
-) -> Result<(ProbeStatus, u32), ApplicationError> {
+    posts_sent: &mut u32,
+) -> Result<ProbeStatus, ApplicationError> {
     if !cfg.scorer_enabled {
-        return Ok((ProbeStatus::SkippedDisabled, 0));
+        return Ok(ProbeStatus::SkippedDisabled);
     }
     let ep_key = endpoint.canonical_identity();
     let privacy = deps.config.load_endpoint_privacy(ep_key)?;
@@ -285,9 +292,9 @@ fn run_single_probe(
         req.strict,
     )? {
         Ok(f) => f,
-        Err(status) => return Ok((status, 0)),
+        Err(status) => return Ok(status),
     };
-    let result = dispatch_probe(deps, endpoint, cfg, req, &mut claim);
+    let result = dispatch_probe(deps, endpoint, cfg, req, &mut claim, posts_sent);
     if claim.fence.owner.is_some() && !claim.settled {
         deps.store
             .finalize_breaker_outcome(&BreakerFinalizeRequest {
@@ -310,7 +317,8 @@ fn dispatch_probe(
     cfg: &GlobalConfig,
     req: &DoctorRequest,
     claim: &mut OpenClaim,
-) -> Result<(ProbeStatus, u32), ApplicationError> {
+    posts_sent: &mut u32,
+) -> Result<ProbeStatus, ApplicationError> {
     let ep_key = endpoint.canonical_identity();
     let privacy = deps.config.load_endpoint_privacy(ep_key)?;
     if !privacy.allow_doctor_probe || deps.config.load_endpoint_config()? != *endpoint {
@@ -320,7 +328,7 @@ fn dispatch_probe(
     }
     let permit = match admit_probe_post(deps, ep_key, cfg, req, claim)? {
         Ok(permit) => permit,
-        Err(status) => return Ok((status, 0)),
+        Err(status) => return Ok(status),
     };
     let mode = req.probe_mode.unwrap_or(ProbeMode::Noul);
     let wire = deps.scorer.probe_endpoint(&DoctorProbeRequest {
@@ -331,7 +339,8 @@ fn dispatch_probe(
         fence: claim.fence.clone(),
         allow_auth: privacy.allow_auth,
     });
-    let status = finish_probe_wire(
+    *posts_sent = u32::from(!matches!(wire, ScorerWireOutcome::TransportPolicyDenied(_)));
+    finish_probe_wire(
         deps,
         &ProbeCtx {
             endpoint,
@@ -343,8 +352,7 @@ fn dispatch_probe(
         },
         wire,
         claim,
-    )?;
-    Ok((status, 1))
+    )
 }
 
 fn verify_auth_origin(deps: &DoctorDeps<'_>, endpoint_key: &str) -> Result<(), ApplicationError> {
@@ -364,7 +372,8 @@ fn dispatch_doctor_probe(
     cfg: &GlobalConfig,
     req: &DoctorRequest,
     wal_and_fts_ok: bool,
-) -> Result<(ProbeStatus, u32), ApplicationError> {
+    posts_sent: &mut u32,
+) -> Result<ProbeStatus, ApplicationError> {
     let should_probe = req.probe_scorer || req.strict || req.probe_mode.is_some();
     if !wal_and_fts_ok {
         if req.strict && should_probe {
@@ -372,16 +381,16 @@ fn dispatch_doctor_probe(
                 "local WAL/FTS store unhealthy; probe aborted".into(),
             ));
         }
-        return Ok((ProbeStatus::SkippedUnhealthyStore, 0));
+        return Ok(ProbeStatus::SkippedUnhealthyStore);
     }
     if !cfg.scorer_enabled {
-        return Ok((ProbeStatus::SkippedDisabled, 0));
+        return Ok(ProbeStatus::SkippedDisabled);
     }
     if should_probe {
-        run_single_probe(deps, endpoint, cfg, req)
+        run_single_probe(deps, endpoint, cfg, req, posts_sent)
     } else {
         verify_auth_origin(deps, endpoint.canonical_identity())?;
-        Ok((ProbeStatus::NotRun, 0))
+        Ok(ProbeStatus::NotRun)
     }
 }
 
@@ -390,12 +399,38 @@ pub fn run_doctor(
     deps: &DoctorDeps<'_>,
     req: &DoctorRequest,
 ) -> Result<DoctorReport, ApplicationError> {
+    let diagnostic = run_doctor_diagnostic(deps, req)?;
+    diagnostic.failure.map_or(Ok(diagnostic.report), Err)
+}
+
+/// Keeps the diagnostic fields available when strict mode rejects a probe.
+pub fn run_doctor_diagnostic(
+    deps: &DoctorDeps<'_>,
+    req: &DoctorRequest,
+) -> Result<DoctorDiagnostic, ApplicationError> {
     let (_, endpoint) = validate_startup_config(deps.config)?;
     let cfg = load_scoped_config(deps.config, &req.project_root)?;
     let health = deps.store.health_check()?;
-    let (probe_status, posts_sent) =
-        dispatch_doctor_probe(deps, &endpoint, &cfg, req, health.wal_and_fts_ok)?;
-    Ok(DoctorReport {
+    let mut posts_sent = 0;
+    let probe = dispatch_doctor_probe(
+        deps,
+        &endpoint,
+        &cfg,
+        req,
+        health.wal_and_fts_ok,
+        &mut posts_sent,
+    );
+    let (probe_status, failure) = match probe {
+        Ok(status) => (status, None),
+        Err(error) => (
+            ProbeStatus::Degraded {
+                reason: "probe_failed",
+                detail: error.to_string(),
+            },
+            Some(error),
+        ),
+    };
+    let report = DoctorReport {
         config_path: cfg.config_path,
         model_pin: endpoint.model_pin().to_string(),
         request_url: endpoint.request_url(),
@@ -405,5 +440,6 @@ pub fn run_doctor(
         issue_count: health.issue_count,
         probe_status,
         posts_sent,
-    })
+    };
+    Ok(DoctorDiagnostic { report, failure })
 }

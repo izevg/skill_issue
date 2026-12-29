@@ -148,6 +148,23 @@ pub(super) fn eligible(
     )
 }
 
+pub(super) fn records_with_issues(
+    db: &Connection,
+    project: &str,
+) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+    rows(
+        db,
+        "SELECT s.*, r.priority, r.project_key FROM skills s JOIN skill_roots r USING (scope_root_id)
+         WHERE (r.scope_kind = 'global' OR r.project_key = ?1
+                OR (r.scope_kind = 'extra' AND r.project_key IS NULL))
+         AND EXISTS (SELECT 1 FROM skill_issues i
+                     WHERE i.scope_root_id = s.scope_root_id AND i.path = s.rel_path)
+         ORDER BY s.scope_root_id, s.rel_path",
+        [project],
+        read_record,
+    )
+}
+
 pub(super) fn record(
     db: &Connection,
     project: &str,
@@ -337,29 +354,42 @@ pub(in crate::sqlite_store) enum IssueCode {
 #[derive(Serialize, Deserialize)]
 pub(in crate::sqlite_store) struct IssueValue(#[serde(with = "IssueCode")] pub SkillIssueCode);
 
+type IssueRow = (
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
+fn read_issue_row(row: &Row<'_>) -> rusqlite::Result<IssueRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        row.get(6)?,
+    ))
+}
+
 pub(super) fn issues(
     db: &Connection,
     root: Option<&str>,
 ) -> Result<Vec<SkillIssueRecord>, ApplicationError> {
     rows(
         db,
-        "SELECT path, skill_id, severity, code, message, pre_image_sha256 FROM skill_issues
+        "SELECT path, skill_id, severity, code, message, pre_image_sha256, scope_root_id FROM skill_issues
         WHERE (?1 IS NULL OR scope_root_id = ?1) ORDER BY scope_root_id, path, id",
         [root],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        },
+        read_issue_row,
     )?
     .into_iter()
     .map(
-        |(path, skill_id, severity, code, message, pre_image_sha256)| {
+        |(path, skill_id, severity, code, message, pre_image_sha256, scope_root_id)| {
             let severity = if severity == "error" {
                 SkillIssueSeverity::Error
             } else {
@@ -367,6 +397,7 @@ pub(super) fn issues(
             };
             let code = decode::<IssueValue>(&format!("\"{code}\""))?.0;
             Ok(SkillIssueRecord {
+                scope_root_id,
                 path,
                 skill_id,
                 severity,

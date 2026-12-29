@@ -150,7 +150,7 @@ impl From<Value> for ResultOutput {
 fn supports_json(command: &str, action: &str) -> bool {
     matches!(
         (command, action),
-        ("setup" | "uninstall" | "doctor" | "mcp", _)
+        ("setup" | "uninstall" | "doctor", _)
             | ("index", "refresh" | "status")
             | ("skills", "lookup" | "load" | "resource" | "validate")
             | ("session", "status")
@@ -163,7 +163,6 @@ impl Carrier {
         let command = args.next().unwrap_or_default();
         let action = args.clone().next().unwrap_or_default();
         match command {
-            "hook" => Self::Hook,
             "mcp" => Self::StderrJson,
             _ => flagged_carrier(command, action, args),
         }

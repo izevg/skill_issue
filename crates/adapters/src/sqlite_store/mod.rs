@@ -25,10 +25,13 @@ use skill_issue_domain::{
 };
 
 use crate::clock::SystemClock;
+pub use control::SessionSkillSettings;
 pub use control::{
     ControlAction, ControlRequest, ControlResponse, OperationJob, OperationKind, SkillToggle,
 };
-pub use feed::{FeedReplay, StateEvent, UiDashboard, UiSnapshot};
+pub use feed::{
+    FeedReplay, StateEvent, UiBindingMetadata, UiDashboard, UiSkillMetadata, UiSnapshot,
+};
 pub use replay::{ReplayLoadWriter, WalReplay};
 pub use session::pk as session_primary_key;
 

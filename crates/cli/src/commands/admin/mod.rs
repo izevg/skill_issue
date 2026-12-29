@@ -1,63 +1,22 @@
+mod doctor;
+
 use std::{fs, io, path::Path};
 
 use serde_json::{Value, json};
-use skill_issue_application::{
-    admin::{DoctorRequest, ProbeStatus, run_doctor},
-    library::index_library,
-    ports::{ProbeMode, StateStorePort},
+use skill_issue_adapters::sqlite_store::{
+    SessionSkillSettings, UiSkillMetadata, UiSnapshot, session_primary_key,
 };
+use skill_issue_application::{library::index_library, ports::StateStorePort};
 use skill_issue_domain::session::{BindingStatus, HostIdentity, SessionState};
 
 use crate::{
-    VERSION,
-    args::{Cache, Doctor, Index, Primitive, Session},
+    args::{Cache, Index, Session},
     output::{Failure, ResultOutput},
-    runtime::{Local, Runtime, build_target, id},
+    runtime::{Local, Runtime},
 };
 
-pub(super) fn doctor_command(args: Doctor) -> Result<ResultOutput, Failure> {
-    let runtime = Runtime::open(Local::gated()?)?;
-    doctor(&runtime, args).map(ResultOutput::from)
-}
-
-pub(crate) fn doctor(runtime: &Runtime, args: Doctor) -> Result<Value, Failure> {
-    let mode = args.probe_mode.map(|mode| match mode {
-        Primitive::Noul => ProbeMode::Noul,
-        Primitive::Choice => ProbeMode::Choice,
-    });
-    let request = DoctorRequest {
-        project_root: runtime.project().into(),
-        operation_id: format!("doctor:{}", id()?),
-        strict: args.strict,
-        probe_scorer: args.probe_scorer,
-        probe_mode: mode,
-    };
-    let result = run_doctor(&runtime.doctor(), &request)?;
-    Ok(json!({
-        "schema_version": "1", "version": VERSION, "target": build_target(),
-        "config_path": result.config_path, "model_pin": result.model_pin,
-        "store_healthy": result.store_healthy, "indexed_skills": result.indexed_skills,
-        "issue_count": result.issue_count, "posts_sent": result.posts_sent,
-        "probe": probe_json(result.probe_status),
-    }))
-}
-
-fn probe_json(status: ProbeStatus) -> Value {
-    match status {
-        ProbeStatus::NotRun => json!({"status":"not_run"}),
-        ProbeStatus::SkippedUnhealthyStore => {
-            json!({"status":"skipped","reason":"store_unhealthy"})
-        }
-        ProbeStatus::SkippedDisabled => json!({"status":"skipped","reason":"scorer_disabled"}),
-        ProbeStatus::Ok(mode) => json!({
-            "status":"ok", "mode": match mode { ProbeMode::Noul => "noul", ProbeMode::Choice => "choice" },
-        }),
-        ProbeStatus::NoulUnsupported { status } => {
-            json!({"status":"degraded","reason":"noul_unsupported","http_status":status})
-        }
-        ProbeStatus::Degraded { reason, .. } => json!({"status":"degraded","reason":reason}),
-    }
-}
+pub(crate) use doctor::doctor;
+pub(super) use doctor::doctor_command;
 
 pub(super) fn index(action: Index) -> Result<ResultOutput, Failure> {
     let runtime = Runtime::open(Local::discover()?)?;
@@ -142,7 +101,7 @@ pub(super) fn session(action: Session) -> Result<ResultOutput, Failure> {
                 .sessions
                 .iter()
                 .filter(|state| matches_selector(state, &binding))
-                .map(session_status)
+                .map(|state| session_status(state, &snapshot))
                 .collect();
             Ok(json!({"schema_version":"1","sessions":rows}).into())
         }
@@ -160,11 +119,17 @@ fn matches_selector(state: &SessionState, selector: &crate::args::Binding) -> bo
             .is_none_or(|id| session.key.host == HostIdentity::Root(id.clone()))
 }
 
-pub(crate) fn session_status(state: &SessionState) -> Value {
+pub(crate) fn session_status(state: &SessionState, snapshot: &UiSnapshot) -> Value {
     let session = state.session_ref();
-    let session_pk = skill_issue_adapters::sqlite_store::session_primary_key(&session.key);
+    let session_pk = session_primary_key(&session.key);
     let (host, child) = host_tuple(state);
-    let bindings: Vec<_> = state.bindings.values().map(binding_status).collect();
+    let settings = snapshot.skill_settings.get(&session_pk);
+    let metadata = snapshot.skill_metadata.get(&session_pk);
+    let bindings: Vec<_> = state
+        .bindings
+        .values()
+        .map(|binding| binding_status(binding, settings, metadata))
+        .collect();
     json!({
         "session_pk":session_pk,"harness_id":session.key.harness.canonical_id(),
         "host_session_id":host,"child_id_opt":child,"project_key":session.scope.project_root,
@@ -201,13 +166,26 @@ fn framed_child(value: &str) -> Option<(&str, &str)> {
     (!host.is_empty() && !child.is_empty()).then_some((host, child))
 }
 
-fn binding_status(binding: &skill_issue_domain::session::BindingRecord) -> Value {
+fn binding_status(
+    binding: &skill_issue_domain::session::BindingRecord,
+    settings: Option<&SessionSkillSettings>,
+    metadata: Option<&UiSkillMetadata>,
+) -> Value {
+    let slot = binding.key.slot_id();
+    let projected = metadata.and_then(|metadata| metadata.get(&slot));
     json!({
         "scope_root_id":binding.key.scope_root_id,"skill_id":binding.key.skill_id,
         "delivery_state":binding_label(&binding.status),
         "delivered_via":binding.delivered_via.map(|value| format!("{value:?}").to_ascii_lowercase()),
         "content_fingerprint":binding.key.version_hash,
+        "last_probability_bps":binding.score.map(|score| score.score_bps),
         "ema_probability_bps":binding.score.map(|score| score.ema_bps),
+        "last_tier":binding.score.map(|score| tier_name(score.tier)),
+        "last_reason":projected.and_then(|value| value.last_reason.as_deref()),
+        "recommended_count":binding.rec_count,
+        "updated_at_ms":projected.map(|value| value.updated_at_ms),
+        "pinned":settings.is_some_and(|settings| settings.pinned.contains(&slot)),
+        "muted":settings.is_some_and(|settings| settings.muted.contains(&slot)),
     })
 }
 
@@ -220,5 +198,14 @@ fn binding_label(status: &BindingStatus) -> &'static str {
         BindingStatus::Delivered => "delivered",
         BindingStatus::LoadUnknown => "unknown",
         BindingStatus::Deactivated => "stale",
+    }
+}
+
+fn tier_name(tier: skill_issue_domain::activation::Tier) -> &'static str {
+    use skill_issue_domain::activation::Tier;
+    match tier {
+        Tier::None => "none",
+        Tier::Optional => "optional",
+        Tier::Required => "required",
     }
 }

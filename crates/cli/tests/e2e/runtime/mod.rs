@@ -1,3 +1,6 @@
+mod guards;
+mod maintenance;
+
 use std::fs;
 
 use serde_json::{Value, json};
@@ -259,9 +262,7 @@ fn mcp_startup_errors_use_stderr_before_the_first_frame() -> TestResult {
     // Arrange
     let sandbox = Sandbox::new()?;
     let mut command = sandbox.command();
-    command
-        .env_remove("SYSTEMONE_MODEL_URL")
-        .args(["mcp", "--json"]);
+    command.env_remove("SYSTEMONE_MODEL_URL").arg("mcp");
 
     // Act
     let output = run_input(command, b"")?;

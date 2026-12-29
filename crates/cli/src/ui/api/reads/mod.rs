@@ -1,13 +1,12 @@
+mod catalog;
+
 use serde_json::{Value, json};
-use skill_issue_application::{
-    ApplicationError,
-    ports::{ConfigPort, IndexedSkillRecord, StateStorePort},
-};
+use skill_issue_application::ports::{ConfigPort, StateStorePort};
 use skill_issue_domain::breaker::BreakerMode;
 
 use crate::{
     args::{Doctor, Window},
-    commands::{doctor, index_status, issue_json, load, session_status},
+    commands::{doctor, index_status, load, session_status},
     output::Failure,
     runtime::Runtime,
 };
@@ -28,7 +27,7 @@ pub(super) fn read(server: &Server, request: &Request) -> Result<Response, Failu
         "/api/v1/snapshot" => {
             snapshot(runtime, request.query.get("session_pk").map(String::as_str))
         }
-        "/api/v1/skills" => catalog(runtime, request),
+        "/api/v1/skills" => catalog::read(runtime, request),
         "/api/v1/doctor" => doctor(runtime, Doctor::default()),
         "/api/v1/metrics/summary" => metrics(runtime, request),
         _ => return targeted(runtime, &request.path),
@@ -100,7 +99,11 @@ fn health(runtime: &Runtime) -> Result<Value, Failure> {
 fn snapshot(runtime: &Runtime, pk: Option<&str>) -> Result<Value, Failure> {
     let dashboard = runtime.store.read_ui_dashboard(runtime.project(), pk)?;
     let snapshot = dashboard.snapshot;
-    let sessions: Vec<_> = snapshot.sessions.iter().map(session_status).collect();
+    let sessions: Vec<_> = snapshot
+        .sessions
+        .iter()
+        .map(|state| session_status(state, &snapshot))
+        .collect();
     let catalog: Vec<_> = dashboard.records.iter().map(|record| json!({
         "scope_root_id":record.key.scope_root_id,"skill_id":record.key.skill_id,"name":record.name,
         "description":record.description,"content_fingerprint":record.key.version_hash,
@@ -117,7 +120,7 @@ fn snapshot(runtime: &Runtime, pk: Option<&str>) -> Result<Value, Failure> {
 
 fn sessions(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {
     let snapshot = runtime.store.read_ui_snapshot()?;
-    let mut states = snapshot.sessions;
+    let mut states: Vec<_> = snapshot.sessions.iter().collect();
     states.sort_by_key(|state| std::cmp::Reverse(state.last_activity_ms));
     let project = request.query.get("project_key");
     let limit = bounded(request, "limit", 50, 250)?;
@@ -125,7 +128,7 @@ fn sessions(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {
         .iter()
         .filter(|state| project.is_none_or(|key| state.session_ref().scope.project_root == *key))
         .take(limit)
-        .map(session_status)
+        .map(|state| session_status(state, &snapshot))
         .collect();
     Ok(json!({"sessions":sessions,"snapshot_event_seq":snapshot.snapshot_event_seq}))
 }
@@ -139,61 +142,6 @@ fn bounded(request: &Request, key: &str, default: usize, max: usize) -> Result<u
             .then_some(number)
             .ok_or_else(error)
     })
-}
-
-fn catalog(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {
-    let project = request
-        .query
-        .get("project_key")
-        .map_or(runtime.project(), String::as_str);
-    let records = match request
-        .query
-        .get("q")
-        .filter(|value| !value.trim().is_empty())
-    {
-        Some(query) => runtime
-            .store
-            .query_lexical_candidates(project, query)?
-            .into_iter()
-            .map(|hit| hit.record)
-            .collect(),
-        None => runtime.store.list_eligible_skills(project)?,
-    };
-    let issues_only = request
-        .query
-        .get("issues_only")
-        .map(|value| value.parse::<bool>())
-        .transpose()
-        .map_err(|_| Failure::usage("Invalid issues_only parameter"))?
-        .unwrap_or_default();
-    let skills: Vec<_> = records
-        .iter()
-        .map(|record| skill(runtime, record))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|record| {
-            !issues_only
-                || record["validation_issues"]
-                    .as_array()
-                    .is_some_and(|issues| !issues.is_empty())
-        })
-        .collect();
-    Ok(json!({"skills":skills}))
-}
-
-fn skill(runtime: &Runtime, record: &IndexedSkillRecord) -> Result<Value, ApplicationError> {
-    let issues: Vec<_> = runtime
-        .store
-        .list_skill_issues(Some(&record.key.scope_root_id))?
-        .iter()
-        .filter(|issue| issue.path == record.rel_path)
-        .map(issue_json)
-        .collect();
-    Ok(json!({
-        "scope_root_id":record.key.scope_root_id,"skill_id":record.key.skill_id,"name":record.name,
-        "description":record.description,"version":record.version,"token_estimate":record.token_estimate,
-        "keywords":record.keywords,"resource_count":record.resource_count,"validation_issues":issues,
-    }))
 }
 
 fn metrics(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {

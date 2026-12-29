@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ use skill_issue_application::{
 use skill_issue_domain::session::SessionRef;
 
 use super::{
-    super::{catalog, decode, encode, feed, session, sql_error},
+    super::{catalog, decode, encode, feed, rows, session, sql_error},
     ControlResponse,
 };
 
@@ -36,16 +36,44 @@ impl SkillToggle {
     }
 }
 
-struct Settings {
-    pinned: Slots,
-    muted: Slots,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSkillSettings {
+    pub pinned: Slots,
+    pub muted: Slots,
+}
+
+pub(in crate::sqlite_store) fn all_session_settings(
+    db: &Connection,
+) -> Result<BTreeMap<String, SessionSkillSettings>, ApplicationError> {
+    rows(
+        db,
+        "SELECT session_pk, pinned_skills_json, muted_skills_json FROM sessions",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?
+    .into_iter()
+    .map(|(key, pinned, muted)| Ok((key, decode_settings(&pinned, &muted)?)))
+    .collect()
+}
+
+fn decode_settings(pinned: &str, muted: &str) -> Result<SessionSkillSettings, ApplicationError> {
+    Ok(SessionSkillSettings {
+        pinned: decode(pinned)?,
+        muted: decode(muted)?,
+    })
 }
 
 fn settings(
     db: &Connection,
     pk: &str,
     generation: u64,
-) -> Result<Option<Settings>, ApplicationError> {
+) -> Result<Option<SessionSkillSettings>, ApplicationError> {
     let value = db
         .query_row(
             "SELECT pinned_skills_json, muted_skills_json FROM sessions
@@ -56,12 +84,7 @@ fn settings(
         .optional()
         .map_err(sql_error)?;
     value
-        .map(|(pinned, muted)| {
-            Ok(Settings {
-                pinned: decode(&pinned)?,
-                muted: decode(&muted)?,
-            })
-        })
+        .map(|(pinned, muted)| decode_settings(&pinned, &muted))
         .transpose()
 }
 

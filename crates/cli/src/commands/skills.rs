@@ -105,6 +105,7 @@ fn lookup(
 }
 
 pub(crate) fn load(runtime: &Runtime, skill_id: &str, window: Window) -> Result<Value, Failure> {
+    window.validate(262_144)?;
     let root = runtime.root_for(skill_id)?;
     let output = stage_skill_load(
         &runtime.load(),
@@ -134,7 +135,7 @@ fn load_window<'a>(content: &'a str, window: &Window) -> Result<(&'a str, Option
     const MAX_BYTES: usize = 262_144;
     let start = window.offset_bytes;
     let max = window.max_bytes.map_or(MAX_BYTES, |max| max as usize);
-    if !content.is_char_boundary(start) || max > MAX_BYTES {
+    if !content.is_char_boundary(start) {
         return Err(Failure::usage("Invalid load window"));
     }
     let end = content.floor_char_boundary(start.saturating_add(max).min(content.len()));
@@ -148,6 +149,7 @@ fn resource(
     section: Option<String>,
     window: Window,
 ) -> Result<Value, Failure> {
+    window.validate(131_072)?;
     if path.is_none() && section.is_none() {
         return Err(Failure::usage("Specify --path or --section"));
     }
@@ -186,7 +188,8 @@ fn validate(runtime: &Runtime) -> Result<Value, Failure> {
 
 pub(crate) fn issue_json(issue: &skill_issue_application::ports::SkillIssueRecord) -> Value {
     json!({
-        "path":issue.path,"skill_id":issue.skill_id,"severity":format!("{:?}",issue.severity).to_ascii_lowercase(),
+        "scope_root_id":issue.scope_root_id,"path":issue.path,"skill_id":issue.skill_id,
+        "severity":format!("{:?}",issue.severity).to_ascii_lowercase(),
         "code":format!("{:?}",issue.code),"message":issue.message,"pre_image_sha256":issue.pre_image_sha256,
     })
 }
@@ -221,14 +224,46 @@ pub(crate) fn repair(runtime: &Runtime, args: Repair) -> Result<Value, Failure> 
             dir_slug: file.dir_slug,
             plan_id: args.plan_id.map(Into::into),
             expected_sha256: args.expect_sha256,
-            mode: if args.apply {
+            mode: if args.apply && args.confirm_maintenance {
                 RepairMode::Apply
             } else {
                 RepairMode::DryRun
             },
         },
     )?;
+    if args.apply && !args.confirm_maintenance {
+        return Err(unconfirmed_repair(&result));
+    }
     repair_report(runtime, result)
+}
+
+fn unconfirmed_repair(result: &RepairOutcome) -> Failure {
+    let RepairOutcome::Planned {
+        plan_id,
+        pre_image_sha256,
+        post_image_sha256,
+        ..
+    } = result
+    else {
+        return Failure::new(
+            6,
+            "GUARDED_WRITE_REQUIRED",
+            "Confirm maintenance before applying a repair",
+        );
+    };
+    let mut failure = Failure::new(
+        6,
+        "GUARDED_WRITE_REQUIRED",
+        &format!(
+            "Confirm maintenance before applying repair plan {} (pre-image {pre_image_sha256}, post-image {post_image_sha256})",
+            plan_id.as_str(),
+        ),
+    );
+    failure.envelope["error"]["details"] = json!({
+        "plan_id":plan_id.as_str(), "pre_image_sha256":pre_image_sha256,
+        "post_image_sha256":post_image_sha256,
+    });
+    failure
 }
 
 fn rollback(runtime: &Runtime, args: &Repair, target: &SkillFileTarget) -> Result<Value, Failure> {
@@ -254,7 +289,10 @@ fn rollback(runtime: &Runtime, args: &Repair, target: &SkillFileTarget) -> Resul
     let mut failure = Failure::new(
         6,
         "GUARDED_WRITE_REQUIRED",
-        "Confirm the selected backup before restoring",
+        &format!(
+            "Confirm backup {} to restore post-image {}",
+            restored.backup_id, restored.post_image_sha256
+        ),
     );
     failure.envelope["error"]["details"] = json!({
         "backup_id":restored.backup_id,"pre_image_sha256":restored.pre_image_sha256,

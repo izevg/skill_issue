@@ -95,17 +95,27 @@ pub(crate) fn run_input(mut command: Command, input: &[u8]) -> TestResult<Output
 }
 
 pub(crate) fn loopback_probe() -> TestResult<(String, thread::JoinHandle<io::Result<String>>)> {
+    loopback_response(
+        "200 OK",
+        br#"{"answers":{"s0":{"type":"noul","noul":0.8}}}"#,
+    )
+}
+
+pub(crate) fn loopback_response(
+    status: &'static str,
+    body: &'static [u8],
+) -> TestResult<(String, thread::JoinHandle<io::Result<String>>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let url = format!("http://{}", listener.local_addr()?);
     let server = thread::spawn(move || {
         let (socket, _) = listener.accept()?;
         socket.set_read_timeout(Some(Duration::from_secs(4)))?;
-        answer_probe(socket)
+        answer_probe(socket, status, body)
     });
     Ok((url, server))
 }
 
-fn answer_probe(mut socket: TcpStream) -> io::Result<String> {
+fn answer_probe(mut socket: TcpStream, status: &str, reply: &[u8]) -> io::Result<String> {
     let mut reader = BufReader::new(&mut socket);
     let mut request = String::new();
     reader.read_line(&mut request)?;
@@ -122,10 +132,9 @@ fn answer_probe(mut socket: TcpStream) -> io::Result<String> {
     let size = length.1.trim().parse().map_err(io::Error::other)?;
     let mut body = vec![0; size];
     reader.read_exact(&mut body)?;
-    let reply = br#"{"answers":{"s0":{"type":"noul","noul":0.8}}}"#;
     write!(
         socket,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         reply.len()
     )?;
     socket.write_all(reply)?;

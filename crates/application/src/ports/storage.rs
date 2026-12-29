@@ -109,6 +109,8 @@ pub struct LoadedSkillContent {
 /// Persisted validation diagnostic row for `skill_issues`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillIssueRecord {
+    /// Root containing the inspected file.
+    pub scope_root_id: String,
     /// Skill directory relative path.
     pub path: String,
     /// Resolved skill ID if valid.

@@ -1,3 +1,5 @@
+mod live_eval;
+
 use std::{fs, path::Path, process::Output};
 
 use serde_json::{Value, json};

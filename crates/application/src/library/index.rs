@@ -97,6 +97,7 @@ fn record_from_raw(
 
 fn dup_issue(loser: &IndexedSkillRecord, winner: &IndexedSkillRecord) -> SkillIssueRecord {
     SkillIssueRecord {
+        scope_root_id: loser.key.scope_root_id.clone(),
         path: loser.rel_path.clone(),
         skill_id: Some(loser.key.skill_id.clone()),
         severity: SkillIssueSeverity::Warning,
@@ -128,6 +129,7 @@ fn scan_one_root(
         let root_issues = issues_map.entry(root.scope_root_id.clone()).or_default();
         for diag in &report.diagnostics {
             root_issues.push(SkillIssueRecord {
+                scope_root_id: root.scope_root_id.clone(),
                 path: raw.rel_path.clone(),
                 skill_id: Some(report.resolved_id.clone()),
                 severity: diag.severity,

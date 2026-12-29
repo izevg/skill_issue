@@ -10,8 +10,8 @@ use super::{SqliteStore, decode, encode, sql_error};
 use crate::digest::sha256_hex;
 
 pub use operations::{OperationJob, OperationKind};
-pub use session_controls::SkillToggle;
-pub(super) use session_controls::session_skills;
+pub use session_controls::{SessionSkillSettings, SkillToggle};
+pub(super) use session_controls::{all_session_settings, session_skills};
 
 const RECEIPT_MS: u64 = 86_400_000;
 

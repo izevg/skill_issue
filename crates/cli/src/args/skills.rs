@@ -15,17 +15,45 @@ pub(crate) struct Binding {
 pub(crate) struct Window {
     #[arg(long, default_value_t)]
     pub offset_bytes: usize,
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1024..=262_144))]
     pub max_bytes: Option<u32>,
     #[arg(long)]
     pub expected_fingerprint: Option<String>,
+}
+
+impl Window {
+    pub fn validate(&self, cap: u32) -> Result<(), crate::output::Failure> {
+        if self
+            .max_bytes
+            .is_some_and(|bytes| !(1024..=cap).contains(&bytes))
+            || self
+                .expected_fingerprint
+                .as_deref()
+                .is_some_and(|digest| !valid_fingerprint(digest))
+            || (self.offset_bytes > 0 && self.expected_fingerprint.is_none())
+        {
+            return Err(crate::output::Failure::usage(
+                "Invalid content window or fingerprint",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn valid_fingerprint(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 #[derive(Subcommand)]
 pub(crate) enum Skills {
     Lookup {
         query: String,
-        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=25))]
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=25))]
         limit: u32,
         #[arg(long)]
         offline: bool,
@@ -47,7 +75,7 @@ pub(crate) enum Skills {
     },
     Resource {
         skill_id: String,
-        #[arg(long, conflicts_with = "section")]
+        #[arg(long)]
         path: Option<String>,
         #[arg(long)]
         section: Option<String>,

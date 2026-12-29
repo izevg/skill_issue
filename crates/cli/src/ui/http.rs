@@ -77,11 +77,11 @@ impl Request {
     }
 
     pub fn json<T: DeserializeOwned>(&self) -> Result<T, Failure> {
-        if self
+        let json = self
             .header("content-type")
             .and_then(|value| value.split(';').next())
-            != Some("application/json")
-        {
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+        if !json {
             return Err(Failure::usage("Request requires application/json"));
         }
         serde_json::from_slice(&self.body).map_err(|_| Failure::usage("Invalid request body"))

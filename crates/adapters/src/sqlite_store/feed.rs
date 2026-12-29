@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use skill_issue_application::{
@@ -6,7 +8,11 @@ use skill_issue_application::{
 };
 use skill_issue_domain::session::{SessionRef, SessionState};
 
-use super::{SqliteStore, catalog, control::retention, decode, encode, rows, session, sql_error};
+use super::{
+    SqliteStore, catalog,
+    control::{SessionSkillSettings, all_session_settings, retention},
+    decode, encode, rows, session, sql_error,
+};
 
 /// Durable redacted state change available for SSE.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +30,16 @@ pub struct UiSnapshot {
     pub pruned_through: u64,
     pub catalog_revision: u64,
     pub sessions: Vec<SessionState>,
+    pub skill_settings: BTreeMap<String, SessionSkillSettings>,
+    pub skill_metadata: BTreeMap<String, UiSkillMetadata>,
+}
+
+pub type UiSkillMetadata = BTreeMap<(String, String), UiBindingMetadata>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiBindingMetadata {
+    pub last_reason: Option<String>,
+    pub updated_at_ms: i64,
 }
 
 /// A dashboard projection read at one durable event watermark.
@@ -87,6 +103,8 @@ impl SqliteStore {
                 snapshot
                     .sessions
                     .retain(|state| session::pk(&state.session_ref().key) == key);
+                snapshot.skill_settings.retain(|pk, _| pk == key);
+                snapshot.skill_metadata.retain(|pk, _| pk == key);
             }
             let project = session_pk
                 .and_then(|_| snapshot.sessions.first())
@@ -134,6 +152,13 @@ impl SqliteStore {
         self.read(|db| catalog::issues(db, scope_root_id))
     }
 
+    pub fn list_catalog_records_with_issues(
+        &self,
+        project: &str,
+    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+        self.read(|db| catalog::records_with_issues(db, project))
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<SessionRef>, ApplicationError> {
         self.read(|db| {
             Ok(session::registry(db)?
@@ -169,7 +194,34 @@ fn snapshot(db: &Connection) -> Result<UiSnapshot, ApplicationError> {
         pruned_through,
         catalog_revision: registry.catalog.revision,
         sessions: registry.sessions.into_values().collect(),
+        skill_settings: all_session_settings(db)?,
+        skill_metadata: binding_metadata(db)?,
     })
+}
+
+fn binding_metadata(
+    db: &Connection,
+) -> Result<BTreeMap<String, UiSkillMetadata>, ApplicationError> {
+    let bindings = rows(
+        db,
+        "SELECT session_pk, scope_root_id, skill_id, last_reason, updated_at_ms FROM session_skill_states",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                (row.get(1)?, row.get(2)?),
+                UiBindingMetadata {
+                    last_reason: row.get(3)?,
+                    updated_at_ms: row.get(4)?,
+                },
+            ))
+        },
+    )?;
+    let mut metadata = BTreeMap::<_, UiSkillMetadata>::new();
+    for (pk, key, binding) in bindings {
+        metadata.entry(pk).or_default().insert(key, binding);
+    }
+    Ok(metadata)
 }
 
 fn metrics(db: &Connection, cutoff: u64, hours: u64) -> Result<Value, ApplicationError> {

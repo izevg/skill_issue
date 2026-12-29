@@ -23,6 +23,12 @@ fn main() -> ExitCode {
     let argv: Vec<_> = env::args_os().collect();
     let carrier = Carrier::detect(&argv[1..]);
     let result = match Cli::try_parse_from(argv) {
+        Ok(Cli {
+            command: Command::Hook { harness },
+        }) => {
+            return commands::hook(harness)
+                .map_or_else(|error| Carrier::Hook.report(&error), |()| ExitCode::SUCCESS);
+        }
         Ok(cli) => dispatch(cli.command, carrier),
         Err(error)
             if matches!(
@@ -44,8 +50,7 @@ fn main() -> ExitCode {
 
 fn dispatch(command: Command, carrier: Carrier) -> Result<(), Failure> {
     match command {
-        Command::Hook { harness } => commands::hook(harness),
-        Command::Mcp { .. } => commands::mcp(),
+        Command::Mcp => commands::mcp(),
         Command::Eval(args) => eval::run(args, carrier),
         Command::Ui(args) => ui::run(args),
         command => carrier.emit(commands::run(command)?),

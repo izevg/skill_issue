@@ -1,6 +1,10 @@
 #![cfg(unix)]
 
+mod controls;
+mod security;
+
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
@@ -93,19 +97,40 @@ impl Dashboard {
             .nth(1)
             .ok_or("HTTP status")?
             .parse()?;
+        let headers = header
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
+            .collect();
         Ok(Http {
             status,
+            headers,
             body: bytes[boundary + 4..].to_vec(),
         })
     }
 
     fn reindex(&self, full: bool) -> TestResult<Http> {
-        let body = json!({"full": full}).to_string();
-        self.complete(&format!(concat!(
-            "POST /api/v1/library/reindex HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n",
-            "Idempotency-Key: 693465ab-7043-40af-9c5b-af3e84fdc23c\r\nContent-Type: application/json\r\n",
-            "Content-Length: {}\r\n\r\n{}"),
-            self.host, self.token, body.len(), body))
+        self.post("/api/v1/library/reindex", 1, json!({"full":full}))
+    }
+
+    fn post(&self, path: &str, key: u32, body: Value) -> TestResult<Http> {
+        self.post_json(path, key, body, "application/json")
+    }
+
+    fn post_json(&self, path: &str, key: u32, body: Value, media: &str) -> TestResult<Http> {
+        let body = body.to_string();
+        let length = body.len();
+        let host = &self.host;
+        let token = &self.token;
+        self.complete(&format!(
+            concat!(
+                "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n",
+                "Idempotency-Key: 693465ab-7043-40af-9c5b-{:012x}\r\nContent-Type: {}\r\n",
+                "Content-Length: {}\r\n\r\n{}"
+            ),
+            path, host, token, key, media, length, body
+        ))
     }
 
     fn bootstrap(&self, capability: &str, origin: &str) -> TestResult<Http> {
@@ -148,6 +173,7 @@ fn browser_url(path: &Path) -> TestResult<String> {
 
 struct Http {
     status: u16,
+    headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -258,7 +284,7 @@ fn dashboard_catalog_and_snapshot_use_the_persistent_cli_index() -> TestResult {
     assert_eq!(doctor.json()?["indexed_skills"], 1);
     assert_eq!(
         icon.body,
-        include_bytes!("../../../../docs/assets/icon.svg")
+        include_bytes!("../../../../../docs/assets/icon.svg")
     );
     Ok(())
 }

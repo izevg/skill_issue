@@ -70,12 +70,15 @@ impl Engine<'_> {
     }
 
     fn delivery(&self) -> Result<Value, Failure> {
-        let states = self.store.read_ui_snapshot()?.sessions;
+        let snapshot = self.store.read_ui_snapshot()?;
         let mut reports = serde_json::Map::new();
         for (id, reference) in &self.sessions {
-            let state = states.iter().find(|state| state.session_ref() == reference);
+            let state = snapshot
+                .sessions
+                .iter()
+                .find(|state| state.session_ref() == reference);
             let Some(state) = state else { continue };
-            let converted = crate::commands::session_status(state);
+            let converted = crate::commands::session_status(state, &snapshot);
             let bindings = converted["skills"].as_array().into_iter().flatten();
             let report: serde_json::Map<_, _> = bindings
                 .filter_map(|value| {
