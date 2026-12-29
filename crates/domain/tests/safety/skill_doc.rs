@@ -252,6 +252,49 @@ fn find_missing_resource_refs_flags_unresolved_relative_links_and_ignores_extern
 }
 
 #[test]
+fn triple_backtick_spans_leave_inline_and_reference_links_in_prose() {
+    // Arrange
+    let body = r#"```[code](hidden.md)``` see [manual][manual-id] and [local](here.md)
+Then [next](later.md) and [after][].
+
+[manual-id]: references/manual.md
+[after]: assets/after.png
+
+~~~example `ticks`
+[ignored](fenced.md)
+~~~
+```rust
+[ignored](example.md)
+```"#;
+    let existing = BTreeSet::new();
+    let missing = SkillIssueCode::ResourceMissingRef;
+
+    // Act
+    let diagnostics = find_missing_resource_refs(body, &existing);
+    let observed: Vec<_> = diagnostics
+        .iter()
+        .map(|issue| (issue.code, issue.message.as_str()))
+        .collect();
+
+    // Assert
+    assert_eq!(
+        observed,
+        [
+            (
+                missing,
+                "referenced resource 'references/manual.md' does not exist"
+            ),
+            (missing, "referenced resource 'here.md' does not exist"),
+            (missing, "referenced resource 'later.md' does not exist"),
+            (
+                missing,
+                "referenced resource 'assets/after.png' does not exist"
+            ),
+        ]
+    );
+}
+
+#[test]
 fn used_reference_links_resolve_normalized_labels_and_skip_code_and_remote_targets() {
     // Arrange
     let body = r#"See [manual][Manual   ID], [Collapsed][], [SHORT], [ok], [alias] and [inline](missing.md).

@@ -63,7 +63,7 @@ pub(super) fn classify_probe_wire(
             ))),
         ),
         ScorerWireOutcome::TransportPolicyDenied(detail) => (
-            CompletionOutcome::LocalPolicyDenied,
+            detail.completion(),
             Err(ApplicationError::ScorerTransportPolicyDenied(
                 detail.to_string(),
             )),

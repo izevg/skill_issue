@@ -79,7 +79,7 @@ fn fence_marker(trimmed: &str) -> Option<&str> {
         return None;
     }
     let len = trimmed.len() - trimmed.trim_start_matches(first).len();
-    (len >= 3).then(|| &trimmed[..len])
+    (len >= 3 && (first == '~' || !trimmed[len..].contains('`'))).then(|| &trimmed[..len])
 }
 
 fn link_targets<'a>(prose: &'a str, definitions: &BTreeMap<String, &'a str>) -> Vec<&'a str> {

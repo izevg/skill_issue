@@ -364,10 +364,11 @@ pub fn run_live_scored_batch(
     breaker: &BreakerState,
     noul_key: &AbstractCacheKey,
 ) -> ScoringOutcome {
-    let mut lease = EndpointGate::for_batch(deps, req).claim(breaker)?;
+    let gate = EndpointGate::for_batch(deps, req);
+    let mut lease = gate.claim(breaker)?;
     let result = run_live_batch(deps, req, &mut lease, noul_key);
     if result.is_err() {
-        release_failed_probe(deps, req, &mut lease)?;
+        gate.release_probe(&lease)?;
     }
     result
 }
@@ -380,23 +381,6 @@ pub fn run_scored_batch(deps: &ScoringDeps<'_>, req: &BatchRequest<'_>) -> Scori
             run_live_scored_batch(deps, req, &breaker, &noul_key)
         }
     }
-}
-
-fn release_failed_probe(
-    deps: &ScoringDeps<'_>,
-    req: &BatchRequest<'_>,
-    lease: &mut ActiveLease,
-) -> Result<(), BatchRunError> {
-    if lease.fence.owner.is_none() || lease.embargo_permit.is_some() {
-        return Ok(());
-    }
-    lease.last_permit = None;
-    EndpointGate::for_batch(deps, req)
-        .finish(lease, CompletionOutcome::LocalPolicyDenied)
-        .or_else(|error| match error {
-            BatchRunError::StaleFence => Ok(()),
-            other => Err(other),
-        })
 }
 
 fn run_live_batch(

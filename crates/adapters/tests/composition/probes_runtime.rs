@@ -8,12 +8,14 @@ use rusqlite::Connection;
 use serde_json::json;
 use skill_issue_adapters::{
     clock::SystemClock, config::AppPaths, library_fs::ContainedLibraryFs,
-    scorer_cache::SqliteScorerCache, sqlite_store::SqliteStore,
+    scorer_cache::SqliteScorerCache, sqlite_store::SqliteStore, systemone::SystemOneClient,
 };
 use skill_issue_application::{
+    ApplicationError,
+    admin::doctor::{DoctorDeps, DoctorDiagnostic, DoctorRequest, run_doctor_diagnostic},
     ports::{
         ClockPort, LifecycleCommitOutcome, LifecycleTransition, LoadStageOutcome, ScorerCachePort,
-        SessionEventMeta, StateStorePort,
+        SessionEventMeta, StateStorePort, SystemOneEndpointConfig,
     },
     scoring::key_builder::scope_digest_for_bound,
 };
@@ -30,6 +32,84 @@ use crate::{
     CompositionEnv, HttpReply, LoopbackServer, TestResult, decode_hook_context, decode_mcp_text,
     full_terminal, stage_commit, timeout_terminal,
 };
+
+fn doctor_probe(env: &CompositionEnv) -> TestResult<DoctorDiagnostic> {
+    let deps = DoctorDeps {
+        store: &env.store,
+        config: &env.config,
+        scorer: &SystemOneClient,
+        clock: &SystemClock,
+    };
+    let request = DoctorRequest {
+        project_root: env.session.scope.project_root.clone(),
+        operation_id: "doctor-probe".into(),
+        strict: false,
+        probe_scorer: true,
+        probe_mode: None,
+    };
+    Ok(run_doctor_diagnostic(&deps, &request)?)
+}
+
+#[test]
+fn doctor_refuses_cleartext_hostnames_as_local_policy_before_sending() -> TestResult {
+    // Arrange
+    let server = LoopbackServer::start(Arc::new(|_, _| HttpReply::status(302, "")))?;
+    let url = server.endpoint.base_url().replace("127.0.0.1", "localhost");
+    let endpoint = SystemOneEndpointConfig::validate_new(&url, server.endpoint.model_pin(), None)?;
+    let env = CompositionEnv::build(SystemClock.now_ms(), &[], endpoint)?;
+    let db = Connection::open(env.store.path())?;
+
+    // Act
+    let result = doctor_probe(&env)?;
+    let posts = server.finish()?;
+    let kind: String = db.query_row("SELECT last_error_kind FROM circuit_breaker", [], |row| {
+        row.get(0)
+    })?;
+
+    // Assert
+    assert_eq!(posts, 0);
+    assert_eq!(result.report.posts_sent, 0);
+    assert!(matches!(
+        result.failure,
+        Some(ApplicationError::ScorerTransportPolicyDenied(_))
+    ));
+    assert_eq!(kind, "local_policy_denied");
+    Ok(())
+}
+
+#[test]
+fn doctor_redirect_records_one_post_and_the_received_http_class() -> TestResult {
+    // Arrange
+    let server = LoopbackServer::start(Arc::new(|_, _| HttpReply {
+        status: 302,
+        headers: vec![("Location", "/redirected".into())],
+        body: String::new(),
+    }))?;
+    let env = CompositionEnv::build(SystemClock.now_ms(), &[], server.endpoint.clone())?;
+    let db = Connection::open(env.store.path())?;
+
+    // Act
+    let result = doctor_probe(&env)?;
+    let posts = server.finish()?;
+    let stored: (String, u32, u32) = db.query_row(
+        "SELECT b.last_error_kind, u.posts_sent, d.completed
+         FROM circuit_breaker b JOIN operation_usage u USING (endpoint_key)
+         JOIN endpoint_debits d USING (endpoint_key, operation_id)
+         WHERE u.operation_kind = 'doctor_probe'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+
+    // Assert
+    assert_eq!(posts, 1);
+    assert_eq!(result.report.posts_sent, 1);
+    assert!(matches!(
+        result.failure,
+        Some(ApplicationError::ScorerTransportPolicyDenied(_))
+    ));
+    assert_eq!(stored, ("http_3xx".into(), 1, 1));
+    Ok(())
+}
 
 #[test]
 fn p6_replay_horizon_and_future_skew_rejected_before_prune_and_after_restart() -> TestResult {

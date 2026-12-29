@@ -9,7 +9,6 @@ use super::{ActiveLease, BatchRequest, BatchRunError, ScoringDeps, load_checked_
 use crate::ports::{
     BreakerFence, BreakerFinalizeRequest, ClaimProbeRequest, ClockPort, DebitSessionFence,
     FenceResult, PermitAdmission, PostDebitRequest, ScorerWireOutcome, StateStorePort,
-    TransportDenial,
 };
 
 /// A single endpoint's trusted clock and durable traffic controls.
@@ -85,7 +84,7 @@ impl<'a> EndpointGate<'a> {
         }
         let deadline = self.clock.now_ms().saturating_add(remaining_ms);
         let breaker = load_checked_breaker(self.store, self.endpoint_key, self.now(), None)?;
-        let mut lease = self.claim(&breaker)?;
+        let lease = self.claim(&breaker)?;
         let deadline_ms = lease.fence.deadline(deadline);
         let debit = PostDebitRequest {
             endpoint_key: self.endpoint_key.to_owned(),
@@ -106,16 +105,13 @@ impl<'a> EndpointGate<'a> {
         let permit = match admit(self.store, &debit) {
             Ok(permit) => permit,
             Err(error) => {
-                if lease.fence.owner.is_some() {
-                    self.finish(&lease, CompletionOutcome::LocalPolicyDenied)?;
-                }
+                self.release_probe(&lease)?;
                 return Err(error);
             }
         };
-        lease.last_permit = Some(permit.clone());
-        let wire = send(permit, lease.fence.clone(), deadline_ms);
+        let wire = send(permit.clone(), lease.fence.clone(), deadline_ms);
         let now = self.now();
-        self.finish_at(&lease, self.completion(&wire, now), now)?;
+        self.finish_at(&lease, Some(permit), self.completion(&wire, now), now)?;
         Ok(wire)
     }
 
@@ -129,10 +125,8 @@ impl<'a> EndpointGate<'a> {
             Wire::Http5xx { .. } => CompletionOutcome::Http5xx,
             Wire::Timeout => CompletionOutcome::Timeout,
             Wire::Transport(_) => CompletionOutcome::Transport,
-            Wire::TransportPolicyDenied(TransportDenial::Redirect(_)) => CompletionOutcome::Http3xx,
-            Wire::TransportPolicyDenied(_) | Wire::Skipped(_) => {
-                CompletionOutcome::LocalPolicyDenied
-            }
+            Wire::TransportPolicyDenied(denial) => denial.completion(),
+            Wire::Skipped(_) => CompletionOutcome::LocalPolicyDenied,
         }
     }
 
@@ -145,17 +139,34 @@ impl<'a> EndpointGate<'a> {
         outcome
     }
 
+    pub(super) fn release_probe(&self, lease: &ActiveLease) -> Result<(), BatchRunError> {
+        if lease.fence.owner.is_none() || lease.embargo_permit.is_some() {
+            return Ok(());
+        }
+        // A lost lease needs no release. Preserve the original denial and any prior debit.
+        match self.finish_at(
+            lease,
+            None,
+            CompletionOutcome::LocalPolicyDenied,
+            self.now(),
+        ) {
+            Err(BatchRunError::StaleFence) => Ok(()),
+            result => result,
+        }
+    }
+
     pub(super) fn finish(
         &self,
         lease: &ActiveLease,
         outcome: CompletionOutcome,
     ) -> Result<(), BatchRunError> {
-        self.finish_at(lease, outcome, self.now())
+        self.finish_at(lease, lease.last_permit.clone(), outcome, self.now())
     }
 
     fn finish_at(
         &self,
         lease: &ActiveLease,
+        permit: Option<CommittedPermit>,
         outcome: CompletionOutcome,
         now_ms: i64,
     ) -> Result<(), BatchRunError> {
@@ -163,7 +174,7 @@ impl<'a> EndpointGate<'a> {
             endpoint_key: self.endpoint_key.to_owned(),
             params: self.params,
             fence: lease.fence.clone(),
-            permit: lease.last_permit.clone(),
+            permit,
             after_embargo: lease
                 .embargo_permit
                 .clone()

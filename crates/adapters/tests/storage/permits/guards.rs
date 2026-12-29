@@ -1,12 +1,19 @@
-use std::num::NonZeroU32;
+use std::{
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
+use skill_issue_adapters::sqlite_store::SqliteStore;
 use skill_issue_application::ports::{
-    DebitSessionFence, FenceResult, PermitAdmission, ScorerWireOutcome, StateStorePort,
+    ClockPort, DebitSessionFence, FenceResult, PermitAdmission, ScorerWireOutcome, StateStorePort,
     TransportDenial,
 };
-use skill_issue_application::scoring::pipeline::EndpointGate;
+use skill_issue_application::scoring::{BatchRunError, pipeline::EndpointGate};
 use skill_issue_domain::{
-    breaker::{BreakerState, CompletionOutcome},
+    breaker::{BreakerMode, BreakerParams, BreakerState, CompletionOutcome, TripOrigin},
     governor::{CommittedPermit, OperationScope, PostLimit, SkipReason},
 };
 
@@ -14,28 +21,94 @@ use super::{
     ENDPOINT, TestResult, completion, database, permit_request, session, spent, start, unbound,
 };
 
-#[test]
-fn online_redirect_completes_one_durable_debit_with_the_received_http_class() -> TestResult {
-    // Arrange
-    let (_directory, store, clock) = database()?;
-    let db = rusqlite::Connection::open(store.path())?;
+fn trip_before_probe(store: &SqliteStore, cause: CompletionOutcome) -> TestResult<BreakerParams> {
+    let request = permit_request(unbound("trip"), DebitSessionFence::Unbound, 10_000);
+    let permit = spent(store.admit_and_consume_post_permit(&request)?)?;
+    let mut trip = completion(permit, cause);
+    trip.params = BreakerParams::new(1, 1_000, 1)?;
+    store.finalize_breaker_outcome(&trip)?;
+    Ok(trip.params)
+}
+
+fn online_post(
+    store: &SqliteStore,
+    clock: &dyn ClockPort,
+    params: BreakerParams,
+    reply: ScorerWireOutcome,
+) -> Result<ScorerWireOutcome, BatchRunError> {
     let gate = EndpointGate {
-        store: &store,
-        clock: clock.as_ref(),
+        store,
+        clock,
         endpoint_key: ENDPOINT,
-        params: Default::default(),
+        params,
     };
     let scope = OperationScope::OnlineEval {
         run_id: "run".into(),
         case_id: "turn".into(),
     };
-    let grant = permit_request(scope, DebitSessionFence::Unbound, 10_000).grant;
+    let grant = permit_request(scope, DebitSessionFence::Unbound, clock.now_ms()).grant;
+    gate.send(grant.scope, &grant.config, 1_000, |_, _, _| reply)
+}
+
+// Each trusted store sample advances beyond the one-millisecond probe lease.
+struct ProbeClock(AtomicU64);
+
+impl ClockPort for ProbeClock {
+    fn now_ms(&self) -> u64 {
+        self.0.fetch_add(2, Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn half_open_probe_expiry_preserves_the_auth_origin_admission_error() -> TestResult {
+    // Arrange
+    let (_dir, store, _) = database()?;
+    let params = trip_before_probe(&store, CompletionOutcome::Auth)?;
+    let clock = Arc::new(ProbeClock(AtomicU64::new(11_000)));
+    let store = SqliteStore::open_with_clock(store.path(), clock.clone())?;
+    let denial = BatchRunError::AuthFailed("auth-origin breaker denial".into());
+
+    // Act
+    let result = online_post(&store, clock.as_ref(), params, ScorerWireOutcome::Timeout);
+    let state = store.load_breaker(ENDPOINT)?;
+
+    // Assert
+    assert_eq!(result, Err(denial));
+    assert_eq!(state.trip_origin, Some(TripOrigin::Auth));
+    assert_eq!(state.epoch, 2);
+    assert!(matches!(state.mode, BreakerMode::HalfOpen(_)));
+    Ok(())
+}
+
+#[test]
+fn half_open_probe_budget_denial_releases_ownership_and_refreshes_cooldown() -> TestResult {
+    // Arrange
+    let (_dir, store, clock) = database()?;
+    let params = trip_before_probe(&store, CompletionOutcome::Timeout)?;
+    clock.set(11_000);
+
+    // Act
+    let result = online_post(&store, clock.as_ref(), params, ScorerWireOutcome::Timeout);
+    let state = store.load_breaker(ENDPOINT)?;
+
+    // Assert
+    assert_eq!(result, Err(BatchRunError::Skipped(SkipReason::Budget)));
+    assert_eq!(state.mode, BreakerMode::Open);
+    assert_eq!(state.trip_origin, Some(TripOrigin::Transport));
+    assert_eq!(state.epoch, 3);
+    assert_eq!(state.open_until_ms, 12_000);
+    Ok(())
+}
+
+#[test]
+fn online_redirect_completes_one_durable_debit_with_the_received_http_class() -> TestResult {
+    // Arrange
+    let (_directory, store, clock) = database()?;
+    let db = rusqlite::Connection::open(store.path())?;
     let redirect = ScorerWireOutcome::TransportPolicyDenied(TransportDenial::Redirect(302));
 
     // Act
-    let reply = gate.send(grant.scope, &grant.config, 1_000, |_, _, _| {
-        redirect.clone()
-    });
+    let reply = online_post(&store, clock.as_ref(), Default::default(), redirect.clone());
     let observed: (i64, i64, i64, String, String) = db.query_row(
         "SELECT count(*), sum(d.completed), u.posts_sent, b.state, b.last_error_kind
          FROM endpoint_debits d JOIN operation_usage u USING (operation_id, endpoint_key)
@@ -65,13 +138,7 @@ fn doctor_probe_caps_each_independent_operation_at_one_post() -> TestResult {
     // Arrange
     let (_dir, store, clock) = database()?;
     clock.set(10_000);
-    let mut request = permit_request(
-        OperationScope::DoctorProbe {
-            operation_id: "first".into(),
-        },
-        DebitSessionFence::Unbound,
-        10_000,
-    );
+    let mut request = doctor_request("first", ENDPOINT);
     request.grant.config.max_posts_per_minute = PostLimit::Unlimited;
     // Act
     let first = store.admit_and_consume_post_permit(&request)?;

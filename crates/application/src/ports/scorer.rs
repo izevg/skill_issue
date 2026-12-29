@@ -1,6 +1,9 @@
 //! Scorer transport DTOs and the synchronous scheduling boundary.
 
-use skill_issue_domain::governor::{CachedObservation, SkipReason};
+use skill_issue_domain::{
+    breaker::CompletionOutcome,
+    governor::{CachedObservation, SkipReason},
+};
 
 mod endpoint;
 pub use endpoint::{SecretApiKey, SystemOneEndpointConfig};
@@ -150,6 +153,15 @@ pub enum TransportDenial {
     /// A response arrived, but the client must never follow its location.
     #[error("HTTP {0}: SystemOne redirects are disabled")]
     Redirect(u16),
+}
+
+impl TransportDenial {
+    pub(crate) fn completion(&self) -> CompletionOutcome {
+        match self {
+            Self::Redirect(_) => CompletionOutcome::Http3xx,
+            Self::BeforeSend(_) => CompletionOutcome::LocalPolicyDenied,
+        }
+    }
 }
 
 /// Exhaustive wire outcome returned by `SystemOneScorerPort`.
