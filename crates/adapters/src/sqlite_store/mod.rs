@@ -2,8 +2,10 @@
 
 mod admission;
 mod catalog;
+mod control;
 mod feed;
 mod migrate;
+mod replay;
 mod session;
 
 use std::{
@@ -23,7 +25,15 @@ use skill_issue_domain::{
 };
 
 use crate::clock::SystemClock;
-pub use feed::{FeedReplay, StateEvent, UiSnapshot};
+pub use control::SessionSkillSettings;
+pub use control::{
+    ControlAction, ControlRequest, ControlResponse, OperationJob, OperationKind, SkillToggle,
+};
+pub use feed::{
+    FeedReplay, StateEvent, UiBindingMetadata, UiDashboard, UiSkillMetadata, UiSnapshot,
+};
+pub use replay::{ReplayLoadWriter, WalReplay};
+pub use session::pk as session_primary_key;
 
 /// Durable SQLite state. Each operation uses its own configured connection and trusted clock.
 #[derive(Clone)]
@@ -372,6 +382,14 @@ impl StateStorePort for SqliteStore {
             }
             catalog::eligible(db, project_root)
         })
+    }
+
+    fn list_session_skills_at_revision(
+        &self,
+        session: &SessionRef,
+        revision: u64,
+    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+        self.read(|db| control::session_skills(db, session, revision))
     }
 
     fn publish_catalog_atomic(

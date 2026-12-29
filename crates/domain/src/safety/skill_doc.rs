@@ -148,29 +148,64 @@ fn string_list(value: &YamlValue) -> Result<Vec<String>, SkillIssueCode> {
     items.iter().map(string_field).collect()
 }
 
+fn metadata_conflicts(parsed: &ParsedFrontmatter) -> Result<Vec<String>, SkillIssueCode> {
+    let Some(YamlValue::Map(metadata)) = parsed.fields.get("metadata") else {
+        return Ok(Vec::new());
+    };
+    let mut conflicts = Vec::new();
+    for key in ["conflicts", "conflicts_with"] {
+        let Some(value) = metadata.get(key) else {
+            continue;
+        };
+        match value {
+            YamlValue::Str(value) => extend_conflicts(&mut conflicts, value.split(',')),
+            value => extend_conflicts(
+                &mut conflicts,
+                string_list(value)?.iter().map(String::as_str),
+            ),
+        }
+    }
+    Ok(conflicts)
+}
+
+fn extend_conflicts<'a>(conflicts: &mut Vec<String>, values: impl Iterator<Item = &'a str>) {
+    conflicts.extend(
+        values
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+    );
+}
+
 /// Validates known metadata fields from the domain subset or a full YAML parser.
 pub fn validate_parsed_frontmatter(
     parsed: &ParsedFrontmatter,
 ) -> Result<SkillFrontmatter, SkillIssueCode> {
     let field = |key| parsed.fields.get(key).map(string_field).transpose();
-    let list = |key| {
-        parsed
-            .fields
-            .get(key)
-            .map_or_else(|| Ok(Vec::new()), string_list)
-    };
-    let mut conflicts_with = list("conflicts_with")?;
-    conflicts_with.extend(list("conflicts")?);
     Ok(SkillFrontmatter {
         id: field("id")?,
         name: field("name")?,
         description: field("description")?,
         version: field("version")?,
-        keywords: list("keywords")?,
-        tags: list("tags")?,
-        requires: list("requires")?,
-        conflicts_with,
+        keywords: list_field(parsed, "keywords")?,
+        tags: list_field(parsed, "tags")?,
+        requires: list_field(parsed, "requires")?,
+        conflicts_with: read_conflicts(parsed)?,
     })
+}
+
+fn list_field(parsed: &ParsedFrontmatter, key: &str) -> Result<Vec<String>, SkillIssueCode> {
+    parsed
+        .fields
+        .get(key)
+        .map_or_else(|| Ok(Vec::new()), string_list)
+}
+
+fn read_conflicts(parsed: &ParsedFrontmatter) -> Result<Vec<String>, SkillIssueCode> {
+    let mut conflicts = list_field(parsed, "conflicts_with")?;
+    conflicts.extend(list_field(parsed, "conflicts")?);
+    conflicts.extend(metadata_conflicts(parsed)?);
+    Ok(conflicts)
 }
 
 struct FrontmatterSpan<'a> {

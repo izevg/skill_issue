@@ -22,6 +22,7 @@ EXPECTED_NONEMPTY_TARGETS = [
     "skill-issue-adapters::tests/storage.rs",
     "skill-issue-adapters::tests/systemone.rs",
     "skill-issue-adapters::tests/updater.rs",
+    "skill-issue-cli::tests/e2e/main.rs",
     "skill-issue-application::unittests src/lib.rs",
     "skill-issue-application::tests/admin_update/main.rs",
     "skill-issue-application::tests/library/main.rs",

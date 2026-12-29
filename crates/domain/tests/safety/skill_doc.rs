@@ -126,6 +126,28 @@ fn conflicts_rejects_nonstring_sequence_members() {
 }
 
 #[test]
+fn nested_metadata_accepts_trimmed_conflict_aliases() {
+    // Arrange
+    let raw = "---\nname: demo\ndescription: useful\nconflicts: [alpha]\nmetadata:\n  conflicts: \" beta, , gamma \"\n  conflicts_with: [\" delta \", \"\"]\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+    let conflicts = report
+        .frontmatter
+        .map(|frontmatter| frontmatter.conflicts_with);
+
+    // Assert
+    assert_eq!(
+        conflicts,
+        Some(
+            ["alpha", "beta", "gamma", "delta"]
+                .map(str::to_owned)
+                .to_vec()
+        )
+    );
+}
+
+#[test]
 fn blank_name_repair_replaces_only_its_value_span() {
     // Arrange
     let raw = "---\nname: \"\" # note\ndescription: useful\n---\n";

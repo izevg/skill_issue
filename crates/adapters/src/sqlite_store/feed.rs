@@ -1,8 +1,18 @@
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
-use skill_issue_application::{ApplicationError, ports::SkillIssueRecord};
+use serde_json::{Value, json};
+use skill_issue_application::{
+    ApplicationError,
+    ports::{IndexedSkillRecord, SkillIssueRecord, StoreHealth},
+};
 use skill_issue_domain::session::{SessionRef, SessionState};
 
-use super::{SqliteStore, catalog, decode, encode, rows, session, sql_error};
+use super::{
+    SqliteStore, catalog,
+    control::{SessionSkillSettings, all_session_settings, retention},
+    decode, encode, rows, session, sql_error,
+};
 
 /// Durable redacted state change available for SSE.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +30,24 @@ pub struct UiSnapshot {
     pub pruned_through: u64,
     pub catalog_revision: u64,
     pub sessions: Vec<SessionState>,
+    pub skill_settings: BTreeMap<String, SessionSkillSettings>,
+    pub skill_metadata: BTreeMap<String, UiSkillMetadata>,
+}
+
+pub type UiSkillMetadata = BTreeMap<(String, String), UiBindingMetadata>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiBindingMetadata {
+    pub last_reason: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// A dashboard projection read at one durable event watermark.
+pub struct UiDashboard {
+    pub snapshot: UiSnapshot,
+    pub health: StoreHealth,
+    pub records: Vec<IndexedSkillRecord>,
+    pub metrics: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,15 +79,41 @@ pub(super) fn event(
 }
 
 impl SqliteStore {
+    /// Returns aggregates without extrapolating unavailable token and latency observations.
+    pub fn ui_metrics(&self, hours: u64) -> Result<Value, ApplicationError> {
+        let cutoff = self
+            .now_ms()
+            .saturating_sub(hours.saturating_mul(3_600_000));
+        self.read(|db| metrics(db, cutoff, hours))
+    }
+
     pub fn read_ui_snapshot(&self) -> Result<UiSnapshot, ApplicationError> {
+        self.read(snapshot)
+    }
+
+    pub fn read_ui_dashboard(
+        &self,
+        project: &str,
+        session_pk: Option<&str>,
+    ) -> Result<UiDashboard, ApplicationError> {
+        let cutoff = self.now_ms().saturating_sub(86_400_000);
         self.read(|db| {
-            let (pruned_through, snapshot_event_seq) = bounds(db)?;
-            let registry = session::registry(db)?;
-            Ok(UiSnapshot {
-                snapshot_event_seq,
-                pruned_through,
-                catalog_revision: registry.catalog.revision,
-                sessions: registry.sessions.into_values().collect(),
+            let mut snapshot = snapshot(db)?;
+            if let Some(key) = session_pk {
+                snapshot
+                    .sessions
+                    .retain(|state| session::pk(&state.session_ref().key) == key);
+                snapshot.skill_settings.retain(|pk, _| pk == key);
+                snapshot.skill_metadata.retain(|pk, _| pk == key);
+            }
+            let project = session_pk
+                .and_then(|_| snapshot.sessions.first())
+                .map_or(project, |state| &state.session_ref().scope.project_root);
+            Ok(UiDashboard {
+                health: catalog::health(db)?,
+                records: catalog::eligible(db, project)?,
+                metrics: metrics(db, cutoff, 24)?,
+                snapshot,
             })
         })
     }
@@ -98,6 +152,13 @@ impl SqliteStore {
         self.read(|db| catalog::issues(db, scope_root_id))
     }
 
+    pub fn list_catalog_records_with_issues(
+        &self,
+        project: &str,
+    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+        self.read(|db| catalog::records_with_issues(db, project))
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<SessionRef>, ApplicationError> {
         self.read(|db| {
             Ok(session::registry(db)?
@@ -109,8 +170,102 @@ impl SqliteStore {
     }
 
     pub fn prune_sessions(&self) -> Result<usize, ApplicationError> {
-        self.write(|db| session::prune(db, self.now_i64()))
+        self.write(|db| retention::prune(db, self.now_i64()))
     }
+
+    pub fn prune_sessions_older_than(
+        &self,
+        older_than_days: u32,
+    ) -> Result<usize, ApplicationError> {
+        if older_than_days == 0 {
+            return Err(ApplicationError::InvalidArgs(
+                "Retention must be at least one day".into(),
+            ));
+        }
+        self.write(|db| retention::prune_explicit(db, self.now_i64(), older_than_days))
+    }
+}
+
+fn snapshot(db: &Connection) -> Result<UiSnapshot, ApplicationError> {
+    let (pruned_through, snapshot_event_seq) = bounds(db)?;
+    let registry = session::registry(db)?;
+    Ok(UiSnapshot {
+        snapshot_event_seq,
+        pruned_through,
+        catalog_revision: registry.catalog.revision,
+        sessions: registry.sessions.into_values().collect(),
+        skill_settings: all_session_settings(db)?,
+        skill_metadata: binding_metadata(db)?,
+    })
+}
+
+fn binding_metadata(
+    db: &Connection,
+) -> Result<BTreeMap<String, UiSkillMetadata>, ApplicationError> {
+    let bindings = rows(
+        db,
+        "SELECT session_pk, scope_root_id, skill_id, last_reason, updated_at_ms FROM session_skill_states",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                (row.get(1)?, row.get(2)?),
+                UiBindingMetadata {
+                    last_reason: row.get(3)?,
+                    updated_at_ms: row.get(4)?,
+                },
+            ))
+        },
+    )?;
+    let mut metadata = BTreeMap::<_, UiSkillMetadata>::new();
+    for (pk, key, binding) in bindings {
+        metadata.entry(pk).or_default().insert(key, binding);
+    }
+    Ok(metadata)
+}
+
+fn metrics(db: &Connection, cutoff: u64, hours: u64) -> Result<Value, ApplicationError> {
+    let (turns, abstentions): (u64, u64) = db
+        .query_row(
+            "SELECT COUNT(*), COUNT(CASE WHEN status = 'no_skill_needed' THEN 1 END)
+         FROM verdict_ledger WHERE created_at_ms >= ?1",
+            [cutoff],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(sql_error)?;
+    let (saved, spent): (Option<i64>, Option<i64>) = db.query_row(
+        "SELECT SUM(tokens_saved_est), SUM(tokens_spent_est) FROM telemetry_events WHERE created_at_ms >= ?1",
+        [cutoff], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(sql_error)?;
+    let latencies = rows(
+        db,
+        "SELECT latency_ms FROM verdict_ledger WHERE created_at_ms >= ?1
+        AND latency_ms IS NOT NULL ORDER BY latency_ms",
+        [cutoff],
+        |row| row.get::<_, f64>(0),
+    )?;
+    let posts: u64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM endpoint_debits WHERE charged_ms >= ?1",
+            [cutoff],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    Ok(json!({
+        "window_hours":hours, "scorer_calls":posts,
+        "abstention_rate":(turns != 0).then_some(abstentions as f64 / turns as f64),
+        "latency_p50_ms":quantile(&latencies, 50), "latency_p95_ms":quantile(&latencies, 95),
+        "cache_hit_rate":null,"duplicate_suppressions":null,
+        "static_baseline_est":null,"runtime_recommendations_est":null,"loaded_skills_est":null,
+        "scorer_tokens_est":spent,"net_tokens_saved_est":saved,
+    }))
+}
+
+fn quantile(values: &[f64], percentile: usize) -> Option<f64> {
+    let rank = (values.len() * percentile).div_ceil(100);
+    rank.checked_sub(1)
+        .and_then(|index| values.get(index))
+        .copied()
 }
 
 fn replay(db: &Connection, cursor: u64) -> Result<Vec<StateEvent>, ApplicationError> {

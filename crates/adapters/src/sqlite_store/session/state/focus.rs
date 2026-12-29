@@ -78,7 +78,7 @@ pub(in crate::sqlite_store::session) fn record_touch(
     Ok(())
 }
 
-pub(in crate::sqlite_store::session) fn prune_expired(
+pub(in crate::sqlite_store) fn prune_expired(
     db: &Connection,
     now: i64,
 ) -> Result<(), ApplicationError> {

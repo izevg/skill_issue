@@ -1,0 +1,34 @@
+[package]
+name = "skill-issue-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "skill-issue"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+skill-issue-domain.workspace = true
+skill-issue-application.workspace = true
+skill-issue-adapters.workspace = true
+skill-issue-harness.workspace = true
+skill-issue-setup = { path = "../setup" }
+base64 = "0.22"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+ctrlc = { version = "3", features = ["termination"] }
+dunce.workspace = true
+getrandom = "0.3"
+jsonschema = { version = "0.40", default-features = false }
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2 = "0.11"
+subtle = "2"
+tempfile = "3"
+toml_edit = { version = "0.23", default-features = false, features = ["parse", "serde"] }
+
+[lints]
+workspace = true

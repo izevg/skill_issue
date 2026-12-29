@@ -2,6 +2,8 @@
 
 pub mod doctor;
 pub mod eval;
+pub mod parity;
+pub mod replay;
 
 pub use doctor::{DoctorDeps, DoctorReport, DoctorRequest, ProbeStatus, run_doctor};
 pub use eval::{

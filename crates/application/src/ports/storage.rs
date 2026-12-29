@@ -109,6 +109,8 @@ pub struct LoadedSkillContent {
 /// Persisted validation diagnostic row for `skill_issues`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillIssueRecord {
+    /// Root containing the inspected file.
+    pub scope_root_id: String,
     /// Skill directory relative path.
     pub path: String,
     /// Resolved skill ID if valid.
@@ -630,6 +632,14 @@ pub trait StateStorePort {
         project_root: &str,
         revision: u64,
     ) -> Result<Vec<IndexedSkillRecord>, ApplicationError>;
+    /// Reads eligible skills with the operator's current session-scoped controls.
+    fn list_session_skills_at_revision(
+        &self,
+        session: &SessionRef,
+        revision: u64,
+    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+        self.list_eligible_skills_at_revision(&session.scope.project_root, revision)
+    }
     /// Atomically publishes catalog revision, winning rows, diagnostics, and registry update.
     fn publish_catalog_atomic(
         &self,
