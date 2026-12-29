@@ -65,20 +65,22 @@ PRAGMA wal_autocheckpoint = 1000;
 
 ## Relational & FTS5 Schema
 
+The canonical schema lives in `crates/adapters/src/sqlite_store/schema.sql` at `PRAGMA user_version = 4`. The migrations in `crates/adapters/src/sqlite_store/migrate.rs` follow `v1 -> v2 -> v3 -> v4`. Adapter tests compare the canonical SQLite catalog from a clean database with the SQL listing below and with independent upgrades from populated v1 and v2 databases. The comparisons require exact agreement on tables, constraints, foreign key actions, virtual tables, indexes including partial-index predicates, and triggers.
+
 Key design rules:
-- **Scoped catalog identity:** Global `~/.agents` and project `.agents` skills with the same `skill_id` coexist safely without colliding on `UNIQUE(skill_id)`. Every skill row is keyed by `(scope_root_id, skill_id)`!
+- **Scoped catalog identity:** Global `~/.agents` and project `.agents` skills with the same `skill_id` coexist safely without colliding on `UNIQUE(skill_id)`. Every skill row is keyed by `(scope_root_id, skill_id)`.
 - **Ordinary stored-content FTS5 table + transactional sync triggers:** `skills_fts` stores indexed text directly (NOT external/contentless) and stays synchronized inside the exact same transaction as `skills` inserts/updates/deletes via triggers.
-- **Harness-namespaced session identity:** `sessions` uses an opaque internal `session_pk` backed by `UNIQUE(harness_id, host_session_id)` — bare host session IDs are never used as primary keys.
+- **Harness-namespaced session identity:** `sessions` uses an opaque internal `session_pk` computed as `sha256(harness_id || 0x00 || typed_host_identity)` backed by `UNIQUE(harness_id, host_session_id)` — bare host session IDs are never used as primary keys.
+- **Zero durable prompt retention:** `sessions.last_admitted_batch_key` stores only the irreversible versioned batch key digest, and `sessions.semantic_anchor_json` stores only versioned per-scope hashed topic token digests (never raw prompt text, literal tokens, or candidate bodies). Post-migration `VACUUM` and verified `PRAGMA wal_checkpoint(TRUNCATE)` track completion via `catalog_meta.pending_cleanup`.
 - **Atomic UI event cursor:** `state_events` assigns a strictly monotonic integer `event_seq` committed in the same transaction as every state change.
 
 ```sql
--- 1. Registered canonical roots (global ~/.agents + additive scoped roots)
 CREATE TABLE skill_roots (
-    scope_root_id       TEXT PRIMARY KEY,          -- 'global' or 'project:<sha256>'
+    scope_root_id       TEXT PRIMARY KEY,
     scope_kind          TEXT NOT NULL CHECK (scope_kind IN ('global', 'project', 'extra')),
-    project_key         TEXT,                      -- required for project; extra owner or NULL for user-global extra
-    root_path           TEXT NOT NULL UNIQUE,      -- canonical display path of verified root handle
-    priority            INTEGER NOT NULL,          -- higher wins shadowing (project=100, extra=50, global=10)
+    project_key         TEXT,
+    root_path           TEXT NOT NULL UNIQUE,
+    priority            INTEGER NOT NULL,
     created_at_ms       INTEGER NOT NULL,
     CHECK ((scope_kind = 'global' AND project_key IS NULL AND priority = 10)
         OR (scope_kind = 'extra' AND priority = 50)
@@ -89,17 +91,17 @@ CREATE UNIQUE INDEX idx_only_global_root ON skill_roots(scope_kind)
 
 CREATE TABLE catalog_meta (
     singleton           INTEGER PRIMARY KEY CHECK (singleton = 1),
-    revision            INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
+    revision            INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    pending_cleanup     INTEGER NOT NULL DEFAULT 0 CHECK (pending_cleanup IN (0, 1))
 );
 INSERT INTO catalog_meta(singleton) VALUES (1);
 
--- 2. Scoped indexed skills (global + project override coexist safely)
 CREATE TABLE skills (
-    rowid_id            INTEGER PRIMARY KEY AUTOINCREMENT, -- stable integer key for FTS5 sync
+    rowid_id            INTEGER PRIMARY KEY AUTOINCREMENT,
     scope_root_id       TEXT NOT NULL REFERENCES skill_roots(scope_root_id) ON DELETE CASCADE,
-    skill_id            TEXT NOT NULL,             -- stable slug / frontmatter id
-    rel_path            TEXT NOT NULL,             -- normalized '/' path relative to root_path
-    canonical_dir       TEXT NOT NULL,             -- display path from verified handle
+    skill_id            TEXT NOT NULL,
+    rel_path            TEXT NOT NULL,
+    canonical_dir       TEXT NOT NULL,
     name                TEXT NOT NULL,
     description         TEXT NOT NULL,
     keywords_json       TEXT NOT NULL DEFAULT '[]',
@@ -109,15 +111,17 @@ CREATE TABLE skills (
     version             TEXT NOT NULL DEFAULT '0.0.0',
     is_workflow_skill   INTEGER NOT NULL DEFAULT 0,
     is_active           INTEGER NOT NULL DEFAULT 1,
-    content_fingerprint TEXT NOT NULL,             -- versioned hash over canonical bytes and sorted manifest
-    file_sha256         TEXT NOT NULL,             -- exact canonical SKILL.md bytes
+    content_fingerprint TEXT NOT NULL,
+    file_sha256         TEXT NOT NULL,
     body_bytes          INTEGER NOT NULL,
-    search_keywords     TEXT NOT NULL DEFAULT '', -- normalized keyword and tag text
-    search_headings     TEXT NOT NULL DEFAULT '', -- normalized headings
-    search_body         TEXT NOT NULL DEFAULT '', -- UTF-8 prefix, at most 256 KiB
+    search_keywords     TEXT NOT NULL DEFAULT '',
+    search_headings     TEXT NOT NULL DEFAULT '',
+    search_body         TEXT NOT NULL DEFAULT '',
     token_estimate      INTEGER NOT NULL,
     heading_index_json  TEXT NOT NULL DEFAULT '[]',
-    resources_json      TEXT NOT NULL DEFAULT '[]', -- [{rel_path, kind, sha256, bytes}]
+    resources_json      TEXT NOT NULL DEFAULT '[]',
+    is_pinned           INTEGER NOT NULL DEFAULT 0,
+    is_muted            INTEGER NOT NULL DEFAULT 0,
     mtime_ns            INTEGER NOT NULL,
     indexed_at_ms       INTEGER NOT NULL,
     UNIQUE (scope_root_id, skill_id),
@@ -126,8 +130,6 @@ CREATE TABLE skills (
 
 CREATE INDEX idx_skills_active_lookup ON skills(skill_id, is_active, scope_root_id);
 
--- 3. Stored-content FTS5 table synced transactionally with `skills`
---    (Ordinary content-storing FTS5 table, NOT external/contentless.)
 CREATE VIRTUAL TABLE skills_fts USING fts5(
     scope_root_id UNINDEXED,
     skill_id UNINDEXED,
@@ -154,10 +156,6 @@ CREATE TRIGGER trg_skills_fts_delete AFTER DELETE ON skills BEGIN
     DELETE FROM skills_fts WHERE rowid = old.rowid_id;
 END;
 
--- Indexer uses INSERT ... ON CONFLICT DO UPDATE on skills, including search_* projections.
--- Root cascades use the same delete trigger. No direct writes to skills_fts.
-
--- 4. Library validation diagnostics
 CREATE TABLE skill_issues (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     scope_root_id       TEXT NOT NULL REFERENCES skill_roots(scope_root_id) ON DELETE CASCADE,
@@ -171,34 +169,34 @@ CREATE TABLE skill_issues (
     detected_at_ms      INTEGER NOT NULL
 );
 
--- 5. Harness-namespaced session registry
 CREATE TABLE sessions (
-    session_pk          TEXT PRIMARY KEY,          -- opaque internal ID (e.g. sha256(harness_id||0x00||host_session_id))
-    harness_id          TEXT NOT NULL,             -- codex | antigravity | claude | cursor | ...
-    host_session_id     TEXT NOT NULL,             -- raw host-issued ID (never used alone as PK)
-    project_key         TEXT NOT NULL,             -- sha256(canonical git common dir or root)
+    session_pk          TEXT PRIMARY KEY,
+    harness_id          TEXT NOT NULL,
+    host_session_id     TEXT NOT NULL,
+    project_key         TEXT NOT NULL,
     worktree_path       TEXT NOT NULL,
     context_generation  INTEGER NOT NULL DEFAULT 1,
     active_phase        TEXT NOT NULL DEFAULT 'idle',
-    last_topic_sig_json TEXT,                      -- NULL = absent; '[]' is a valid signature
+    semantic_anchor_json TEXT,
+    last_topic_sig_json TEXT,
     project_ctx_hash    TEXT,
     parent_session_pk   TEXT REFERENCES sessions(session_pk) ON DELETE SET NULL,
     is_pinned           INTEGER NOT NULL DEFAULT 0,
     muted_skills_json   TEXT NOT NULL DEFAULT '[]',
     pinned_skills_json  TEXT NOT NULL DEFAULT '[]',
     next_turn_seq       INTEGER NOT NULL DEFAULT 1 CHECK (next_turn_seq >= 1),
-    posts_sent          INTEGER NOT NULL DEFAULT 0 CHECK (posts_sent >= 0), -- durable lifetime POST count
+    posts_sent          INTEGER NOT NULL DEFAULT 0 CHECK (posts_sent >= 0),
     last_prompt_event_ts_ms INTEGER NOT NULL DEFAULT -1,
     last_applied_turn_seq INTEGER NOT NULL DEFAULT 0,
-    last_admitted_batch_key TEXT,                  -- last admitted authorized batch identity for debounce
+    last_admitted_batch_key TEXT,
     last_admitted_ms    INTEGER NOT NULL DEFAULT -1,
     topic_reset_pending INTEGER NOT NULL DEFAULT 1 CHECK (topic_reset_pending IN (0, 1)),
-    touch_strong_mask   INTEGER NOT NULL DEFAULT 0, -- bounded 64-bit TouchSet strong domain mask
-    touch_weak_mask     INTEGER NOT NULL DEFAULT 0, -- bounded 64-bit TouchSet weak domain mask
+    touch_strong_mask   INTEGER NOT NULL DEFAULT 0,
+    touch_weak_mask     INTEGER NOT NULL DEFAULT 0,
     touch_covered_mask  INTEGER NOT NULL DEFAULT 0,
     touch_revision      INTEGER NOT NULL DEFAULT 0 CHECK (touch_revision >= 0),
-    touch_expires_ms    INTEGER NOT NULL DEFAULT 0, -- non-sliding 5-min window from first touch
-    watermark_ms        INTEGER NOT NULL DEFAULT -1, -- inclusive cutoff on authenticated immutable event time
+    touch_expires_ms    INTEGER NOT NULL DEFAULT 0,
+    watermark_ms        INTEGER NOT NULL DEFAULT -1,
     created_at_ms       INTEGER NOT NULL,
     updated_at_ms       INTEGER NOT NULL,
     UNIQUE (harness_id, host_session_id)
@@ -206,7 +204,6 @@ CREATE TABLE sessions (
 
 CREATE INDEX idx_sessions_project ON sessions(project_key, updated_at_ms DESC);
 
--- 6. Unified session delivery state machine (scoped to resolved (scope_root_id, skill_id))
 CREATE TABLE session_skill_states (
     session_pk           TEXT NOT NULL REFERENCES sessions(session_pk) ON DELETE CASCADE,
     scope_root_id        TEXT NOT NULL,
@@ -217,36 +214,37 @@ CREATE TABLE session_skill_states (
                              'discovered', 'eligible', 'recommended',
                              'load_requested', 'delivered', 'unknown', 'stale'
                          )),
-    last_invocation_id   TEXT,                      -- live pending invocation only
+    last_invocation_id   TEXT,
     pending_channel      TEXT CHECK (pending_channel IN ('mcp', 'cli', 'native_read')),
-    pending_file_sha256  TEXT,                      -- digest of full canonical bytes staged for output
+    pending_file_sha256  TEXT,
     pending_total_bytes  INTEGER,
     pending_is_full      INTEGER CHECK (pending_is_full IN (0, 1)),
     pending_deadline_ms  INTEGER,
     re_entry_armed       INTEGER NOT NULL DEFAULT 0 CHECK (re_entry_armed IN (0, 1)),
     last_recommended_turn_seq INTEGER,
     last_applied_turn_seq INTEGER NOT NULL DEFAULT 0,
-    last_probability_bps INTEGER,                   -- integer basis points [0..10000]
-    ema_probability_bps  INTEGER,                   -- smoothed score in basis points [0..10000]
+    last_probability_bps INTEGER,
+    ema_probability_bps  INTEGER,
     last_tier            TEXT CHECK (last_tier IN ('required', 'optional', 'none')),
-    last_verdict_status  TEXT,                      -- scored | no_skill_needed | unavailable
+    last_verdict_status  TEXT,
     last_reason          TEXT,
     delivered_via        TEXT CHECK (delivered_via IN ('mcp', 'cli', 'native_read')),
     delivered_at_ms      INTEGER,
     recommended_at_ms    INTEGER,
     recommended_count    INTEGER NOT NULL DEFAULT 0,
+    pending_tool_id      TEXT,
+    score_eligible       INTEGER,
     updated_at_ms        INTEGER NOT NULL,
     PRIMARY KEY (session_pk, scope_root_id, skill_id)
 );
 
--- 7. Turn verdicts (non-colliding turn_key includes host turn ID or monotonic seq)
 CREATE TABLE verdict_ledger (
     session_pk          TEXT NOT NULL REFERENCES sessions(session_pk) ON DELETE CASCADE,
     turn_key            TEXT NOT NULL CHECK (turn_key GLOB 'host:?*' OR turn_key GLOB 'syn:?*'),
     context_generation  INTEGER NOT NULL,
     turn_seq            INTEGER NOT NULL,
     status              TEXT NOT NULL CHECK (status IN ('scored', 'no_skill_needed', 'unavailable')),
-    method              TEXT NOT NULL,             -- noul | choice | fts5 | none
+    method              TEXT NOT NULL,
     reason              TEXT NOT NULL DEFAULT '',
     required_json       TEXT NOT NULL DEFAULT '[]',
     optional_json       TEXT NOT NULL DEFAULT '[]',
@@ -264,35 +262,43 @@ CREATE TABLE turn_reservations (
     prompt_event_id     TEXT NOT NULL,
     event_ts_ms         INTEGER NOT NULL CHECK (event_ts_ms >= 0),
     request_sha256      TEXT NOT NULL,
-    scorer_owner        TEXT,                      -- active single-flight owner for this turn
+    scorer_owner        TEXT,
+    catalog_revision    INTEGER NOT NULL,
+    finalized           INTEGER NOT NULL DEFAULT 0,
     turn_posts_sent     INTEGER NOT NULL DEFAULT 0 CHECK (turn_posts_sent >= 0),
+    owner_expires_ms    INTEGER,
+    substantive         INTEGER NOT NULL DEFAULT 1 CHECK (substantive IN (0, 1)),
+    reset_pending       INTEGER NOT NULL DEFAULT 0 CHECK (reset_pending IN (0, 1)),
     PRIMARY KEY (session_pk, context_generation, turn_key),
     UNIQUE (session_pk, context_generation, turn_seq),
     UNIQUE (session_pk, prompt_event_id)
 );
 
--- Durable per-attempt physical POST debits for rolling 60s endpoint limits
 CREATE TABLE endpoint_debits (
     endpoint_key        TEXT NOT NULL,
     charged_ms          INTEGER NOT NULL CHECK (charged_ms >= 0),
     operation_id        TEXT NOT NULL,
     ordinal             INTEGER NOT NULL CHECK (ordinal >= 0),
+    permit_id           INTEGER NOT NULL UNIQUE,
+    scope_json          TEXT NOT NULL,
+    fence_json          TEXT NOT NULL,
+    completed           INTEGER NOT NULL DEFAULT 0,
+    embargo_json        TEXT,
     PRIMARY KEY (endpoint_key, operation_id, ordinal)
 );
 
 CREATE INDEX idx_endpoint_debits_window ON endpoint_debits(endpoint_key, charged_ms);
 
--- Per-operation POST ceiling ledger (doctor probes, unbound searches, online eval)
 CREATE TABLE operation_usage (
     operation_id        TEXT PRIMARY KEY,
     operation_kind      TEXT NOT NULL CHECK (operation_kind IN ('doctor_probe', 'unbound_search', 'bound_search', 'online_eval')),
     endpoint_key        TEXT NOT NULL,
     posts_sent          INTEGER NOT NULL DEFAULT 0 CHECK (posts_sent >= 0),
     created_at_ms       INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    updated_at_ms       INTEGER NOT NULL CHECK (updated_at_ms >= 0)
+    updated_at_ms       INTEGER NOT NULL CHECK (updated_at_ms >= 0),
+    aggregate_id        TEXT
 );
 
--- 8. Deduplicated hook event receipt log (single-transaction with FSM + state_events)
 CREATE TABLE processed_events (
     session_pk          TEXT NOT NULL REFERENCES sessions(session_pk) ON DELETE CASCADE,
     event_id            TEXT NOT NULL,
@@ -309,35 +315,33 @@ CREATE TABLE retired_sessions (
     PRIMARY KEY (harness_id, host_session_id)
 );
 
--- 9. Cross-process System One circuit breaker with atomic half-open probe leasing
 CREATE TABLE circuit_breaker (
-    endpoint_key         TEXT PRIMARY KEY,         -- canonical endpoint identity digest
+    endpoint_key         TEXT PRIMARY KEY,
     state                TEXT NOT NULL CHECK (state IN ('closed', 'open', 'half_open')),
     consecutive_fails    INTEGER NOT NULL DEFAULT 0,
     open_until_ms        INTEGER NOT NULL DEFAULT 0,
-    retry_until_ms       INTEGER NOT NULL DEFAULT 0, -- monotone HTTP 429 Retry-After embargo
-    probe_owner          TEXT,                     -- unique PID/UUID of active half-open probe owner
+    retry_until_ms       INTEGER NOT NULL DEFAULT 0,
+    probe_owner          TEXT,
     probe_lease_until_ms INTEGER NOT NULL DEFAULT 0,
-    probe_epoch          INTEGER NOT NULL DEFAULT 0, -- monotonic fence token rejecting stale completions
+    probe_epoch          INTEGER NOT NULL DEFAULT 0,
     trip_origin          TEXT CHECK (trip_origin IN ('auth', 'transport')),
+    opened_at_ms        INTEGER,
     last_error_kind      TEXT,
     last_error_at_ms     INTEGER,
     last_success_at_ms   INTEGER,
     updated_at_ms        INTEGER NOT NULL
 );
 
--- 10. Monotonic durable change feed for SSE & companion UI resync
 CREATE TABLE state_events (
-    event_seq           INTEGER PRIMARY KEY AUTOINCREMENT, -- SSE `id:` cursor
+    event_seq           INTEGER PRIMARY KEY AUTOINCREMENT,
     session_pk          TEXT,
-    event_type          TEXT NOT NULL,             -- skill_state_changed | scorer_health_changed | library_updated | token_metrics_updated
-    payload_json        TEXT NOT NULL,             -- redacted JSON delta only
+    event_type          TEXT NOT NULL,
+    payload_json        TEXT NOT NULL,
     created_at_ms       INTEGER NOT NULL
 );
 
 CREATE INDEX idx_state_events_session ON state_events(session_pk, event_seq);
 
--- 11. Durable feed boundaries; keep this singleton through pruning.
 CREATE TABLE state_event_bounds (
     singleton           INTEGER PRIMARY KEY CHECK (singleton = 1),
     pruned_through      INTEGER NOT NULL DEFAULT 0,
@@ -345,10 +349,9 @@ CREATE TABLE state_event_bounds (
 );
 INSERT INTO state_event_bounds(singleton) VALUES (1);
 
--- 12. Companion control receipts
 CREATE TABLE idempotency_receipts (
     principal_id        TEXT NOT NULL,
-    operation           TEXT NOT NULL,             -- HTTP method + normalized route and target
+    operation           TEXT NOT NULL,
     idempotency_key     TEXT NOT NULL,
     request_sha256      TEXT NOT NULL,
     http_status         INTEGER NOT NULL,
@@ -372,7 +375,6 @@ CREATE TABLE control_operations (
     updated_at_ms    INTEGER NOT NULL
 );
 
--- 13. Lightweight anonymized telemetry aggregates (no raw prompts/secrets)
 CREATE TABLE telemetry_events (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     session_pk          TEXT,
@@ -387,6 +389,34 @@ CREATE TABLE telemetry_events (
 );
 
 CREATE INDEX idx_telemetry_time ON telemetry_events(created_at_ms DESC);
+
+CREATE UNIQUE INDEX idx_one_prompt_owner ON turn_reservations(session_pk, context_generation)
+WHERE scorer_owner IS NOT NULL;
+
+CREATE TABLE lifecycle_receipts (
+    event_key TEXT PRIMARY KEY,
+    occurrence TEXT NOT NULL
+);
+
+CREATE TABLE native_origins (
+    session_pk TEXT NOT NULL REFERENCES sessions(session_pk) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    tool_id TEXT NOT NULL,
+    invocation_id INTEGER NOT NULL,
+    terminal TEXT,
+    PRIMARY KEY(session_pk, generation, tool_id)
+);
+
+CREATE TABLE permit_clock (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    next_id INTEGER NOT NULL
+);
+INSERT INTO permit_clock VALUES (1, 1);
+
+CREATE TABLE endpoint_clocks (
+    endpoint_key TEXT PRIMARY KEY,
+    last_clock_ms INTEGER NOT NULL CHECK (last_clock_ms >= 0)
+);
 ```
 
 ### Deterministic Per-Project Shadowing Resolution

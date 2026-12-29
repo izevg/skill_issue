@@ -5,8 +5,9 @@ pub mod config;
 pub mod ledger;
 
 pub use cache::{
-    AbstractCacheKey, CacheBatch, CachedObservation, ChoiceGroup, OrderedCandidateKey,
-    batch_complete_and_valid, cache_is_fresh,
+    AbstractCacheKey, CacheBatch, CachedObservation, ChoiceCandidateObservation, ChoiceGroup,
+    ChoiceGroupObservation, NoulObservation, OrderedCandidateKey, ScoredObservations,
+    batch_complete_and_valid, cache_is_fresh, resolve_observations,
 };
 pub use config::{
     InvocationConfig, InvocationProfile, PostLimit, ProjectInvocationOverride, is_stable_ack,

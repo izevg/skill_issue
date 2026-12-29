@@ -4,8 +4,7 @@ use rusqlite::{Connection, params};
 use skill_issue_application::{
     ApplicationError,
     ports::{
-        CatalogPublishOutcome, CatalogPublishRequest, ClockPort, IndexedSkillRecord, RootKind,
-        ScopedSkillRoot,
+        CatalogPublishOutcome, CatalogPublishRequest, IndexedSkillRecord, RootKind, ScopedSkillRoot,
     },
 };
 use skill_issue_domain::{
@@ -15,15 +14,25 @@ use skill_issue_domain::{
 
 use super::text::SearchText;
 use super::{IssueValue, ResourceRow, revision};
-use crate::{
-    clock::SystemClock,
-    sqlite_store::{encode, feed, session, sql_error},
-};
+use crate::sqlite_store::{encode, feed, session, sql_error};
+
+fn persist_updated_sessions(
+    db: &Connection,
+    registry: &skill_issue_domain::session::SessionRegistry,
+    now: u64,
+) -> Result<(), ApplicationError> {
+    for (key, state) in &registry.sessions {
+        session::save_bindings(db, state, now)?;
+        session::save_native_origins(db, registry, key)?;
+    }
+    Ok(())
+}
 
 pub(in crate::sqlite_store) fn publish(
     db: &Connection,
     request: &CatalogPublishRequest,
     search: &[SearchText],
+    now: u64,
 ) -> Result<CatalogPublishOutcome, ApplicationError> {
     let current = revision(db)?;
     if current != request.expected_revision {
@@ -39,11 +48,8 @@ pub(in crate::sqlite_store) fn publish(
             "Invalid catalog revision or inconsistent records".into(),
         ));
     }
-    let now = SystemClock.now_ms();
     replace_index(db, request, search, now)?;
-    for state in registry.sessions.values() {
-        session::save_bindings(db, state, now)?;
-    }
+    persist_updated_sessions(db, &registry, now)?;
     let next = request.catalog.revision;
     publish_revision(db, next, now)?;
     Ok(CatalogPublishOutcome::Published { revision: next })
@@ -82,19 +88,28 @@ fn publish_revision(db: &Connection, next: u64, now: u64) -> Result<(), Applicat
 }
 
 fn catalog_consistent(request: &CatalogPublishRequest) -> bool {
+    let roots: BTreeMap<&str, &ScopedSkillRoot> = request
+        .roots
+        .iter()
+        .map(|root| (root.scope_root_id.as_str(), root))
+        .collect();
     let projection = request
         .records
         .iter()
-        .map(|row| {
-            (
+        .filter_map(|row| {
+            let root = roots.get(row.key.scope_root_id.as_str())?;
+            Some((
                 row.key.slot_id(),
                 CatalogEntry {
                     key: row.key.clone(),
                     digest: row.digest.clone(),
                     bytes: row.bytes,
                     available: row.available,
+                    scope_priority: root.priority,
+                    project_key: root.project_key.clone(),
+                    rel_path: row.rel_path.clone(),
                 },
-            )
+            ))
         })
         .collect::<BTreeMap<_, _>>();
     projection.len() == request.records.len() && projection == request.catalog.entries

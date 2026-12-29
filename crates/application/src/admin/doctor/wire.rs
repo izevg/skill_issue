@@ -1,11 +1,32 @@
 //! Classification of authenticated synthetic probe responses.
 
-use skill_issue_domain::breaker::{CompletionOutcome, parse_retry_after};
+use skill_issue_domain::breaker::{CompletionOutcome, RetryAfterDiagnostic, parse_retry_after};
 
 use super::ProbeStatus;
 use super::probe_degraded_or_err;
 use crate::ApplicationError;
 use crate::ports::{ProbeMode, ScorerWireOutcome};
+
+fn classify_429_probe(
+    retry_after_raw: Option<&str>,
+    strict: bool,
+    now_i64: i64,
+    cooldown_ms: i64,
+) -> (CompletionOutcome, Result<ProbeStatus, ApplicationError>) {
+    let parsed = retry_after_raw.map(|h| parse_retry_after(h, now_i64, cooldown_ms));
+    let delta = parsed.map(|(ms, _)| ms);
+    let detail = if parsed.is_some_and(|(_, d)| d == RetryAfterDiagnostic::OverflowSaturated) {
+        "HTTP 429 during doctor probe (retry_after_overflow_saturated)"
+    } else {
+        "HTTP 429 during doctor probe"
+    };
+    (
+        CompletionOutcome::Http429 {
+            retry_after_ms: delta,
+        },
+        probe_degraded_or_err(strict, "rate_limited", detail),
+    )
+}
 
 pub(super) fn classify_probe_wire(
     wire: ScorerWireOutcome,
@@ -46,15 +67,7 @@ pub(super) fn classify_probe_wire(
             Err(ApplicationError::ScorerTransportPolicyDenied(detail)),
         ),
         ScorerWireOutcome::Http429 { retry_after_raw } => {
-            let delta = retry_after_raw
-                .as_deref()
-                .map(|h| parse_retry_after(h, now_i64, cooldown_ms).0);
-            (
-                CompletionOutcome::Http429 {
-                    retry_after_ms: delta,
-                },
-                probe_degraded_or_err(strict, "rate_limited", "HTTP 429 during doctor probe"),
-            )
+            classify_429_probe(retry_after_raw.as_deref(), strict, now_i64, cooldown_ms)
         }
         other => classify_transient_probe_wire(other, strict),
     }

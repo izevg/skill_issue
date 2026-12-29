@@ -3,13 +3,12 @@ use super::*;
 use std::cell::Cell;
 
 use skill_issue_application::ApplicationError;
-use skill_issue_application::ports::{ConfigPort, GlobalConfig, NoulChunkRequest};
+use skill_issue_application::ports::{ConfigPort, GlobalConfig};
 use skill_issue_domain::governor::ProjectInvocationOverride;
 
 use crate::fixtures::mock_scorer::NoulCallback;
 
 mod privacy;
-mod races;
 
 struct LivePolicy<'a> {
     base: &'a StaticConfig,
@@ -42,7 +41,7 @@ impl ConfigPort for LivePolicy<'_> {
 
 #[test]
 fn audit_choice_cache_requires_fresh_policy_check() -> Result<(), String> {
-    let h = PushHarness::new("choice-policy", 1_000)?;
+    let h = PushHarness::new(1_000)?;
     let revoked = Cell::new(false);
     let config = LivePolicy {
         base: &h.cfg,
@@ -75,7 +74,7 @@ fn audit_choice_cache_requires_fresh_policy_check() -> Result<(), String> {
         rendered_state: &state,
         candidates: &candidates,
     });
-    h.cache.entries.borrow_mut().push(CacheBatch {
+    let batch = CacheBatch {
         key,
         created_ms: 1_000,
         ttl_ms: 300_000,
@@ -85,7 +84,8 @@ fn audit_choice_cache_requires_fresh_policy_check() -> Result<(), String> {
             group_id: 0,
             none_bps: Some(1_000),
         }],
-    });
+    };
+    h.cache.entries.borrow_mut().push(batch);
     h.scorer.set_noul(
         vec![0],
         ScorerWireOutcome::Unsupported {
@@ -110,7 +110,7 @@ fn audit_choice_cache_requires_fresh_policy_check() -> Result<(), String> {
 }
 
 fn seed_expired_breaker(h: &PushHarness, key: &str) {
-    h.store.breakers.borrow_mut().insert(
+    h.store.breakers.set(
         key.into(),
         BreakerState {
             mode: BreakerMode::Open,
@@ -123,45 +123,40 @@ fn seed_expired_breaker(h: &PushHarness, key: &str) {
 
 #[test]
 fn half_open_dispatch_clamps_deadline_and_takeover_discards_completion() -> Result<(), String> {
-    use skill_issue_application::ports::{ClaimProbeRequest, StateStorePort};
+    use skill_issue_application::ports::{ClaimedProbe, FenceResult};
+    use skill_issue_domain::breaker::ProbeLease;
 
-    let mut h = PushHarness::new("probe-takeover", 1_000)?;
+    let mut h = PushHarness::new(1_000)?;
     h.cfg.global.breaker.probe_lease_ms = 100;
     let endpoint = h.endpoint()?;
     let key = endpoint.canonical_identity();
     seed_expired_breaker(&h, key);
+    let half_open = BreakerState {
+        mode: BreakerMode::HalfOpen(ProbeLease {
+            owner: "op-1000-0".into(),
+            epoch: 1,
+            lease_until_ms: 1_100,
+        }),
+        epoch: 1,
+        open_until_ms: 900,
+        trip_origin: Some(TripOrigin::Transport),
+        ..BreakerState::closed()
+    };
+    h.store.probe_replies.set(
+        (FIRST.into(), 1_000),
+        Some(ClaimedProbe {
+            epoch: 1,
+            breaker: half_open,
+            owner: "op-1000-0".into(),
+        }),
+    );
+    h.store
+        .completions
+        .set((FIRST.into(), 1), FenceResult::StaleFence);
     h.scorer
         .set_noul(vec![0], MockScorer::score_single(0, 7_500));
-    let takeover = Cell::new(Ok(None));
-    let before_reply = |_: &NoulChunkRequest| {
-        h.clock.set(1_101);
-        takeover.set(
-            h.store
-                .claim_breaker_probe(&ClaimProbeRequest {
-                    endpoint_key: key.into(),
-                    params: h.cfg.global.breaker,
-                    owner: "second-owner".into(),
-                    now_ms: 1_101,
-                })
-                .map(|claimed| claimed.map(|probe| probe.epoch)),
-        );
-    };
-    let scorer = NoulCallback {
-        scorer: &h.scorer,
-        before_reply: &before_reply,
-    };
-    let deps = PushDeps {
-        store: &h.store,
-        cache: &h.cache,
-        scorer: &scorer,
-        config: &h.cfg,
-        clock: &h.clock,
-    };
 
-    let outcome = handle_user_prompt(
-        &deps,
-        &prompt_req(h.sref.clone(), "p1", "Tune query", 1_000),
-    );
+    let outcome = h.send("p1", "Tune query", 1_000);
 
     assert!(matches!(
         outcome,
@@ -173,21 +168,18 @@ fn half_open_dispatch_clamps_deadline_and_takeover_discards_completion() -> Resu
     let call = &h.scorer.noul_calls.borrow()[0];
     assert_eq!(call.deadline_ms, 1_100);
     assert_eq!(call.fence.lease_until_ms, Some(1_100));
-    assert_eq!(takeover.into_inner(), Ok(Some(2)));
     assert_eq!(*h.cache.put_calls.borrow(), 0);
     Ok(())
 }
 
 #[test]
 fn stale_closed_epoch_refuses_dispatch() -> Result<(), String> {
-    let h = PushHarness::new("closed-epoch", 1_000)?;
-    let endpoint = h.endpoint()?;
-    h.store.admission_breaker_override.borrow_mut().insert(
-        endpoint.canonical_identity().into(),
-        BreakerState {
-            epoch: 2,
-            ..BreakerState::closed()
-        },
+    let h = PushHarness::new(1_000)?;
+    h.store.admissions.set(
+        (FIRST.into(), prompt(&h.sref, 1), 1),
+        Ok(skill_issue_application::ports::PermitAdmission::Denied(
+            SkipReason::BreakerDenied,
+        )),
     );
 
     let outcome = h.send("p1", "Tune query", 1_000);
@@ -206,12 +198,40 @@ fn stale_closed_epoch_refuses_dispatch() -> Result<(), String> {
 
 #[test]
 fn half_open_admission_store_error_releases_the_owned_lease() -> Result<(), String> {
-    let h = PushHarness::new("probe-debit-failure", 1_000)?;
+    use skill_issue_application::ports::ClaimedProbe;
+    use skill_issue_domain::breaker::{CompletionOutcome, ProbeLease};
+
+    let h = PushHarness::new(1_000)?;
     let endpoint = h.endpoint()?;
     let key = endpoint.canonical_identity();
     seed_expired_breaker(&h, key);
-    *h.store.fail_admit.borrow_mut() =
-        Some(ApplicationError::StoreUnavailable("debit failed".into()));
+    let half_open = BreakerState {
+        mode: BreakerMode::HalfOpen(ProbeLease {
+            owner: "op-1000-0".into(),
+            epoch: 1,
+            lease_until_ms: 11_000,
+        }),
+        epoch: 1,
+        open_until_ms: 900,
+        trip_origin: Some(TripOrigin::Transport),
+        ..BreakerState::closed()
+    };
+    h.store.probe_replies.set(
+        (FIRST.into(), 1_000),
+        Some(ClaimedProbe {
+            epoch: 1,
+            breaker: half_open,
+            owner: "op-1000-0".into(),
+        }),
+    );
+    h.store.completions.set(
+        (FIRST.into(), 1),
+        skill_issue_application::ports::FenceResult::Accepted(BreakerState::closed()),
+    );
+    h.store.admissions.set(
+        (FIRST.into(), prompt(&h.sref, 1), 1),
+        Err(ApplicationError::StoreUnavailable("debit failed".into())),
+    );
 
     let outcome = h.send("p1", "Tune query", 1_000);
 
@@ -222,10 +242,10 @@ fn half_open_admission_store_error_releases_the_owned_lease() -> Result<(), Stri
             ..
         }
     ));
-    assert_eq!(h.store.breakers.borrow()[key].mode, BreakerMode::Open);
-    assert_eq!(h.store.breakers.borrow()[key].epoch, 2);
+    let finalized = h.store.finalized.borrow();
+    assert_eq!(finalized.len(), 1);
+    assert_eq!(finalized[0].outcome, CompletionOutcome::LocalPolicyDenied);
     assert_eq!(h.scorer.total_posts(), 0);
     assert_eq!(*h.cache.put_calls.borrow(), 0);
-    assert!(h.store.inflight_owners.borrow().is_empty());
     Ok(())
 }

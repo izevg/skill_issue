@@ -22,6 +22,14 @@ pub struct SelfUpdater {
     releases: github::Releases,
 }
 
+struct UnlockOnDrop(fs::File);
+
+impl Drop for UnlockOnDrop {
+    fn drop(&mut self) {
+        let _unlock_best_effort = self.0.unlock(); // invariant: OS closes fd on drop if unlock fails
+    }
+}
+
 impl SelfUpdater {
     pub fn new(
         cache_dir: impl Into<PathBuf>,
@@ -51,6 +59,7 @@ impl SelfUpdater {
     ) -> Result<T, ApplicationError> {
         let lock = self.lifecycle_file()?;
         lock.try_lock().map_err(failed)?;
+        let _guard = UnlockOnDrop(lock);
         operation()
     }
 
@@ -79,10 +88,12 @@ impl UpdatePort for SelfUpdater {
     ) -> Result<(), ApplicationError> {
         let lifecycle = self.lifecycle_file()?;
         lifecycle.lock_shared().map_err(failed)?;
+        let _lifecycle_guard = UnlockOnDrop(lifecycle);
         let dir = self.cache_dir.join("update");
         fs::create_dir_all(&dir).map_err(failed)?;
         let update = state::lock_file(&dir.join("update.lock"))?;
         update.lock().map_err(failed)?;
+        let _update_guard = UnlockOnDrop(update);
         let mut locked = Locked {
             updater: self,
             dir,
@@ -99,6 +110,7 @@ impl UpdatePort for SelfUpdater {
         if !state::try_shared(&lifecycle)? {
             return Ok(None);
         }
+        let _lifecycle_guard = UnlockOnDrop(lifecycle);
         let dir = self.cache_dir.join("update");
         if !dir.try_exists().map_err(failed)? {
             return Ok(None);
@@ -107,6 +119,7 @@ impl UpdatePort for SelfUpdater {
         if !state::try_exclusive(&update)? {
             return Ok(None);
         }
+        let _update_guard = UnlockOnDrop(update);
         state::claim(&dir, claim_key)
     }
 }

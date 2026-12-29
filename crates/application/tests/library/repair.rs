@@ -18,6 +18,12 @@ fn seed_broken_skill(fs: &MemoryFs) -> String {
     let root_id = ObjId { dev: 1, ino: 1 };
     let file_id = ObjId { dev: 1, ino: 11 };
     let body = "# Plain body without frontmatter\n";
+    let plan_preimage = format!(
+        "skill-repair-v1:1:11:6:global17:/home/dev/.agents22:skills/broken/SKILL.md64:{PRE_SHA}64:{POST_SHA}"
+    );
+    fs.set_digest(body.as_bytes(), PRE_SHA);
+    fs.set_digest(REPAIRED.as_bytes(), POST_SHA);
+    fs.set_digest(plan_preimage.into_bytes(), PLAN_ID);
     let sha = fs.sha256_hex(body.as_bytes());
     fs.files.borrow_mut().insert(
         "skills/broken/SKILL.md".into(),

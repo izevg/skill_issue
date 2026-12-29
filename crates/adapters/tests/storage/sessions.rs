@@ -2,60 +2,115 @@ use std::{fs, path::Path};
 
 #[path = "sessions/catalog.rs"]
 mod catalog;
+#[path = "sessions/delivery.rs"]
+mod delivery;
 #[path = "sessions/lifecycle.rs"]
 mod lifecycle;
+#[path = "sessions/migrations.rs"]
+mod migrations;
 
 use skill_issue_adapters::{library_fs::ContainedLibraryFs, sqlite_store::SqliteStore};
 use skill_issue_application::{
     library::index::{IndexDeps, index_library},
     ports::{
-        IndexedSkillRecord, LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit,
-        LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, RootKind, ScopedSkillRoot,
-        SessionEventMeta, StateStorePort,
+        ClaimPromptOwnerRequest, FenceResult, IndexedSkillRecord, LifecycleCommitOutcome,
+        LifecycleTransition, PromptOwnerOutcome, ReservePromptRequest, RootKind, ScopedSkillRoot,
+        ScoredTurnCommit, SessionEventMeta, StateStorePort,
     },
 };
 use skill_issue_domain::{
-    governor::read_guard::{
-        NativeOrigin, NativePromotionInput, ReadClass, Visibility, verify_native_promotion,
-    },
-    session::{
-        BindingStatus, DeliveryChannel, PendingSlot, SessionRef, TerminalPayload, TransitionOutcome,
-    },
+    activation::{Candidate, PolicyParams, ScoreProvenance, Tier},
+    governor::TouchSet,
+    session::{SESSION_RETIRE_TTL_MS, ScoreObservation, ScoredCandidateInput, SessionRef},
 };
 
 use super::{TestResult, database, session, start};
 
+fn scored_candidate(row: &IndexedSkillRecord) -> ScoredCandidateInput {
+    ScoredCandidateInput {
+        key: row.key.clone(),
+        observation: ScoreObservation {
+            score_bps: 8_000,
+            ema_bps: 8_000,
+            tier: Tier::Required,
+            eligible: true,
+        },
+        candidate: Candidate {
+            scope_root_id: row.key.scope_root_id.clone(),
+            skill_id: row.key.skill_id.clone(),
+            rel_path: row.rel_path.clone(),
+            scope_priority: row.scope_priority,
+            name: row.name.clone(),
+            ema_bps: 8_000,
+            raw_bps: 8_000,
+            score_prov: Some(ScoreProvenance::Noul),
+            prev_tier: Tier::None,
+            eligible_base: true,
+            workflow_only: false,
+            push_emission_eligible: true,
+            pinned: false,
+            muted: false,
+            requires: Vec::new(),
+            conflicts_with: Vec::new(),
+        },
+    }
+}
+
+fn reserve_and_claim_turn(
+    store: &SqliteStore,
+    session: &SessionRef,
+    at_ms: i64,
+) -> TestResult<ReservePromptRequest> {
+    let prompt = ReservePromptRequest {
+        session: session.clone(),
+        prompt_id: "prompt".into(),
+        host_turn_id: None,
+        request_digest: "prompt-digest".into(),
+        event_ts_ms: at_ms,
+        substantive: true,
+        reset_pending: false,
+        owner_token: "turn-owner".into(),
+    };
+    store.reserve_and_claim_prompt(&prompt)?;
+    let claimed = store.claim_prompt_owner(&ClaimPromptOwnerRequest {
+        session: session.clone(),
+        prompt_id: prompt.prompt_id.clone(),
+        turn_seq: 1,
+        catalog_revision: 1,
+        owner_token: prompt.owner_token.clone(),
+        owner_lease_ms: 5_000,
+        substantive: true,
+        reset_pending: false,
+        event_ts_ms: at_ms,
+    })?;
+    if claimed != PromptOwnerOutcome::Claimed {
+        return Err(format!("Expected Claimed, got {claimed:?}").into());
+    }
+    Ok(prompt)
+}
+
 #[test]
 fn scoring_consumes_the_original_focus_and_preserves_newer_touches() -> TestResult {
-    use skill_issue_application::ports::{FenceResult, ReservePromptRequest, ScoredTurnCommit};
-    use skill_issue_domain::governor::TouchSet;
-
     // Arrange
-    let (_dir, store) = database()?;
-    let session = session()?;
-    start(&store, &session)?;
+    let (dir, store, clock) = database()?;
+    let (_root, session, row) = indexed_session(&store, dir.path())?;
     store.record_workspace_touch(&session, "old-window", TouchSet { strong: 8, weak: 0 }, 10)?;
     let onset = 300_010;
+    clock.set(onset);
     store.record_workspace_touch(
         &session,
         "first-read",
         TouchSet { strong: 1, weak: 0 },
         onset,
     )?;
+    clock.set(onset + 1);
     let snapshot = store
         .load_session_snapshot(&session, onset + 1)?
         .ok_or("Missing session")?;
-    let prompt = ReservePromptRequest {
-        session: session.clone(),
-        prompt_id: "prompt".into(),
-        request_digest: "prompt-digest".into(),
-        event_ts_ms: i64::try_from(onset + 2)?,
-        substantive: true,
-        reset_pending: false,
-        owner_token: "turn-owner".into(),
-    };
-    store.reserve_and_claim_prompt(&prompt)?;
-    let resumed = SqliteStore::open(store.path())?;
+    clock.set(onset + 2);
+    let prompt = reserve_and_claim_turn(&store, &session, i64::try_from(onset + 2)?)?;
+    clock.set(onset + 3);
+    let resumed = SqliteStore::open_with_clock(store.path(), clock.clone())?;
     resumed.record_workspace_touch(
         &session,
         "later-read",
@@ -66,16 +121,19 @@ fn scoring_consumes_the_original_focus_and_preserves_newer_touches() -> TestResu
         session: session.clone(),
         prompt_id: prompt.prompt_id,
         turn_seq: 1,
-        owner_token: prompt.owner_token,
-        catalog_revision: 0,
+        owner_token: Some(prompt.owner_token),
+        catalog_revision: 1,
         policy_revision: 1,
         endpoint_key: "judge".into(),
-        observations: Vec::new(),
-        final_list: Vec::new(),
+        candidates: vec![scored_candidate(&row)],
+        policy: PolicyParams::default(),
+        explicit_reask: false,
         focus: snapshot.focus,
+        used_strong_mask: 1,
+        used_weak_mask: 0,
         consume_focus: true,
-        reset_covered: false,
-        required_exit_bps: 5_000,
+        topic_reset: false,
+        goal_change: false,
         event_ts_ms: prompt.event_ts_ms,
         new_anchor: None,
         invalidate_anchor: false,
@@ -83,11 +141,12 @@ fn scoring_consumes_the_original_focus_and_preserves_newer_touches() -> TestResu
     };
     // Act
     let result = resumed.commit_scored_turn(&commit)?;
+    clock.set(onset + 4);
     let after = store
         .load_session_snapshot(&session, onset + 4)?
         .ok_or("Missing committed session")?;
     // Assert
-    assert_eq!(result, FenceResult::Accepted(()));
+    assert!(matches!(result, FenceResult::Accepted(_)));
     assert_eq!(after.focus.map(|focus| focus.strong()), Some(2));
     assert_eq!(after.weak_touch_mask, 4);
     assert!(after.has_material_delta);
@@ -122,10 +181,24 @@ fn index(store: &SqliteStore, dir: &Path, roots: &[ScopedSkillRoot]) -> TestResu
     Ok(())
 }
 
+fn indexed_session(
+    store: &SqliteStore,
+    dir: &Path,
+) -> TestResult<(ScopedSkillRoot, SessionRef, IndexedSkillRecord)> {
+    let target = session()?;
+    let root = scoped_root(dir, RootKind::Global, "global", 10, None)?;
+    index(store, dir, std::slice::from_ref(&root))?;
+    start(store, &target)?;
+    let record = store
+        .load_skill_record("/project", "format")?
+        .ok_or("Expected indexed skill")?;
+    Ok((root, target, record))
+}
+
 #[test]
 fn database_opens_real_wal_and_fts5() -> TestResult {
     // Arrange
-    let (_directory, store) = database()?;
+    let (_directory, store, _clock) = database()?;
     // Act
     let health = store.health_check()?;
     let external = rusqlite::Connection::open(store.path())?;
@@ -140,7 +213,7 @@ fn database_opens_real_wal_and_fts5() -> TestResult {
 #[test]
 fn fts5_returns_only_the_scoped_winner_with_bm25_evidence() -> TestResult {
     // Arrange
-    let (dir, store) = database()?;
+    let (dir, store, _clock) = database()?;
     let roots = [
         scoped_root(dir.path(), RootKind::Global, "global", 10, None)?,
         scoped_root(dir.path(), RootKind::Extra, "extra", 50, None)?,
@@ -169,26 +242,31 @@ fn fts5_returns_only_the_scoped_winner_with_bm25_evidence() -> TestResult {
 #[test]
 fn retired_session_cannot_be_revived_after_reopening_the_database() -> TestResult {
     // Arrange
-    let (_directory, store) = database()?;
+    let (_directory, store, clock) = database()?;
+    clock.set(1_000);
     let session = session()?;
     start(&store, &session)?;
+    let expire_at = 1_000 + SESSION_RETIRE_TTL_MS;
+    clock.set(u64::try_from(expire_at)?);
     let retire = LifecycleTransition::Retire(SessionEventMeta {
         session: session.clone(),
         source_id: "session-end".into(),
-        event_ts_ms: 20,
+        event_ts_ms: expire_at,
     });
-    store.apply_lifecycle(&retire)?;
-    let reopened = SqliteStore::open(store.path())?;
+    let retired = store.apply_lifecycle(&retire)?;
+    let reopened = SqliteStore::open_with_clock(store.path(), clock.clone())?;
+    clock.set(u64::try_from(expire_at + 10)?);
     let restart = LifecycleTransition::Start(SessionEventMeta {
         session: session.clone(),
         source_id: "another-start".into(),
-        event_ts_ms: 30,
+        event_ts_ms: expire_at + 10,
     });
     // Act
     let replay = reopened.apply_lifecycle(&retire)?;
     let attempt = reopened.apply_lifecycle(&restart)?;
-    let live = reopened.load_session_snapshot(&session, 31)?;
+    let live = reopened.load_session_snapshot(&session, u64::try_from(expire_at + 11)?)?;
     // Assert
+    assert_eq!(retired, LifecycleCommitOutcome::Applied);
     assert_eq!(replay, LifecycleCommitOutcome::CommittedReplay);
     assert_eq!(attempt, LifecycleCommitOutcome::Rejected);
     assert_eq!(live, None);
@@ -198,157 +276,23 @@ fn retired_session_cannot_be_revived_after_reopening_the_database() -> TestResul
 #[test]
 fn idle_session_pruning_creates_a_permanent_tombstone() -> TestResult {
     // Arrange
-    let (_directory, store) = database()?;
+    let (_directory, store, clock) = database()?;
+    clock.set(100);
     let session = session()?;
     start(&store, &session)?;
-    let at = 1 + 30 * 86_400_000;
+    let at = 100 + SESSION_RETIRE_TTL_MS;
+    clock.set(u64::try_from(at)?);
     let restart = LifecycleTransition::Start(SessionEventMeta {
         session,
         source_id: "late-start".into(),
         event_ts_ms: at + 1,
     });
     // Act
-    let pruned = store.prune_sessions(at)?;
+    let pruned = store.prune_sessions()?;
+    clock.set(u64::try_from(at + 1)?);
     let replay = store.apply_lifecycle(&restart)?;
     // Assert
     assert_eq!(pruned, 1);
     assert_eq!(replay, LifecycleCommitOutcome::Rejected);
-    Ok(())
-}
-
-fn indexed_session(
-    store: &SqliteStore,
-    dir: &Path,
-) -> TestResult<(ScopedSkillRoot, SessionRef, IndexedSkillRecord)> {
-    let target = session()?;
-    let root = scoped_root(dir, RootKind::Global, "global", 10, None)?;
-    index(store, dir, std::slice::from_ref(&root))?;
-    start(store, &target)?;
-    let record = store
-        .load_skill_record("/project", "format")?
-        .ok_or("Expected indexed skill")?;
-    Ok((root, target, record))
-}
-
-fn stage(root: ScopedSkillRoot, target: SessionRef, row: &IndexedSkillRecord) -> LoadStageCommit {
-    LoadStageCommit {
-        session: target.clone(),
-        key: row.key.clone(),
-        root,
-        rel_path: row.rel_path.clone(),
-        resources: row.resources.clone(),
-        event_ts_ms: 5,
-        slot: PendingSlot {
-            invocation_id: 42,
-            channel: DeliveryChannel::Mcp,
-            version_hash: row.key.version_hash.clone(),
-            generation: target.generation,
-            expected_bytes: row.bytes,
-            expected_digest: row.digest.clone(),
-            deadline_ms: 50,
-            whole_file: true,
-            tool_id: None,
-        },
-    }
-}
-
-#[test]
-fn load_delivery_requires_a_correlated_terminal_report_committed_to_disk() -> TestResult {
-    // Arrange
-    let (dir, store) = database()?;
-    let (root, target, row) = indexed_session(&store, dir.path())?;
-    let initial = store.stage_load_request(&stage(root, target.clone(), &row))?;
-    let commit = LoadTerminalCommit {
-        session: target.clone(),
-        key: row.key,
-        invocation_id: 42,
-        channel: DeliveryChannel::Mcp,
-        payload: TerminalPayload::FullSuccess {
-            digest: row.digest,
-            bytes: row.bytes,
-            receipt_ts_ms: 6,
-            whole_untransformed: true,
-        },
-        native_witness: None,
-        event_ts_ms: 7,
-    };
-    let reopened = SqliteStore::open(store.path())?;
-    // Act
-    let result = reopened.apply_load_terminal_report(&commit)?;
-    let snap = store
-        .load_session_snapshot(&target, 8)?
-        .ok_or("Missing session snapshot")?;
-    // Assert
-    assert_eq!(initial, LoadStageOutcome::Staged);
-    assert_eq!(result, TransitionOutcome::Applied);
-    assert_eq!(snap.bindings[0].status, BindingStatus::Delivered);
-    assert_eq!(snap.bindings[0].delivered_via, Some(DeliveryChannel::Mcp));
-    Ok(())
-}
-
-#[test]
-fn stage_rejects_a_digest_that_changed_after_reading_the_catalog() -> TestResult {
-    // Arrange
-    let (dir, store) = database()?;
-    let (root, target, row) = indexed_session(&store, dir.path())?;
-    let mut candidate = stage(root, target, &row);
-    candidate.slot.expected_digest = "inconsistent".into();
-    // Act
-    let result = store.stage_load_request(&candidate)?;
-    // Assert
-    assert_eq!(result, LoadStageOutcome::CatalogMismatch);
-    Ok(())
-}
-
-#[test]
-fn proof_carrying_native_read_records_delivery_for_the_live_scope() -> TestResult {
-    // Arrange
-    let (dir, store) = database()?;
-    let (root, target, row) = indexed_session(&store, dir.path())?;
-    let path = Path::new(&root.root_path).join(&row.rel_path);
-    let path = path.to_str().ok_or("Non-UTF-8 fixture path")?;
-    let witness = verify_native_promotion(&NativePromotionInput {
-        syntax: ReadClass::FullReadCandidate(path),
-        origin: NativeOrigin::Unsolicited,
-        pending_origin_retained: false,
-        pending_slot_matches: false,
-        canonical_path: path,
-        expected_path: path,
-        file_handle: 88,
-        expected_handle: 88,
-        root_id: &root.scope_root_id,
-        expected_root_id: &root.scope_root_id,
-        catalog_version: &row.key.version_hash,
-        expected_catalog_version: &row.key.version_hash,
-        utf8_bytes: row.bytes,
-        expected_utf8_bytes: row.bytes,
-        digest: &row.digest,
-        expected_digest: &row.digest,
-        visible: Visibility::Complete,
-        session: &target,
-        scoped_skill_key: &row.key,
-        receipt_ts_ms: 5,
-        tool_id: "native-tool",
-    })
-    .ok_or("Expected a verified native receipt")?;
-    let report = NativeReadCommit {
-        session: target.clone(),
-        key: row.key,
-        witness,
-        receipt_ts_ms: 5,
-        event_ts_ms: 7,
-    };
-    // Act
-    let applied = store.apply_native_read_event(&report)?;
-    let snapshot = store
-        .load_session_snapshot(&target, 8)?
-        .ok_or("Missing session")?;
-    // Assert
-    assert_eq!(applied, TransitionOutcome::Applied);
-    assert_eq!(snapshot.bindings[0].status, BindingStatus::Delivered);
-    assert_eq!(
-        snapshot.bindings[0].delivered_via,
-        Some(DeliveryChannel::Native)
-    );
     Ok(())
 }

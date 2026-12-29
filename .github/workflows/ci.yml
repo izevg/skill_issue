@@ -179,7 +179,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         if: steps.ws.outputs.present == 'true'
-        run: cargo test --workspace --no-fail-fast
+        run: bash .github/scripts/run-rust-tests.sh
 
   mutation:
     name: mutation (changed code)

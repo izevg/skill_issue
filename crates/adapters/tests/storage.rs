@@ -7,18 +7,45 @@ mod prompts;
 #[path = "storage/sessions.rs"]
 mod sessions;
 
-use std::error::Error;
+use std::{
+    error::Error,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use skill_issue_adapters::sqlite_store::SqliteStore;
-use skill_issue_application::ports::{LifecycleTransition, SessionEventMeta, StateStorePort};
+use skill_issue_application::ports::{
+    ClockPort, LifecycleTransition, SessionEventMeta, StateStorePort,
+};
 use skill_issue_domain::session::{HarnessNamespace, ScopeKey, SessionRef};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
-fn database() -> TestResult<(tempfile::TempDir, SqliteStore)> {
+struct TestClock(AtomicU64);
+
+impl TestClock {
+    fn new(ms: u64) -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(ms)))
+    }
+
+    fn set(&self, ms: u64) {
+        self.0.store(ms, Ordering::SeqCst);
+    }
+}
+
+impl ClockPort for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn database() -> TestResult<(tempfile::TempDir, SqliteStore, Arc<TestClock>)> {
     let directory = tempfile::tempdir()?;
-    let store = SqliteStore::open(directory.path().join("state.db"))?;
-    Ok((directory, store))
+    let clock = TestClock::new(10_000);
+    let store = SqliteStore::open_with_clock(directory.path().join("state.db"), clock.clone())?;
+    Ok((directory, store, clock))
 }
 
 fn session() -> TestResult<SessionRef> {

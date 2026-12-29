@@ -4,18 +4,20 @@ use skill_issue_application::{
     ApplicationError,
     ports::{
         BindingSnapshot, BreakerFinalizeRequest, CatalogPublishOutcome, CatalogPublishRequest,
-        ClaimProbeRequest, ClaimedProbe, DebounceMark, FenceResult, IndexedSkillRecord,
-        LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit,
-        LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission, PostDebitRequest,
-        PromptReservationOutcome, ReservePromptRequest, ScopedSkillRoot, ScoredTurnCommit,
-        SessionSnapshot, SkippedTurnCommit, StateStorePort, StoreHealth,
+        ClaimProbeRequest, ClaimPromptOwnerRequest, ClaimedProbe, DebounceMark, FenceResult,
+        IndexedSkillRecord, LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition,
+        LoadStageCommit, LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission,
+        PostDebitRequest, PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest,
+        ScopedSkillRoot, ScoredTurnCommit, SessionSnapshot, SkippedTurnCommit, StateStorePort,
+        StoreHealth,
     },
 };
 use skill_issue_domain::{
+    activation::PackReason,
     breaker::BreakerState,
     governor::{CommittedPermit, TouchSet},
     retrieval::LexicalEvidence,
-    session::{SessionRef, SessionRegistry, SkillKey, TransitionOutcome},
+    session::{CommittedTurnDecision, SessionRef, SessionRegistry, SkillKey, TransitionOutcome},
 };
 
 use super::{BODY, CATALOG, Error, PROJECT, SKILL, fs, session, unused_port};
@@ -28,6 +30,7 @@ pub struct Store {
     pub stage_outcome: LoadStageOutcome,
     pub bindings: Vec<BindingSnapshot>,
     pub prompt_failure: Option<ApplicationError>,
+    pub scored_decision: FenceResult<CommittedTurnDecision>,
     pub breaker: BreakerState,
     pub healthy: bool,
     pub prompts: RefCell<Vec<ReservePromptRequest>>,
@@ -46,6 +49,14 @@ impl Store {
             stage_outcome: LoadStageOutcome::Staged,
             bindings: vec![],
             prompt_failure: None,
+            scored_decision: FenceResult::Accepted(CommittedTurnDecision {
+                required: vec![SkillKey::new("global", SKILL, CATALOG)],
+                optional: Vec::new(),
+                frame: format!(
+                    "Relevant skills:\n- Required: {SKILL} \u{2014} SQL optimization\nLoad with load_skill(skill_id).\n"
+                ),
+                reason: PackReason::PackedFull,
+            }),
             breaker: BreakerState::closed(),
             healthy: true,
             prompts: RefCell::default(),
@@ -105,6 +116,17 @@ impl StateStorePort for Store {
             .filter(|((scope, _), _)| project == scope)
             .map(|(_, record)| record.clone())
             .collect())
+    }
+
+    fn list_eligible_skills_with_revision(
+        &self,
+        project: &str,
+    ) -> Result<(u64, Vec<IndexedSkillRecord>), ApplicationError> {
+        Ok((2, self.list_eligible_skills(project)?))
+    }
+
+    fn list_skill_roots(&self) -> Result<Vec<ScopedSkillRoot>, ApplicationError> {
+        Ok(self.roots.values().cloned().collect())
     }
 
     fn list_eligible_skills_at_revision(
@@ -188,16 +210,26 @@ impl StateStorePort for Store {
         req: &ReservePromptRequest,
     ) -> Result<PromptReservationOutcome, ApplicationError> {
         self.prompts.borrow_mut().push(req.clone());
+        let snapshot = self
+            .load_session_snapshot(&req.session, 0)?
+            .ok_or_else(unused_port)?;
         self.prompt_failure.clone().map_or_else(
             || {
                 Ok(PromptReservationOutcome::Reserved {
                     turn_seq: 1,
                     catalog_revision: 2,
                     owner_token: req.owner_token.clone(),
+                    snapshot: Box::new(snapshot),
                 })
             },
             Err,
         )
+    }
+    fn claim_prompt_owner(
+        &self,
+        _req: &ClaimPromptOwnerRequest,
+    ) -> Result<PromptOwnerOutcome, ApplicationError> {
+        Ok(PromptOwnerOutcome::Claimed)
     }
     fn finish_prompt(&self, _req: &SkippedTurnCommit) -> Result<(), ApplicationError> {
         Ok(())
@@ -205,8 +237,8 @@ impl StateStorePort for Store {
     fn commit_scored_turn(
         &self,
         _req: &ScoredTurnCommit,
-    ) -> Result<FenceResult<()>, ApplicationError> {
-        Ok(FenceResult::Accepted(()))
+    ) -> Result<FenceResult<CommittedTurnDecision>, ApplicationError> {
+        Ok(self.scored_decision.clone())
     }
     fn commit_skipped_turn(
         &self,

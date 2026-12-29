@@ -126,12 +126,7 @@ pub fn catalog_for(records: &[IndexedSkillRecord], revision: u64) -> ActiveCatal
         .map(|r| {
             (
                 r.key.slot_id(),
-                CatalogEntry {
-                    key: r.key.clone(),
-                    digest: r.digest.clone(),
-                    bytes: r.bytes,
-                    available: r.available,
-                },
+                CatalogEntry::global(r.key.clone(), r.digest.clone(), r.bytes, r.available),
             )
         })
         .collect();
@@ -218,6 +213,7 @@ pub fn started_store(
                 source_id: "start-1".into(),
             },
             100,
+            100,
         )
         .map_err(|e| e.to_string())?;
     (started == TransitionOutcome::Applied)
@@ -225,31 +221,10 @@ pub fn started_store(
         .ok_or_else(|| format!("expected Applied start_session, got {started:?}"))?;
     let store = memory_store::MemoryStore::with_catalog(records, reg.catalog.clone());
     *store.registry.borrow_mut() = reg;
+    store
+        .snapshots
+        .set(sref.clone(), Some(memory_store::prompt::snapshot(sref)));
     Ok(store)
-}
-
-pub fn apply_catalog_publish(
-    reg: &mut SessionRegistry,
-    req: &skill_issue_application::ports::CatalogPublishRequest,
-    skills: &std::cell::RefCell<Vec<IndexedSkillRecord>>,
-    issues: &std::cell::RefCell<
-        std::collections::BTreeMap<String, Vec<skill_issue_application::ports::SkillIssueRecord>>,
-    >,
-) -> skill_issue_application::ports::CatalogPublishOutcome {
-    use skill_issue_application::ports::CatalogPublishOutcome;
-    let pre = reg.catalog.clone();
-    let outcome = reg.apply_catalog_updated(req.expected_revision, &pre, req.catalog.clone());
-    Some(outcome)
-        .filter(|outcome| *outcome == TransitionOutcome::Applied)
-        .map_or(CatalogPublishOutcome::RevisionConflict, |_| {
-            *skills.borrow_mut() = req.records.clone();
-            issues
-                .borrow_mut()
-                .extend(req.issues_by_root.iter().cloned());
-            CatalogPublishOutcome::Published {
-                revision: req.catalog.revision,
-            }
-        })
 }
 
 pub fn prompt_req(
@@ -261,6 +236,7 @@ pub fn prompt_req(
     skill_issue_application::push::PromptRequest {
         session: sref,
         prompt_id: id.into(),
+        host_turn_id: None,
         request_digest: format!("dig-{id}"),
         event_ts_ms: ts,
         prompt: text.into(),

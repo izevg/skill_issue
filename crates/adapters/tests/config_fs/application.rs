@@ -45,7 +45,7 @@ fn registered(lib: &Library, project: &Path) -> TestResult<(SqliteStore, Session
     store.apply_lifecycle(&LifecycleTransition::Start(SessionEventMeta {
         session: session.clone(),
         source_id: "start".into(),
-        event_ts_ms: 1,
+        event_ts_ms: i64::try_from(SystemClock.now_ms())?,
     }))?;
     Ok((store, session))
 }
@@ -116,12 +116,13 @@ fn indexed_resource_is_returned_via_the_verified_skill_directory() -> TestResult
 }
 
 fn observed(session: SessionRef, operand: String) -> ToolObserveRequest {
+    let now = i64::try_from(SystemClock.now_ms()).unwrap_or(i64::MAX);
     ToolObserveRequest {
         session,
         tool_id: "native-read".into(),
         workspace_rel_path: None,
         host_receipt: None,
-        event_ts_ms: 10,
+        event_ts_ms: now,
         input: ToolInput::ReadFile {
             path: operand,
             success: Some(true),
@@ -199,6 +200,7 @@ fn indexed_artifact_promotes_an_authenticated_native_receipt() -> TestResult {
     let operand = path_text(&path)?;
     let read = lib.adapter.read_contained_file(&lib.root, &row.rel_path)?;
     let mut req = observed(session.clone(), operand.clone());
+    let receipt_ts_ms = req.event_ts_ms;
     req.host_receipt = Some(HostReceiptEvidence {
         origin: NativeOrigin::Unsolicited,
         pending_origin_retained: false,
@@ -209,7 +211,7 @@ fn indexed_artifact_promotes_an_authenticated_native_receipt() -> TestResult {
         observed_handle: read.file_obj_id.ino,
         observed_bytes: read.total_bytes,
         observed_digest: format!("sha256:{}", read.sha256),
-        receipt_ts_ms: 9,
+        receipt_ts_ms,
     });
     let deps = ToolObserveDeps {
         store: &store,
@@ -220,5 +222,42 @@ fn indexed_artifact_promotes_an_authenticated_native_receipt() -> TestResult {
     let result = handle_tool_observed(&deps, &req);
     // Assert
     assert_eq!(result, ToolObserveOutcome::DeliveredUnsolicited);
+    Ok(())
+}
+
+#[test]
+fn workspace_touch_replay_is_deduplicated_by_tool_id_across_reopen() -> TestResult {
+    // Arrange
+    let lib = library()?;
+    let workspace = lib.home.path().join("workspace");
+    fs::create_dir(&workspace)?;
+    let file = workspace.join("schema.sql");
+    fs::write(&file, "")?;
+    let (store, session) = registered(&lib, &workspace)?;
+    let req = observed(session.clone(), path_text(&file)?);
+    let deps = ToolObserveDeps {
+        store: &store,
+        fs: &lib.adapter,
+        clock: &SystemClock,
+    };
+    // Act
+    let first = handle_tool_observed(&deps, &req);
+    let before = store.load_session_snapshot(&session, SystemClock.now_ms())?;
+    let reopened = SqliteStore::open(store.path())?;
+    let replay = handle_tool_observed(
+        &ToolObserveDeps {
+            store: &reopened,
+            ..deps
+        },
+        &req,
+    );
+    let after = reopened.load_session_snapshot(&session, SystemClock.now_ms())?;
+    // Assert
+    assert_eq!(
+        first,
+        ToolObserveOutcome::TouchRecorded { strong: 4, weak: 0 }
+    );
+    assert_eq!(replay, ToolObserveOutcome::NoOp);
+    assert_eq!(after, before);
     Ok(())
 }

@@ -16,7 +16,9 @@ use skill_issue_application::{
 };
 use skill_issue_domain::governor::{InvocationConfig, ProjectInvocationOverride};
 
-pub use paths::AppPaths;
+pub use paths::{
+    AppPaths, ensure_disjoint_from_cache, ensure_not_inside_cache, resolve_canonical_prefix,
+};
 use settings::{ProjectSettings, Settings, canonical};
 use skill_issue_application::ports::ScopedSkillRoot;
 

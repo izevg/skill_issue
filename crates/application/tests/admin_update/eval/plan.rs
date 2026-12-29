@@ -13,8 +13,16 @@ struct EvalFixture {
 
 impl EvalFixture {
     fn new(records: usize) -> Result<Self, String> {
+        let store = started_store(make_many_records(records), &root_session("eval-plan")?)?;
+        let scope = skill_issue_domain::governor::OperationScope::OnlineEval {
+            run_id: "eval-1".into(),
+            case_id: "c1".into(),
+        };
+        let endpoint = crate::fixtures::memory_store::routes::FIRST;
+        store.permit(endpoint, scope.clone(), 1, 1, 1_000);
+        store.permit(endpoint, scope, 2, 2, 1_000);
         Ok(Self {
-            store: started_store(make_many_records(records), &root_session("eval-plan")?)?,
+            store,
             cfg: StaticConfig::valid()?,
             cache: MemoryCache::default(),
             scorer: MockScorer::default(),
@@ -31,11 +39,6 @@ impl EvalFixture {
             clock: &self.clock,
         }
     }
-
-    fn assert_invalid(&self, outcome: Result<ParityComparisonSummary, ApplicationError>) {
-        assert!(matches!(outcome, Err(ApplicationError::InvalidArgs(_))));
-        assert_eq!(self.scorer.total_posts(), 0);
-    }
 }
 
 fn online_run(cases: Vec<ParityCaseRequest>) -> OnlineEvalRequest {
@@ -46,39 +49,40 @@ fn online_run(cases: Vec<ParityCaseRequest>) -> OnlineEvalRequest {
     }
 }
 
-#[test]
-fn rejects_case_with_a_different_run_id() -> Result<(), String> {
+fn run_mutated(
+    mutate: impl FnOnce(&mut OnlineEvalRequest),
+) -> Result<(Result<(), ApplicationError>, usize), String> {
     let f = EvalFixture::new(0)?;
     let mut req = online_run(sample_cases());
-    req.cases[0].run_id = "another-run".into();
+    mutate(&mut req);
+    let result = run_online_eval(&f.deps(), &req).map(|_| ());
+    Ok((result, f.scorer.total_posts()))
+}
 
-    let result = run_online_eval(&f.deps(), &req);
+#[test]
+fn rejects_case_with_a_different_run_id() -> Result<(), String> {
+    let (result, posts) = run_mutated(|req| req.cases[0].run_id = "another-run".into())?;
 
-    f.assert_invalid(result);
+    assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
+    assert_eq!(posts, 0);
     Ok(())
 }
 
 #[test]
 fn rejects_case_in_a_different_project() -> Result<(), String> {
-    let f = EvalFixture::new(0)?;
-    let mut req = online_run(sample_cases());
-    req.cases[0].project_root = "/another-project".into();
+    let (result, posts) = run_mutated(|req| req.cases[0].project_root = "/another-project".into())?;
 
-    let result = run_online_eval(&f.deps(), &req);
-
-    f.assert_invalid(result);
+    assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
+    assert_eq!(posts, 0);
     Ok(())
 }
 
 #[test]
 fn rejects_duplicate_case_id_inside_a_run() -> Result<(), String> {
-    let f = EvalFixture::new(0)?;
-    let mut req = online_run(sample_cases());
-    req.cases[1].case_id = req.cases[0].case_id.clone();
+    let (result, posts) = run_mutated(|req| req.cases[1].case_id = req.cases[0].case_id.clone())?;
 
-    let result = run_online_eval(&f.deps(), &req);
-
-    f.assert_invalid(result);
+    assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
+    assert_eq!(posts, 0);
     Ok(())
 }
 
@@ -107,9 +111,15 @@ fn online_case_runs_after_matching_catalog_revision_preflight() -> Result<(), St
 
     let result = run_online_eval(&f.deps(), &req).map_err(|e| e.to_string())?;
 
+    let cached = f
+        .cache
+        .writes
+        .borrow()
+        .first()
+        .map(|batch| batch.key.catalog_fingerprint.clone());
     assert_eq!(result.total_posts_sent, 1);
     assert_eq!(result.results[0].ranked_skill_ids, ["skill-000"]);
-    assert_eq!(f.cache.entries.borrow()[0].key.catalog_fingerprint, "rev:1");
+    assert_eq!(cached.as_deref(), Some("rev:1"));
     Ok(())
 }
 

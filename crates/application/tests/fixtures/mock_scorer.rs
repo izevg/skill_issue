@@ -1,12 +1,13 @@
-//! Keyed deterministic `SystemOneScorerPort` fake (fails explicitly on unkeyed calls).
+//! Keyed deterministic `SystemOneScorerPort` and `ScorerCachePort` fakes.
+
+mod vectors;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use skill_issue_application::ports::{
     CacheLookupError, ChoiceGroupRequest, DoctorProbeRequest, NoulChunkRequest, ProbeMode,
-    ScorerCachePort, ScorerChunkResult, ScorerPhaseDriver, ScorerWireOutcome, SystemOneScorerPort,
-    drive_serial_phase,
+    ScorerCachePort, ScorerChunkResult, ScorerWireOutcome, SystemOneScorerPort,
 };
 use skill_issue_domain::governor::{AbstractCacheKey, CacheBatch, CachedObservation};
 
@@ -28,7 +29,6 @@ pub struct MockScorer {
     pub routes: RefCell<BTreeMap<WireKey, ScorerWireOutcome>>,
     pub noul_calls: RefCell<Vec<NoulChunkRequest>>,
     pub choice_calls: RefCell<Vec<ChoiceGroupRequest>>,
-    pub start_initial_window: RefCell<bool>,
     pub probe_calls: RefCell<Vec<DoctorProbeRequest>>,
 }
 
@@ -84,12 +84,9 @@ impl MockScorer {
     }
 
     fn lookup(&self, key: WireKey) -> ScorerWireOutcome {
-        let routes = self.routes.borrow();
-        assert!(
-            routes.contains_key(&key),
-            "unregistered scorer fixture route {key:?}"
-        );
-        routes[&key].clone()
+        self.routes.borrow().get(&key).cloned().unwrap_or_else(|| {
+            panic!("Missing scorer route {key:?}"); // test-panic: unknown requests must fail the fixture
+        })
     }
 }
 
@@ -110,49 +107,47 @@ impl SystemOneScorerPort for MockScorer {
         self.probe_calls.borrow_mut().push(req.clone());
         self.lookup(WireKey::probe(req.mode))
     }
-    fn drive_phase(&self, driver: &mut dyn ScorerPhaseDriver, parallelism: usize) {
-        let concurrent = *self.start_initial_window.borrow() && parallelism == 2;
-        let started: Vec<_> = (0..2)
-            .filter(|_| concurrent)
-            .map_while(|_| driver.next_post())
-            .collect();
-        started
-            .into_iter()
-            .for_each(|post| driver.observe(post.permit_id(), post.dispatch(self)));
-        drive_serial_phase(self, driver, parallelism);
-    }
 }
 
 #[derive(Default)]
 pub struct MemoryCache {
     pub entries: RefCell<Vec<CacheBatch>>,
+    pub writes: RefCell<Vec<CacheBatch>>,
+    pub digest_calls: RefCell<Vec<AbstractCacheKey>>,
+    pub topic_calls: RefCell<Vec<(String, String)>>,
     pub get_calls: RefCell<usize>,
     pub put_calls: RefCell<usize>,
-    pub fail_reads: RefCell<bool>,
 }
 
 impl ScorerCachePort for MemoryCache {
+    fn batch_key_digest(&self, key: &AbstractCacheKey) -> String {
+        self.digest_calls.borrow_mut().push(key.clone());
+        vectors::batch(key)
+    }
+
+    fn hash_topic_token(&self, scope_key: &str, token: &str) -> String {
+        self.topic_calls
+            .borrow_mut()
+            .push((scope_key.to_owned(), token.to_owned()));
+        vectors::topic(scope_key, token)
+    }
+
     fn get_cached_batch(
         &self,
         key: &AbstractCacheKey,
     ) -> Result<Option<CacheBatch>, CacheLookupError> {
         *self.get_calls.borrow_mut() += 1;
-        (!*self.fail_reads.borrow())
-            .then_some(())
-            .ok_or_else(|| CacheLookupError {
-                detail: "corrupt cache".into(),
-            })?;
         Ok(self
             .entries
             .borrow()
             .iter()
-            .find(|b| b.key == *key)
+            .find(|batch| batch.key == *key)
             .cloned())
     }
 
     fn put_cached_batch(&self, batch: &CacheBatch) -> Result<(), CacheLookupError> {
         *self.put_calls.borrow_mut() += 1;
-        self.entries.borrow_mut().push(batch.clone());
+        self.writes.borrow_mut().push(batch.clone());
         Ok(())
     }
 }

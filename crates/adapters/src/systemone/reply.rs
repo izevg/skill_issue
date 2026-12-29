@@ -40,8 +40,8 @@ fn observations(
                 parse_error("SystemOne choice sentinel is missing or invalid")
             })?;
             let mut rows = collect(candidates, group_id, |key| quantize(choice.get(key)));
-            if let Some(first) = rows.first_mut() {
-                first.none_bps = Some(sentinel);
+            for row in &mut rows {
+                row.none_bps = Some(sentinel);
             }
             rows
         }

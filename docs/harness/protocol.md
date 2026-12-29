@@ -23,8 +23,9 @@ pub trait HarnessAdapter {
     fn parse_event(&self, stdin: &str) -> Result<ParsedEvent, PayloadError>;
 
     /// Renders a policy outcome into the harness's exit code, stdout, and stderr.
-    /// On abstention, duplicate suppression, or fail-open, stdout is empty
-    /// unless the host requires a silent JSON acknowledgement.
+    /// On abstention, duplicate suppression, or fail-open, follows the per-host
+    /// silent acknowledgement rules below (empty stdout where permitted, `{}\n`
+    /// on Antigravity, or `{"v":1,"block":false}\n` on Plugin v1 hosts).
     fn render(&self, event: &SkillEvent, outcome: &SkillOutcome) -> Response;
 }
 ```
@@ -201,8 +202,12 @@ A `skill-issue mcp` stdio server process can outlive individual hook subprocesse
 
 - **Never** derive `host_session_id` from `cwd` or reuse a single global session ID across conversations.
 - Bind only through a verified host-supplied session identifier/token or an explicit matched session parameter `(harness_id, host_session_id, child_id_opt)`.
-- Apply the same three pull outcomes to `skill-issue mcp` and `skill-issue skills load`:
-  - Complete, successful `SKILL.md` payload with the exact host-session tuple bound: persist `delivered` for that tuple.
-  - Complete, successful payload without exact binding: return the content, report `unbound_load`, and never persist `delivered`. Surface the binding limitation in `status` (host-to-stdio MCP binding is currently `unknown` across all 11 harnesses).
-  - Failed, incomplete, or truncated payload: return a `load_failed` error and write no delivery record, regardless of binding.
+- Apply the single FSM delivery contract from
+  [session-state-machine.md](../specs/core/session-state-machine.md#strict-verified-delivery-rule) and
+  [mcp-and-cli.md](../specs/interfaces/mcp-and-cli.md#session-binding-rules-harness-namespaced--tamper-resistant)
+  to `skill-issue mcp` and `skill-issue skills load`:
+  - Complete, full-file `SKILL.md` payload with a verified host-session binding: stage `load_requested` before writing response bytes. Never transition to `delivered` from tool/CLI output alone; only an independently verified host context-insertion receipt confirms `delivered` (`0 <= receipt_ts <= min(now, deadline)`).
+  - Unacknowledged `load_requested` past its deadline (`now > deadline`): expire deterministically to `unknown` on recovery, status checks, or subsequent load staging.
+  - Complete payload without a verified host-session binding: return the content with `session_binding: "unbound"` (`unbound_load`) and never persist session delivery state.
+  - Failed, incomplete, windowed, or truncated payload: return a `load_failed` error or windowed response and never mark `SKILL.md` `delivered`, regardless of binding.
 - Parallel sessions and concurrent subagents must isolate their delivery states independently via `(harness_id, host_session_id, child_id_opt)`.

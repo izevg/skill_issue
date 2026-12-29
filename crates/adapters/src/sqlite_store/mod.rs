@@ -3,11 +3,13 @@
 mod admission;
 mod catalog;
 mod feed;
+mod migrate;
 mod session;
 
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -17,39 +19,92 @@ use skill_issue_application::{ApplicationError, ports::*};
 use skill_issue_domain::{
     breaker::BreakerState,
     governor::TouchSet,
-    session::{SessionRef, SessionRegistry, TransitionOutcome},
+    session::{CommittedTurnDecision, SessionRef, SessionRegistry, TransitionOutcome},
 };
 
+use crate::clock::SystemClock;
 pub use feed::{FeedReplay, StateEvent, UiSnapshot};
 
-/// Durable SQLite state. Each operation uses its own configured connection.
-#[derive(Debug, Clone)]
+/// Durable SQLite state. Each operation uses its own configured connection and trusted clock.
+#[derive(Clone)]
 pub struct SqliteStore {
     path: PathBuf,
     busy_timeout: Duration,
+    clock: Arc<dyn ClockPort + Send + Sync>,
+}
+
+impl std::fmt::Debug for SqliteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteStore")
+            .field("path", &self.path)
+            .field("busy_timeout", &self.busy_timeout)
+            .finish()
+    }
 }
 
 impl SqliteStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, ApplicationError> {
-        Self::open_with_timeout(path, Duration::from_millis(2_000))
+        Self::open_with_timeout_and_clock(path, Duration::from_millis(2_000), Arc::new(SystemClock))
     }
 
     pub fn open_with_timeout(
         path: impl Into<PathBuf>,
         busy_timeout: Duration,
     ) -> Result<Self, ApplicationError> {
+        Self::open_with_timeout_and_clock(path, busy_timeout, Arc::new(SystemClock))
+    }
+
+    pub fn open_with_clock(
+        path: impl Into<PathBuf>,
+        clock: Arc<dyn ClockPort + Send + Sync>,
+    ) -> Result<Self, ApplicationError> {
+        Self::open_with_timeout_and_clock(path, Duration::from_millis(2_000), clock)
+    }
+
+    pub fn open_with_timeout_and_clock(
+        path: impl Into<PathBuf>,
+        busy_timeout: Duration,
+        clock: Arc<dyn ClockPort + Send + Sync>,
+    ) -> Result<Self, ApplicationError> {
         let path = path.into();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .map_err(|error| ApplicationError::StoreUnavailable(error.to_string()))?;
         }
-        let store = Self { path, busy_timeout };
-        store.write(migrate)?;
+        let store = Self {
+            path,
+            busy_timeout,
+            clock,
+        };
+        store.write(|db| {
+            let now_ms = store.now_i64();
+            migrate::run(db, now_ms)?;
+            session::recover(db, now_ms)
+        })?;
+        migrate::try_finish_cleanup(&store)?;
         Ok(store)
+    }
+
+    /// True while post-migration VACUUM/WAL-truncate cleanup is still pending (`R03`).
+    pub fn cleanup_pending(&self) -> Result<bool, ApplicationError> {
+        self.read(migrate::pending_cleanup)
+    }
+
+    /// Retries pending VACUUM/WAL-truncate cleanup, returning true once complete (`R03`).
+    pub fn finish_pending_cleanup(&self) -> Result<bool, ApplicationError> {
+        migrate::try_finish_cleanup(self)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(super) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    pub(super) fn now_i64(&self) -> i64 {
+        i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX)
     }
 
     fn connect(&self) -> Result<Connection, ApplicationError> {
@@ -100,35 +155,6 @@ impl SqliteStore {
     }
 }
 
-fn migrate(db: &Connection) -> Result<(), ApplicationError> {
-    let version = db
-        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
-        .map_err(sql_error)?;
-    match version {
-        0 => db
-            .execute_batch(include_str!("schema.sql"))
-            .map_err(sql_error)
-            .and_then(|()| migrate_v2(db)),
-        1 => migrate_v2(db),
-        2 => Ok(()),
-        _ => Err(ApplicationError::StoreUnavailable(format!(
-            "Unsupported SQLite schema version {version}"
-        ))),
-    }
-}
-
-fn migrate_v2(db: &Connection) -> Result<(), ApplicationError> {
-    db.execute_batch(
-        "ALTER TABLE sessions ADD COLUMN last_admitted_batch_json TEXT;
-         UPDATE skills SET file_sha256 = 'sha256:' || file_sha256 WHERE length(file_sha256) = 64;
-         UPDATE session_skill_states SET pending_file_sha256 = 'sha256:' || pending_file_sha256
-          WHERE length(pending_file_sha256) = 64;
-         CREATE INDEX idx_touch_history_session ON touch_history(session_pk, touch_seq);
-         PRAGMA user_version = 2;",
-    )
-    .map_err(sql_error)
-}
-
 fn sql_error(error: rusqlite::Error) -> ApplicationError {
     use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
     if matches!(
@@ -163,12 +189,22 @@ fn rows<T>(
         .map_err(sql_error)
 }
 
+impl SqliteStore {
+    fn write_at<A, R>(
+        &self,
+        arg: &A,
+        op: fn(&Connection, &A, i64) -> Result<R, ApplicationError>,
+    ) -> Result<R, ApplicationError> {
+        self.write(|db| op(db, arg, self.now_i64()))
+    }
+}
+
 impl StateStorePort for SqliteStore {
     fn admit_and_consume_post_permit(
         &self,
         req: &PostDebitRequest,
     ) -> Result<PermitAdmission, ApplicationError> {
-        self.write(|db| admission::admit(db, req))
+        self.write(|db| admission::admit(db, req, self.clock.as_ref()))
     }
 
     fn load_breaker(&self, endpoint_key: &str) -> Result<BreakerState, ApplicationError> {
@@ -179,14 +215,14 @@ impl StateStorePort for SqliteStore {
         &self,
         req: &ClaimProbeRequest,
     ) -> Result<Option<ClaimedProbe>, ApplicationError> {
-        self.write(|db| admission::claim(db, req))
+        self.write(|db| admission::claim(db, req, self.clock.as_ref()))
     }
 
     fn finalize_breaker_outcome(
         &self,
         req: &BreakerFinalizeRequest,
     ) -> Result<FenceResult<BreakerState>, ApplicationError> {
-        self.write(|db| admission::complete(db, req))
+        self.write(|db| admission::complete(db, req, self.clock.as_ref()))
     }
 
     fn load_registry(&self) -> Result<SessionRegistry, ApplicationError> {
@@ -198,6 +234,10 @@ impl StateStorePort for SqliteStore {
         target: &SessionRef,
         now_ms: u64,
     ) -> Result<Option<SessionSnapshot>, ApplicationError> {
+        let needs_expiry = self.read(|db| session::has_overdue_load(db, target, self.now_i64()))?;
+        if needs_expiry {
+            self.write(|db| session::expire_overdue_loads(db, Some(target), self.now_i64()))?;
+        }
         self.read(|db| session::snapshot(db, target, now_ms))
     }
 
@@ -205,25 +245,32 @@ impl StateStorePort for SqliteStore {
         &self,
         req: &ReservePromptRequest,
     ) -> Result<PromptReservationOutcome, ApplicationError> {
-        self.write(|db| session::reserve(db, req))
+        self.write_at(req, session::reserve)
+    }
+
+    fn claim_prompt_owner(
+        &self,
+        req: &ClaimPromptOwnerRequest,
+    ) -> Result<PromptOwnerOutcome, ApplicationError> {
+        self.write_at(req, session::claim_owner)
     }
 
     fn finish_prompt(&self, commit: &SkippedTurnCommit) -> Result<(), ApplicationError> {
-        self.write(|db| session::finish(db, commit))
+        self.write_at(commit, session::finish)
     }
 
     fn commit_scored_turn(
         &self,
         commit: &ScoredTurnCommit,
-    ) -> Result<FenceResult<()>, ApplicationError> {
-        self.write(|db| session::score(db, commit))
+    ) -> Result<FenceResult<CommittedTurnDecision>, ApplicationError> {
+        self.write_at(commit, session::score)
     }
 
     fn commit_skipped_turn(
         &self,
         commit: &SkippedTurnCommit,
     ) -> Result<FenceResult<()>, ApplicationError> {
-        self.write(|db| session::skip(db, commit))
+        self.write_at(commit, session::skip)
     }
 
     fn record_workspace_touch(
@@ -233,7 +280,7 @@ impl StateStorePort for SqliteStore {
         touch: TouchSet,
         event_ms: u64,
     ) -> Result<bool, ApplicationError> {
-        self.write(|db| session::touch(db, target, tool_id, touch, event_ms))
+        self.write(|db| session::touch(db, target, tool_id, touch, event_ms, self.now_i64()))
     }
 
     fn load_debounce_mark(
@@ -247,28 +294,28 @@ impl StateStorePort for SqliteStore {
         &self,
         commit: &LoadStageCommit,
     ) -> Result<LoadStageOutcome, ApplicationError> {
-        self.write(|db| session::stage_load(db, commit))
+        self.write_at(commit, session::stage_load)
     }
 
     fn apply_load_terminal_report(
         &self,
         commit: &LoadTerminalCommit,
     ) -> Result<TransitionOutcome, ApplicationError> {
-        self.write(|db| session::terminal(db, commit))
+        self.write_at(commit, session::terminal)
     }
 
     fn apply_native_read_event(
         &self,
         commit: &NativeReadCommit,
     ) -> Result<TransitionOutcome, ApplicationError> {
-        self.write(|db| session::native_read(db, commit))
+        self.write_at(commit, session::native_read)
     }
 
     fn apply_lifecycle(
         &self,
         event: &LifecycleTransition,
     ) -> Result<LifecycleCommitOutcome, ApplicationError> {
-        self.write(|db| session::lifecycle(db, event))
+        self.write_at(event, session::lifecycle)
     }
 
     fn list_eligible_skills(
@@ -276,6 +323,17 @@ impl StateStorePort for SqliteStore {
         project_root: &str,
     ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
         self.read(|db| catalog::eligible(db, project_root))
+    }
+
+    fn list_eligible_skills_with_revision(
+        &self,
+        project_root: &str,
+    ) -> Result<(u64, Vec<IndexedSkillRecord>), ApplicationError> {
+        self.read(|db| Ok((catalog::revision(db)?, catalog::eligible(db, project_root)?)))
+    }
+
+    fn list_skill_roots(&self) -> Result<Vec<ScopedSkillRoot>, ApplicationError> {
+        self.read(catalog::roots)
     }
 
     fn query_lexical_candidates(
@@ -324,7 +382,7 @@ impl StateStorePort for SqliteStore {
             return Ok(CatalogPublishOutcome::RevisionConflict);
         }
         let search = catalog::prepare(req)?;
-        self.write(|db| catalog::publish(db, req, &search))
+        self.write(|db| catalog::publish(db, req, &search, self.now_ms()))
     }
 
     fn health_check(&self) -> Result<StoreHealth, ApplicationError> {

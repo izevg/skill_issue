@@ -13,9 +13,9 @@ use super::key_builder::{ApprovedJudgeState, KeyBuildParams, build_mode_key};
 use super::phase::{ActiveLease, PhaseMode, PhaseState, finalize_breaker, run_phase};
 use crate::ApplicationError;
 use crate::ports::{
-    BreakerFence, ClaimProbeRequest, ClockPort, ConfigPort, EndpointPrivacyPolicy,
-    ScoredCandidateItem, ScorerCachePort, StateStorePort, SystemOneEndpointConfig,
-    SystemOneScorerPort,
+    BreakerFence, ClaimProbeRequest, ClockPort, ConfigPort, DebitSessionFence,
+    EndpointPrivacyPolicy, ScoredCandidateItem, ScorerCachePort, StateStorePort,
+    SystemOneEndpointConfig, SystemOneScorerPort,
 };
 
 mod authorization;
@@ -48,6 +48,8 @@ pub struct BatchRequest<'a> {
     pub breaker_params: BreakerParams,
     /// Authenticated caller scope for permit accounting.
     pub scope: OperationScope,
+    /// Verified session/generation/owner fence rechecked inside SQLite debit transaction (`B04`).
+    pub session_fence: DebitSessionFence,
     /// Scope digest partitioning `scores.sqlite3`.
     pub scope_digest: &'a str,
     /// Scoped catalog fingerprint.
@@ -73,10 +75,26 @@ pub struct BatchRunOutput {
     pub from_cache: bool,
     /// True when at least one chunk failed in a tolerated partial batch.
     pub partial_batch: bool,
+    /// True ONLY when every authorized shortlisted candidate has a valid observation (`M12`).
+    pub complete_coverage: bool,
     /// True when a best-effort cache write failed after fenced acceptance.
     pub cache_write_degraded: bool,
     /// Physical POST count emitted during this run.
     pub posts_sent: u32,
+}
+
+/// Result of preflight authorization, cache lookup, and debounce classification (`M04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreflightOutcome {
+    /// Served directly from validated fresh cache with zero live ownership or debit.
+    Cached(BatchRunOutput),
+    /// Authorized and uncached; caller may acquire live-send ownership and invoke live scoring.
+    Ready {
+        /// Breaker state observed during authorization.
+        breaker: BreakerState,
+        /// Primary `noul` cache key for the live batch.
+        noul_key: Box<AbstractCacheKey>,
+    },
 }
 
 /// Local skip or upstream error classification returned when scoring did not produce a batch.
@@ -149,13 +167,14 @@ fn check_debounce(
     let Some(session) = session else {
         return Ok(());
     };
+    let expected_digest = deps.cache.batch_key_digest(key);
     let matched = deps
         .store
         .load_debounce_mark(session)
         .map_err(BatchRunError::StoreError)?
         .is_some_and(|mark| {
             mark.generation == session.generation
-                && mark.batch_identity == *key
+                && mark.batch_digest == expected_digest
                 && deps.clock.now_ms().saturating_sub(mark.admitted_ms) < req.invocation.debounce_ms
         });
     if matched {
@@ -259,7 +278,10 @@ fn finalize_phase_outcome(
         BatchReduction::PartialBatch => Ok(finish_valid_batch(deps, req, mode, key, phase, true)),
         other => Err(error_for_reduction(
             other,
-            phase.detail.map(|(_, detail)| detail).unwrap_or_default(),
+            phase
+                .detail
+                .map(|(_, _, detail)| detail)
+                .unwrap_or_default(),
         )),
     }
 }
@@ -272,8 +294,8 @@ fn finish_valid_batch(
     phase: PhaseState,
     partial: bool,
 ) -> BatchRunOutput {
-    let valid_complete = !partial && batch_complete_and_valid(&phase.observations, key);
-    let cache_ok = if valid_complete && req.invocation.cache_ttl_ms > 0 {
+    let complete_coverage = !partial && batch_complete_and_valid(&phase.observations, key);
+    let cache_ok = if complete_coverage && req.invocation.cache_ttl_ms > 0 {
         try_write_cache(
             deps.cache,
             &CacheBatch {
@@ -290,7 +312,8 @@ fn finish_valid_batch(
         mode,
         observations: phase.observations,
         from_cache: false,
-        partial_batch: partial,
+        partial_batch: partial || !complete_coverage,
+        complete_coverage,
         cache_write_degraded: !cache_ok,
         posts_sent: phase.posts_sent,
     }
@@ -324,6 +347,7 @@ fn try_choice_fallback(
             observations: batch.observations,
             from_cache: true,
             partial_batch: false,
+            complete_coverage: true,
             cache_write_degraded: false,
             posts_sent: prior_posts,
         });
@@ -345,6 +369,7 @@ fn serve_cached_noul(
         observations: batch.observations,
         from_cache: true,
         partial_batch: false,
+        complete_coverage: true,
         cache_write_degraded: false,
         posts_sent: 0,
     })
@@ -354,8 +379,11 @@ fn should_fallback_choice(phase: &PhaseState) -> bool {
     reduce_batch_outcomes(&phase.outcomes) == BatchReduction::Unsupported
 }
 
-/// Runs the unified scoring pipeline for push, pull search, and online eval.
-pub fn run_scored_batch(deps: &ScoringDeps<'_>, req: &BatchRequest<'_>) -> ScoringOutcome {
+/// Runs authorization, cache lookup, and debounce check BEFORE acquiring live-send ownership (`M04`).
+pub fn preflight_and_check_cache(
+    deps: &ScoringDeps<'_>,
+    req: &BatchRequest<'_>,
+) -> Result<PreflightOutcome, BatchRunError> {
     if req.candidates.is_empty() {
         return Err(BatchRunError::Skipped(SkipReason::Empty));
     }
@@ -363,15 +391,38 @@ pub fn run_scored_batch(deps: &ScoringDeps<'_>, req: &BatchRequest<'_>) -> Scori
     let now_ms = deps.clock.now_ms();
     let noul_key = make_batch_key(req, "noul");
     if let Some(hit) = serve_cached_noul(deps, &noul_key, now_ms, req.invocation.cache_ttl_ms) {
-        return Ok(hit);
+        return Ok(PreflightOutcome::Cached(hit));
     }
     check_debounce(deps, req, &noul_key)?;
-    let mut lease = claim_if_needed(deps, req, &breaker)?;
-    let result = run_live_batch(deps, req, &mut lease, &noul_key);
+    Ok(PreflightOutcome::Ready {
+        breaker,
+        noul_key: Box::new(noul_key),
+    })
+}
+
+/// Executes live `/v1/systemone` scoring after preflight, cache miss, and optional live-owner claim.
+pub fn run_live_scored_batch(
+    deps: &ScoringDeps<'_>,
+    req: &BatchRequest<'_>,
+    breaker: &BreakerState,
+    noul_key: &AbstractCacheKey,
+) -> ScoringOutcome {
+    let mut lease = claim_if_needed(deps, req, breaker)?;
+    let result = run_live_batch(deps, req, &mut lease, noul_key);
     if result.is_err() {
         release_failed_probe(deps, req, &mut lease)?;
     }
     result
+}
+
+/// Runs the unified scoring pipeline for push, pull search, and online eval.
+pub fn run_scored_batch(deps: &ScoringDeps<'_>, req: &BatchRequest<'_>) -> ScoringOutcome {
+    match preflight_and_check_cache(deps, req)? {
+        PreflightOutcome::Cached(hit) => Ok(hit),
+        PreflightOutcome::Ready { breaker, noul_key } => {
+            run_live_scored_batch(deps, req, &breaker, &noul_key)
+        }
+    }
 }
 
 fn release_failed_probe(

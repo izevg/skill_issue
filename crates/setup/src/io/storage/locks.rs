@@ -13,9 +13,16 @@ pub(in crate::io) fn lock_all(paths: impl Iterator<Item = PathBuf>) -> Result<Ve
 }
 
 fn lock_directory() -> Result<PathBuf> {
-    let root = std::env::temp_dir();
+    let root = runtime_dir().unwrap_or_else(std::env::temp_dir);
     let root = dunce::canonicalize(&root).map_err(|error| SetupError::io(&root, error))?;
     private_directory(&root)
+}
+
+fn runtime_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 fn private_directory(root: &Path) -> Result<PathBuf> {

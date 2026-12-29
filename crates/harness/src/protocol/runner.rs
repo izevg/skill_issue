@@ -65,6 +65,8 @@ pub struct HookEventEvidence {
     /// Verified live parent reference when starting a child session.
     pub parent: Option<SessionRef>,
     pub event_id: String,
+    /// Independently verified host turn identifier, if supplied by the trusted launcher.
+    pub host_turn_id: Option<String>,
     pub event_ts_ms: i64,
 }
 
@@ -109,16 +111,15 @@ fn dispatch(deps: &HookDeps<'_>, event: &SkillEvent, evidence: &HookEventEvidenc
     }
     match event {
         SkillEvent::PromptSubmit {
-            prompt,
-            prompt_id,
-            turn_id,
-            ..
+            prompt, prompt_id, ..
         } => {
-            let id = prompt_id
-                .as_ref()
-                .or(turn_id.as_ref())
-                .unwrap_or(&evidence.event_id);
-            prompt_outcome(deps, evidence, id, prompt)
+            if prompt_id
+                .as_deref()
+                .is_some_and(|claimed| claimed != evidence.event_id)
+            {
+                return degradation("inconsistent_event_identity");
+            }
+            prompt_outcome(deps, evidence, &evidence.event_id, prompt)
         }
         SkillEvent::ToolObserved { .. } => observe(deps, event, evidence),
         SkillEvent::SessionStart { .. } | SkillEvent::Compact { .. } => {
@@ -137,6 +138,7 @@ fn prompt_outcome(
     let req = PromptRequest {
         session: evidence.binding.session.clone(),
         prompt_id: id.into(),
+        host_turn_id: evidence.host_turn_id.clone(),
         request_digest: deps.tool_observe.fs.sha256_hex(prompt.as_bytes()),
         event_ts_ms: evidence.event_ts_ms,
         prompt: prompt.into(),
@@ -150,7 +152,15 @@ fn prompt_outcome(
             model_text: report.frame,
             user_text: None,
         },
-        PushOutcome::Degraded { reason, .. } => degradation(reason),
+        PushOutcome::Degraded { reason, detail } => {
+            if let Some(code) =
+                skill_issue_application::scoring::public_transport_diagnostic(&detail)
+            {
+                degradation(&format!("{reason} ({code})"))
+            } else {
+                degradation(reason)
+            }
+        }
         _ => SkillOutcome::Silent,
     }
 }
@@ -192,9 +202,15 @@ fn observe(deps: &HookDeps<'_>, event: &SkillEvent, evidence: &HookEventEvidence
     } else {
         return SkillOutcome::Silent;
     };
+    if tool_id
+        .as_deref()
+        .is_some_and(|claimed| claimed != evidence.event_id)
+    {
+        return degradation("inconsistent_event_identity");
+    }
     let request = ToolObserveRequest {
         session: evidence.binding.session.clone(),
-        tool_id: tool_id.as_ref().unwrap_or(&evidence.event_id).clone(),
+        tool_id: evidence.event_id.clone(),
         input,
         workspace_rel_path: None,
         host_receipt: None,

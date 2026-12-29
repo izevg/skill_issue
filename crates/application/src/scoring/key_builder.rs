@@ -5,18 +5,18 @@ use std::collections::BTreeMap;
 use skill_issue_domain::governor::{AbstractCacheKey, ChoiceGroup, OrderedCandidateKey};
 use skill_issue_domain::retrieval::{
     ApprovedContext, JudgeContextInput, JudgeStateError, ShortlistCandidate,
-    normalize_lexical_scores, pack_judge_state, redact_secrets,
+    normalize_lexical_scores, pack_judge_state_with_signals, redact_secrets,
 };
 use skill_issue_domain::session::SessionRef;
 
 use crate::ApplicationError;
 use crate::ports::{
     ConfigPort, EndpointPrivacyPolicy, GlobalConfig, IndexedSkillRecord, ScoredCandidateItem,
-    StateStorePort,
+    StateStorePort, SystemOneEndpointConfig,
 };
 
-/// Cache schema version stored in `AbstractCacheKey`.
-pub const CACHE_SCHEMA_VERSION: u32 = 1;
+/// Cache schema version stored in `AbstractCacheKey` (v2: injective scope & group-joined choice).
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
 /// Prompt template revision stored in `AbstractCacheKey`.
 pub const PROMPT_TEMPLATE_REVISION: u32 = 1;
 /// Maximum candidates packed into a single `noul` POST request.
@@ -44,16 +44,22 @@ pub struct KeyBuildParams<'a> {
     pub candidates: &'a [ScoredCandidateItem],
 }
 
-/// Computes the isolated scope digest for a verified bound session/generation.
+/// Computes the injective length-framed scope digest for a verified bound session/generation (`M10`).
 pub fn scope_digest_for_bound(session: &SessionRef) -> String {
-    format!(
-        "bound:{}:{}:{:?}:{:?}:{}",
-        session.scope.project_root,
-        session.scope.worktree_id,
-        session.key.harness,
-        session.key.host,
-        session.generation
-    )
+    session.canonical_bound_scope_key()
+}
+
+/// Single authoritative startup configuration validation gate (`M14`, `R13`).
+///
+/// Validates `SYSTEMONE_MODEL_URL`, `SYSTEMONE_MODEL_PIN`, and any configured credential
+/// unconditionally at startup, `doctor`, CLI, and MCP initialization regardless of
+/// `scorer.enabled`. Live hook execution catches failures and fails open with a diagnostic.
+pub fn validate_startup_config(
+    config_port: &dyn ConfigPort,
+) -> Result<(GlobalConfig, SystemOneEndpointConfig), ApplicationError> {
+    let cfg = config_port.load_global_config()?;
+    let endpoint = config_port.load_endpoint_config()?;
+    Ok((cfg, endpoint))
 }
 
 /// Returns the isolated namespace digest for unbound pull searches.
@@ -302,11 +308,17 @@ pub fn score_lexical_candidates(
 pub struct ApprovedJudgeState {
     rendered: String,
     policy: EndpointPrivacyPolicy,
+    used_read_domains: u64,
 }
 
 impl ApprovedJudgeState {
     pub(super) fn authorized_by(&self, policy: &EndpointPrivacyPolicy) -> bool {
         self.policy == *policy
+    }
+
+    /// Exact strong domain bitmask emitted into the `READ DOMAINS:` section (`M05`).
+    pub fn used_read_domains(&self) -> u64 {
+        self.used_read_domains
     }
 }
 
@@ -338,7 +350,7 @@ pub fn pack_approved_state(
     } else {
         &[]
     };
-    pack_judge_state(&JudgeContextInput {
+    pack_judge_state_with_signals(&JudgeContextInput {
         approved: ApprovedContext {
             current_request: req_field,
             project_instructions: instr_field,
@@ -353,9 +365,10 @@ pub fn pack_approved_state(
         },
         state_max_chars: max_chars,
     })
-    .map(|rendered| ApprovedJudgeState {
+    .map(|(rendered, used_read_domains)| ApprovedJudgeState {
         rendered,
         policy: privacy.clone(),
+        used_read_domains,
     })
 }
 

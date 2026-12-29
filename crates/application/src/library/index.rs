@@ -67,6 +67,9 @@ fn record_from_raw(
         digest: raw.file_sha256.clone(),
         bytes: raw.bytes,
         available: recommendable,
+        scope_priority: root.priority,
+        project_key: root.project_key.clone(),
+        rel_path: raw.rel_path.clone(),
     };
     let record = IndexedSkillRecord {
         key,

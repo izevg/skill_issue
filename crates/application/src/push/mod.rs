@@ -7,13 +7,14 @@ pub mod tool_observe;
 use skill_issue_domain::activation::{
     Candidate, ScoreProvenance, Tier, classify_with_hysteresis, ema_update_bps,
 };
-use skill_issue_domain::governor::{CachedObservation, SkipReason};
-use skill_issue_domain::session::{BindingStatus, ScoreObservation, SessionRef};
+use skill_issue_domain::governor::SkipReason;
+use skill_issue_domain::session::{
+    BindingStatus, ScoreObservation, ScoredCandidateInput, SessionRef,
+};
 
 use crate::ports::{
-    BindingSnapshot, EndpointPrivacyPolicy, FenceResult, GlobalConfig, IndexedSkillRecord,
-    ScoredCandidateItem, SessionSnapshot, SkippedTurnCommit, StateStorePort,
-    SystemOneEndpointConfig,
+    EndpointPrivacyPolicy, FenceResult, GlobalConfig, IndexedSkillRecord, SessionSnapshot,
+    SkippedTurnCommit, StateStorePort, SystemOneEndpointConfig,
 };
 
 pub use crate::scoring::ScorerRuntimeDeps as PushDeps;
@@ -31,6 +32,8 @@ pub struct PromptRequest {
     pub session: SessionRef,
     /// Immutable prompt event identifier (dedup key).
     pub prompt_id: String,
+    /// Optional independently verified host turn identifier (`M09`).
+    pub host_turn_id: Option<String>,
     /// Digest of the prompt payload.
     pub request_digest: String,
     /// Authenticated immutable event timestamp in milliseconds.
@@ -93,15 +96,17 @@ pub(super) struct TurnEnv {
     pub owner_token: String,
     pub catalog_rev: u64,
     pub reset_topic: bool,
-    pub topic_terms: Vec<String>,
+    pub topic_hashes: Vec<String>,
 }
 
 pub(super) struct PreparedTurn {
     pub env: TurnEnv,
+    pub endpoint: SystemOneEndpointConfig,
     pub now_ms: u64,
     pub selected: Vec<IndexedSkillRecord>,
+    pub used_weak_mask: u64,
     pub state: crate::scoring::ApprovedJudgeState,
-    pub candidates: Vec<ScoredCandidateItem>,
+    pub candidates: Vec<crate::ports::ScoredCandidateItem>,
 }
 
 pub(super) fn skip_ctx(
@@ -109,12 +114,13 @@ pub(super) fn skip_ctx(
     req: &PromptRequest,
     reason: SkipReason,
     invalidate: bool,
+    owned: bool,
 ) -> SkippedTurnCommit {
     SkippedTurnCommit {
         session: req.session.clone(),
         prompt_id: req.prompt_id.clone(),
         turn_seq: env.turn_seq,
-        owner_token: env.owner_token.clone(),
+        owner_token: owned.then(|| env.owner_token.clone()),
         event_ts_ms: req.event_ts_ms,
         reason,
         invalidate_anchor: invalidate,
@@ -122,10 +128,15 @@ pub(super) fn skip_ctx(
     }
 }
 
-fn topic_terms(req: &PromptRequest, privacy: &EndpointPrivacyPolicy) -> Vec<String> {
+fn topic_hashes(
+    req: &PromptRequest,
+    privacy: &EndpointPrivacyPolicy,
+    cache: &dyn crate::ports::ScorerCachePort,
+) -> Vec<String> {
     use skill_issue_domain::retrieval::{redact_secrets, tokenize_query};
     use std::collections::BTreeMap;
 
+    let scope = req.session.canonical_bound_scope_key();
     let secrets: Vec<_> = privacy.extra_secrets.iter().map(String::as_str).collect();
     let dialogue = req
         .dialogue_turns
@@ -143,11 +154,11 @@ fn topic_terms(req: &PromptRequest, privacy: &EndpointPrivacyPolicy) -> Vec<Stri
     ranked
         .into_iter()
         .take(32)
-        .map(|(token, _)| token)
+        .map(|(token, _)| cache.hash_topic_token(&scope, &token))
         .collect()
 }
 
-fn goal_change(req: &PromptRequest) -> bool {
+pub(super) fn goal_change(req: &PromptRequest) -> bool {
     let text = req.prompt.trim_start().to_lowercase();
     req.reset_covered
         || ["new task:", "new goal:", "switch topics", "change of plan:"]
@@ -155,7 +166,7 @@ fn goal_change(req: &PromptRequest) -> bool {
             .any(|cue| text.starts_with(cue))
 }
 
-fn should_reset_topic(snapshot: &SessionSnapshot, req: &PromptRequest, terms: &[String]) -> bool {
+fn should_reset_topic(snapshot: &SessionSnapshot, req: &PromptRequest, hashes: &[String]) -> bool {
     use skill_issue_domain::retrieval::topic_drift_bps;
 
     if snapshot.reset_pending || goal_change(req) {
@@ -164,12 +175,12 @@ fn should_reset_topic(snapshot: &SessionSnapshot, req: &PromptRequest, terms: &[
     if skill_issue_domain::governor::is_stable_ack(&req.prompt) {
         return false;
     }
-    let current = terms.iter().cloned().collect();
+    let current = hashes.iter().cloned().collect();
     let previous = snapshot
         .anchor
         .as_ref()
         .filter(|anchor| anchor.generation == req.session.generation)
-        .map(|anchor| anchor.topic_terms.iter().cloned().collect());
+        .map(|anchor| anchor.topic_hashes.iter().cloned().collect());
     topic_drift_bps(&current, previous.as_ref()) >= 7_000
 }
 
@@ -177,9 +188,7 @@ pub(super) fn load_and_reserve(
     deps: &PushDeps<'_>,
     req: &PromptRequest,
 ) -> Result<(TurnEnv, u64), PushOutcome> {
-    let endpoint = deps
-        .config
-        .load_endpoint_config()
+    let (_, endpoint) = crate::scoring::validate_startup_config(deps.config)
         .map_err(|e| degraded("config_invalid", e.to_string()))?;
     let cfg = crate::scoring::load_scoped_config(deps.config, &req.session.scope.project_root)
         .map_err(|e| degraded("config_invalid", e.to_string()))?;
@@ -188,13 +197,7 @@ pub(super) fn load_and_reserve(
         .load_endpoint_privacy(endpoint.canonical_identity())
         .map_err(|e| degraded("config_invalid", e.to_string()))?;
     let now_ms = deps.clock.now_ms();
-    let snapshot = deps
-        .store
-        .load_session_snapshot(&req.session, now_ms)
-        .map_err(|e| degraded("store_unavailable", e.to_string()))?
-        .ok_or(PushOutcome::Skipped(SkipReason::Duplicate))?;
-    let topic_terms = topic_terms(req, &privacy);
-    let reset_topic = should_reset_topic(&snapshot, req, &topic_terms);
+    let topic_hashes = topic_hashes(req, &privacy, deps.cache);
     let owner_token = format!(
         "push-{}-{}-{}",
         req.session.generation, req.prompt_id, now_ms
@@ -204,19 +207,21 @@ pub(super) fn load_and_reserve(
         .reserve_and_claim_prompt(&crate::ports::ReservePromptRequest {
             session: req.session.clone(),
             prompt_id: req.prompt_id.clone(),
+            host_turn_id: req.host_turn_id.clone(),
             request_digest: req.request_digest.clone(),
             event_ts_ms: req.event_ts_ms,
             owner_token: owner_token.clone(),
             substantive: prompt::substantive(req),
-            reset_pending: reset_topic,
+            reset_pending: goal_change(req),
         })
         .map_err(|e| degraded("store_unavailable", e.to_string()))?;
-    let (turn_seq, catalog_rev) = match reserved {
+    let (turn_seq, catalog_rev, snapshot) = match reserved {
         crate::ports::PromptReservationOutcome::Reserved {
             turn_seq,
             catalog_revision,
+            snapshot,
             ..
-        } => (turn_seq, catalog_revision),
+        } => (turn_seq, catalog_revision, *snapshot),
         crate::ports::PromptReservationOutcome::Duplicate => {
             return Err(PushOutcome::Skipped(SkipReason::Duplicate));
         }
@@ -224,6 +229,7 @@ pub(super) fn load_and_reserve(
             return Err(PushOutcome::Skipped(SkipReason::InFlight));
         }
     };
+    let reset_topic = should_reset_topic(&snapshot, req, &topic_hashes);
     Ok((
         TurnEnv {
             endpoint,
@@ -234,7 +240,7 @@ pub(super) fn load_and_reserve(
             owner_token,
             catalog_rev,
             reset_topic,
-            topic_terms,
+            topic_hashes,
         },
         now_ms,
     ))
@@ -259,49 +265,26 @@ pub(super) fn is_delivered_binding(snapshot: &SessionSnapshot, rec: &IndexedSkil
         .any(|b| b.key == rec.key && b.status == BindingStatus::Delivered)
 }
 
-fn push_allowed_for_binding(
-    binding: Option<&BindingSnapshot>,
-    turn_seq: u64,
-    explicit_reask: bool,
-) -> bool {
-    let Some(b) = binding else {
-        return true;
-    };
-    match b.status {
-        BindingStatus::Delivered | BindingStatus::LoadPending(_) => false,
-        BindingStatus::Recommended => {
-            let cooled = b
-                .last_recommended_turn
-                .is_none_or(|last| turn_seq.saturating_sub(last) >= 2);
-            explicit_reask || (b.reentry_armed && cooled)
-        }
-        BindingStatus::Fresh
-        | BindingStatus::Eligible
-        | BindingStatus::LoadUnknown
-        | BindingStatus::Deactivated => true,
-    }
-}
-
 pub(super) fn build_candidate(
     env: &TurnEnv,
-    req: &PromptRequest,
     rec: &IndexedSkillRecord,
-    obs: &CachedObservation,
-) -> (Candidate, ScoreObservation) {
+    raw_bps: u16,
+    prov: ScoreProvenance,
+    passing_margin: Option<u16>,
+) -> ScoredCandidateInput {
     let cfg = &env.cfg;
     let binding = env.snapshot.bindings.iter().find(|b| b.key == rec.key);
     let prior = binding.and_then(|b| b.score).filter(|_| !env.reset_topic);
     let prev_tier = prior.map_or(Tier::None, |score| score.tier);
-    let observed_bps = obs.score_bps.saturating_sub(obs.none_bps.unwrap_or(0));
-    let ema_bps = prior.map_or(observed_bps, |score| {
-        ema_update_bps(score.ema_bps, observed_bps, cfg.ema_alpha_bps)
-    });
-    let prov = obs
-        .none_bps
-        .map_or(ScoreProvenance::Noul, |none_bps| ScoreProvenance::Choice {
-            none_bps,
-        });
-    let push_ok = push_allowed_for_binding(binding, env.turn_seq, req.explicit_reask);
+    let (observed_bps, ema_bps) = match passing_margin {
+        Some(margin) => (
+            margin,
+            prior.map_or(margin, |score| {
+                ema_update_bps(score.ema_bps, margin, cfg.ema_alpha_bps)
+            }),
+        ),
+        None => (0, 0),
+    };
     let cand = Candidate {
         scope_root_id: rec.key.scope_root_id.clone(),
         skill_id: rec.key.skill_id.clone(),
@@ -309,27 +292,60 @@ pub(super) fn build_candidate(
         scope_priority: rec.scope_priority,
         name: rec.name.clone(),
         ema_bps,
-        raw_bps: obs.score_bps,
+        raw_bps,
         score_prov: Some(prov),
         prev_tier,
         eligible_base: rec.available,
         workflow_only: rec.workflow_only,
-        push_emission_eligible: push_ok,
+        push_emission_eligible: true,
         pinned: rec.pinned,
         muted: rec.muted,
         requires: rec.requires.clone(),
         conflicts_with: rec.conflicts_with.clone(),
     };
-    let tier =
-        classify_with_hysteresis(cfg.policy, prev_tier, ema_bps, env.reset_topic, rec.pinned);
-    let eligible = cand.push_eligible();
-    (
-        cand,
-        ScoreObservation {
-            score_bps: obs.score_bps,
+    let tier = if cand.hard_eligible() {
+        classify_with_hysteresis(cfg.policy, prev_tier, ema_bps, env.reset_topic, rec.pinned)
+    } else {
+        Tier::None
+    };
+    let eligible = cand.hard_eligible();
+    ScoredCandidateInput {
+        key: rec.key.clone(),
+        observation: ScoreObservation {
+            score_bps: observed_bps,
             ema_bps,
             tier,
             eligible,
         },
-    )
+        candidate: cand,
+    }
+}
+
+fn anchor_matches_env(
+    anchor: &crate::ports::SemanticAnchor,
+    env: &TurnEnv,
+    req: &PromptRequest,
+) -> bool {
+    !anchor.unresolved_substantive
+        && !anchor.topic_hashes.is_empty()
+        && anchor.generation == req.session.generation
+        && anchor.catalog_revision == env.catalog_rev
+        && anchor.policy_revision == env.privacy.policy_revision
+        && anchor.endpoint_key == env.endpoint.canonical_identity()
+        && anchor.controls == crate::ports::SemanticControls::from(&env.cfg)
+}
+
+pub(super) fn is_stable_ack_skip(env: &TurnEnv, req: &PromptRequest) -> bool {
+    if env.cfg.invocation.profile != skill_issue_domain::governor::InvocationProfile::Adaptive
+        || req.explicit_reask
+        || env.reset_topic
+        || !skill_issue_domain::governor::is_stable_ack(&req.prompt)
+        || env.snapshot.has_material_delta
+    {
+        return false;
+    }
+    env.snapshot
+        .anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor_matches_env(anchor, env, req))
 }

@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use skill_issue_application::{
     ApplicationError,
-    ports::{BreakerFence, PermitAdmission, PostDebitRequest},
+    ports::{BreakerFence, ClockPort, PermitAdmission, PostDebitRequest},
 };
 use skill_issue_domain::{
     breaker::{BreakerMode, BreakerState, TripOrigin},
@@ -50,48 +50,51 @@ fn fence_value(fence: &BreakerFence) -> Result<String, ApplicationError> {
 pub(super) fn admit(
     db: &Connection,
     req: &PostDebitRequest,
+    clock: &dyn ClockPort,
 ) -> Result<PermitAdmission, ApplicationError> {
     let live = breaker(db, &req.endpoint_key)?;
-    let now = req.grant.now_ms;
+    let id: u64 = db
+        .query_row(
+            "SELECT next_id FROM permit_clock WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    let endpoint_floor = circuit::updated_floor(db, &req.endpoint_key)?;
+    let now = clock.now_ms().max(endpoint_floor);
     let timestamp = i64::try_from(now)
         .map_err(|_| ApplicationError::InvalidArgs("POST timestamp out of range".into()))?;
     if let Some(denial) = check_breaker(req, &live, timestamp) {
         return Ok(denial);
     }
-    let (id, prior_clock) = db
-        .query_row(
-            "SELECT next_id, last_clock_ms FROM permit_clock WHERE singleton = 1",
-            [],
-            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
-        )
-        .map_err(sql_error)?;
-    if let Some(reason) = time_gate(req, prior_clock) {
+    if let Some(reason) = time_gate(req, now) {
         return Ok(PermitAdmission::Denied(reason));
     }
-    spend(db, req, id)
+    spend(db, req, id, now)
 }
 
 fn spend(
     db: &Connection,
     req: &PostDebitRequest,
     id: u64,
+    now: u64,
 ) -> Result<PermitAdmission, ApplicationError> {
-    if let Some(reason) = session::mark_debounce(db, req)? {
+    if let Some(reason) = session::mark_debounce(db, req, now)? {
         return Ok(PermitAdmission::Denied(reason));
     }
-    let debit = usage::Debit::resolve(db, &req.grant.scope, &req.endpoint_key)?;
-    let Some(debit) = debit else {
-        return Ok(PermitAdmission::Denied(SkipReason::Budget));
+    let debit = match usage::Debit::resolve(db, req, now)? {
+        Ok(debit) => debit,
+        Err(reason) => return Ok(PermitAdmission::Denied(reason)),
     };
-    if !debit.has_capacity(db, req)? {
+    if !debit.has_capacity(db, req, now)? {
         return Ok(PermitAdmission::Denied(SkipReason::Budget));
     }
-    session::save_debounce(db, req)?;
-    debit.consume(db, req, id)?;
+    session::save_debounce(db, req, now)?;
+    debit.consume(db, req, id, now)?;
     Ok(PermitAdmission::Admitted(CommittedPermit {
         id,
         scope: req.grant.scope.clone(),
-        charged_ms: req.grant.now_ms,
+        charged_ms: now,
         consumed: true,
     }))
 }
@@ -114,19 +117,13 @@ fn check_breaker(
     (timestamp < live.retry_until_ms).then_some(PermitAdmission::Denied(SkipReason::RetryAfter))
 }
 
-fn time_gate(req: &PostDebitRequest, prior_clock: u64) -> Option<SkipReason> {
+fn time_gate(req: &PostDebitRequest, now: u64) -> Option<SkipReason> {
     let grant = &req.grant;
     [
         (!grant.durable_available, SkipReason::DurableUnavailable),
         (!grant.breaker_allowed, SkipReason::BreakerDenied),
-        (
-            grant.now_ms < prior_clock.max(grant.retry_until_ms),
-            SkipReason::RetryAfter,
-        ),
-        (
-            grant.now_ms > grant.deadline_ms,
-            SkipReason::DeadlineExpired,
-        ),
+        (now < grant.retry_until_ms, SkipReason::RetryAfter),
+        (now > grant.deadline_ms, SkipReason::DeadlineExpired),
     ]
     .into_iter()
     .find_map(|(denied, reason)| denied.then_some(reason))

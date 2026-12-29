@@ -21,6 +21,31 @@ pub enum PermitAdmission {
     Denied(SkipReason),
 }
 
+/// Verified session fence revalidated inside the SQLite debit transaction (`B04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebitSessionFence {
+    /// Unbound search, doctor probe, or online eval (no session row required).
+    Unbound,
+    /// Bound push turn requiring exact live `SessionRef`, `prompt_id`, `turn_seq`, and active owner.
+    PromptTurn {
+        /// Verified session reference including scope and generation.
+        session: SessionRef,
+        /// Immutable prompt event identifier.
+        prompt_id: String,
+        /// Expected generation-scoped turn sequence.
+        turn_seq: u64,
+        /// Active unexpired single-flight owner token.
+        owner_token: String,
+    },
+    /// Bound search requiring exact live `SessionRef` and optional originating turn reservation.
+    BoundSearch {
+        /// Verified session reference including scope and generation.
+        session: SessionRef,
+        /// Optional verified originating turn sequence in this generation.
+        turn_seq: Option<u64>,
+    },
+}
+
 /// Transactional per-POST admission request partitioned by `endpoint_key`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostDebitRequest {
@@ -30,6 +55,8 @@ pub struct PostDebitRequest {
     pub grant: GrantRequest,
     /// Closed epoch or half-open lease rechecked inside the write transaction.
     pub fence: BreakerFence,
+    /// Verified session/generation/owner fence for bound scopes (`B04`).
+    pub session_fence: DebitSessionFence,
     /// Remaining phase size on the first admission, one on subsequent admissions.
     /// The transaction checks capacity for this count and debits only one POST.
     pub required_posts: u64,
@@ -132,11 +159,8 @@ impl BreakerFinalizeRequest {
     ) -> Option<BreakerState> {
         (self.after_embargo.is_some() == verified_embargo.is_some()).then_some(())?;
         if let Some(snapshot) = verified_embargo {
-            (self.outcome == CompletionOutcome::Auth
-                && snapshot == current
-                && self.paired_auth.is_none())
-            .then_some(())?;
-            return self.auth_with_embargo(current);
+            (snapshot == current).then_some(())?;
+            return self.complete_after_embargo(current);
         }
         let next = complete_fenced(
             current,
@@ -148,6 +172,36 @@ impl BreakerFinalizeRequest {
         )?;
         if self.paired_auth.is_some() {
             matches!(self.outcome, CompletionOutcome::Http429 { .. }).then_some(())?;
+            return self.auth_with_embargo(&next);
+        }
+        Some(next)
+    }
+
+    fn complete_after_embargo(&self, current: &BreakerState) -> Option<BreakerState> {
+        match self.outcome {
+            CompletionOutcome::Auth if self.paired_auth.is_none() => {
+                self.auth_with_embargo(current)
+            }
+            CompletionOutcome::Http429 { retry_after_ms } => {
+                self.extend_embargo(current, retry_after_ms)
+            }
+            _ => None,
+        }
+    }
+
+    fn extend_embargo(
+        &self,
+        current: &BreakerState,
+        retry_after_ms: Option<i64>,
+    ) -> Option<BreakerState> {
+        self.fence.owner.is_none().then_some(())?;
+        let cooldown_until = self.now_ms.saturating_add(self.params.cooldown_ms);
+        let header_until = retry_after_ms
+            .filter(|delta| *delta > 0)
+            .map_or(cooldown_until, |delta| self.now_ms.saturating_add(delta));
+        let mut next = current.clone();
+        next.retry_until_ms = current.retry_until_ms.max(cooldown_until).max(header_until);
+        if self.paired_auth.is_some() {
             return self.auth_with_embargo(&next);
         }
         Some(next)

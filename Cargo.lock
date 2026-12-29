@@ -820,6 +820,7 @@ dependencies = [
  "sha2",
  "skill-issue-application",
  "skill-issue-domain",
+ "skill-issue-harness",
  "tar",
  "tempfile",
  "toml_edit",

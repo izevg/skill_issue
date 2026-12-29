@@ -8,6 +8,10 @@ use skill_issue_application::{
 
 use super::{TestResult, central, library};
 
+#[cfg(unix)]
+#[path = "backup_images.rs"]
+mod backup_images;
+
 #[test]
 fn project_override_keys_keep_distinct_canonical_directories() -> TestResult {
     // Arrange
@@ -140,6 +144,67 @@ fn durable_backup_requires_an_absolute_directory() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn repair_backup_refuses_unconfigured_cache_directory_and_leaves_original_untouched() -> TestResult
+{
+    // Arrange
+    let lib = library()?;
+    let unconfigured =
+        ContainedLibraryFs::new([lib.root.clone()], lib.home.path().join("data/backups"))?;
+    let path = "skills/format/SKILL.md";
+    let read = unconfigured.read_contained_file(&lib.root, path)?;
+    let req = BackupCreateRequest {
+        target: SkillFileTarget {
+            scope_root_id: lib.root.scope_root_id.clone(),
+            skill_id: "format".into(),
+            target_rel_path: path.into(),
+        },
+        original_content: read.content.clone(),
+        pre_image_sha256: read.sha256.clone(),
+        post_image_sha256: read.sha256,
+        backup_dir_label: "repair".into(),
+    };
+    // Act
+    let result = unconfigured.create_durable_backup(&req);
+    let untouched = fs::read_to_string(Path::new(&lib.root.root_path).join(path))?;
+    // Assert
+    assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
+    assert_eq!(untouched, read.content);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn repair_backup_refuses_aliased_child_symlink_into_cache_directory() -> TestResult {
+    // Arrange
+    let lib = library()?;
+    let cache_dir = lib.home.path().join("cache");
+    let backup_root = lib.home.path().join("data/backups");
+    fs::create_dir_all(&cache_dir)?;
+    fs::create_dir_all(&backup_root)?;
+    std::os::unix::fs::symlink(&cache_dir, backup_root.join("repair"))?;
+    let path = "skills/format/SKILL.md";
+    let read = lib.adapter.read_contained_file(&lib.root, path)?;
+    let req = BackupCreateRequest {
+        target: SkillFileTarget {
+            scope_root_id: lib.root.scope_root_id.clone(),
+            skill_id: "format".into(),
+            target_rel_path: path.into(),
+        },
+        original_content: read.content.clone(),
+        pre_image_sha256: read.sha256.clone(),
+        post_image_sha256: read.sha256,
+        backup_dir_label: "repair".into(),
+    };
+    // Act
+    let result = lib.adapter.create_durable_backup(&req);
+    let untouched = fs::read_to_string(Path::new(&lib.root.root_path).join(path))?;
+    // Assert
+    assert!(matches!(result, Err(ApplicationError::InvalidArgs(_))));
+    assert_eq!(untouched, read.content);
+    Ok(())
+}
+
 #[cfg(unix)]
 mod images {
     use skill_issue_domain::safety::{FileImage, PatchOutcome};
@@ -183,4 +248,50 @@ mod images {
         assert_eq!(result, PatchOutcome::PostImageMismatch);
         Ok(())
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_refuses_a_replaced_backup_directory_even_with_copied_images() -> TestResult {
+    // Arrange
+    let lib = library()?;
+    let req = crate::repair_request(&lib)?;
+    let path = Path::new(&lib.root.root_path).join(&req.target.target_rel_path);
+    let original = fs::read(&path)?;
+    let folder = lib.home.path().join("data/backups/repair/global/format");
+    let old = folder.with_file_name("previous");
+    fs::rename(&folder, &old)?;
+    fs::create_dir(&folder)?;
+    let payload = format!("{}.bak", req.backup_id);
+    let manifest = format!("{}.meta.json", req.backup_id);
+    fs::copy(old.join(&payload), folder.join(&payload))?;
+    fs::copy(old.join(&manifest), folder.join(&manifest))?;
+    // Act
+    let result = lib.adapter.apply_guarded_replacement(&req);
+    let after = fs::read(path)?;
+    // Assert
+    assert!(matches!(result, Err(ApplicationError::PreImageMismatch(_))));
+    assert_eq!(after, original);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_identity_lookup_failure_refuses_repair_before_replacement() -> TestResult {
+    // Arrange
+    let lib = library()?;
+    let req = crate::repair_request(&lib)?;
+    let path = Path::new(&lib.root.root_path).join(&req.target.target_rel_path);
+    let original = fs::read(&path)?;
+    fs::write(lib.home.path().join("cache"), "not a directory")?;
+    // Act
+    let result = lib.adapter.apply_guarded_replacement(&req);
+    let after = fs::read(path)?;
+    // Assert
+    assert!(matches!(
+        result,
+        Err(ApplicationError::ContainmentDenied { .. })
+    ));
+    assert_eq!(after, original);
+    Ok(())
 }

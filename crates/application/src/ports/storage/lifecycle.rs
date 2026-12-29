@@ -10,6 +10,7 @@ impl LifecycleTransition {
     pub fn apply_to(
         &self,
         reg: &mut SessionRegistry,
+        now_ms: i64,
     ) -> Result<TransitionOutcome, ApplicationError> {
         match self {
             Self::Start(m) => reg
@@ -19,6 +20,7 @@ impl LifecycleTransition {
                         source_id: m.source_id.clone(),
                     },
                     m.event_ts_ms,
+                    now_ms,
                 )
                 .map_err(ApplicationError::Domain),
             Self::Compact { meta, expected_gen } => reg
@@ -30,6 +32,7 @@ impl LifecycleTransition {
                         source_id: meta.source_id.clone(),
                     },
                     meta.event_ts_ms,
+                    now_ms,
                 )
                 .map_err(ApplicationError::Domain),
             Self::Fork {
@@ -44,6 +47,7 @@ impl LifecycleTransition {
                     child: child.key.clone(),
                 },
                 *event_ts_ms,
+                now_ms,
             )),
             Self::Retire(m) => Ok(reg.retire_session(
                 &m.session,
@@ -52,6 +56,7 @@ impl LifecycleTransition {
                     source_id: m.source_id.clone(),
                 },
                 m.event_ts_ms,
+                now_ms,
             )),
         }
     }

@@ -181,9 +181,29 @@ fn read_catalog_file(
     Ok((read, identity))
 }
 
-fn encode_field(input: &mut Vec<u8>, field: &[u8]) {
-    input.extend_from_slice(&(field.len() as u64).to_be_bytes());
-    input.extend_from_slice(field);
+pub(super) use skill_issue_domain::identity::encode_length_framed as encode_field;
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_sha256_bytes(raw: &str) -> Option<[u8; 32]> {
+    let sha = raw.strip_prefix("sha256:").unwrap_or(raw).as_bytes();
+    if sha.len() != 64 {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(sha[idx * 2])?;
+        let lo = hex_nibble(sha[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 fn manifest_fingerprint(
@@ -191,36 +211,19 @@ fn manifest_fingerprint(
     read: &ReadFileResult,
     record: &IndexedSkillRecord,
 ) -> Result<String, ApplicationError> {
+    let mismatch = || ApplicationError::FingerprintMismatch(record.key.skill_id.clone());
     let mut entries = record.resources.clone();
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    if entries
-        .windows(2)
-        .any(|pair| pair[0].rel_path == pair[1].rel_path)
-    {
-        return Err(ApplicationError::FingerprintMismatch(
-            record.key.skill_id.clone(),
-        ));
+    let mut encoded_entries: Vec<(&str, [u8; 32])> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let digest = parse_sha256_bytes(&entry.sha256).ok_or_else(mismatch)?;
+        encoded_entries.push((entry.rel_path.as_str(), digest));
     }
-    let mut input = Vec::new();
-    encode_field(&mut input, b"skill-content-v1");
-    encode_field(&mut input, read.content.as_bytes());
-    input.extend_from_slice(&(entries.len() as u64).to_be_bytes());
-    for entry in entries {
-        encode_field(&mut input, entry.rel_path.as_bytes());
-        let sha = entry
-            .sha256
-            .strip_prefix("sha256:")
-            .unwrap_or(&entry.sha256);
-        let mismatch = || ApplicationError::FingerprintMismatch(record.key.skill_id.clone());
-        if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(mismatch());
-        }
-        let digest = (0..64)
-            .step_by(2)
-            .map(|start| u8::from_str_radix(&sha[start..start + 2], 16).map_err(|_| mismatch()))
-            .collect::<Result<Vec<_>, _>>()?;
-        input.extend(digest);
-    }
+    let input = skill_issue_domain::identity::encode_skill_content_v1(
+        read.content.as_bytes(),
+        &encoded_entries,
+    )
+    .map_err(|_| mismatch())?;
     Ok(format!("sha256:{}", fs.sha256_hex(&input)))
 }
 

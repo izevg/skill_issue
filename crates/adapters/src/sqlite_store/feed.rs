@@ -108,8 +108,8 @@ impl SqliteStore {
         })
     }
 
-    pub fn prune_sessions(&self, now_ms: i64) -> Result<usize, ApplicationError> {
-        self.write(|db| session::prune(db, now_ms))
+    pub fn prune_sessions(&self) -> Result<usize, ApplicationError> {
+        self.write(|db| session::prune(db, self.now_i64()))
     }
 }
 

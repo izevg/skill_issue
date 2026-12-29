@@ -46,10 +46,13 @@ fn canonical_project_table_tightens_a_global_limit() -> TestResult {
         .load_project_override(repo.to_str().ok_or("Non-UTF-8 fixture path")?)?
         .ok_or("Missing project override")?;
     let effective = base.invocation.tighten_for_project(&project)?;
+    let allows = (
+        effective.max_posts_per_turn.allows(1),
+        effective.max_posts_per_turn.allows(2),
+    );
     // Assert
     assert_eq!(effective.profile, InvocationProfile::PullOnly);
-    assert!(effective.max_posts_per_turn.allows(1));
-    assert!(!effective.max_posts_per_turn.allows(2));
+    assert_eq!(allows, (true, false));
     Ok(())
 }
 
@@ -137,7 +140,8 @@ fn library() -> TestResult<Library> {
         priority: 10,
         root_path: agents.to_str().ok_or("Non-UTF-8 fixture path")?.into(),
     };
-    let adapter = ContainedLibraryFs::new([root.clone()], home.path().join("data/backups"))?;
+    let adapter = ContainedLibraryFs::new([root.clone()], home.path().join("data/backups"))?
+        .with_cache_dir(home.path().join("cache"))?;
     Ok(Library {
         home,
         root,

@@ -17,7 +17,7 @@ impl LoadFixture {
         let session = root_session(id)?;
         let store = started_store(vec![record], &session)?;
         let fs = MemoryFs::default();
-        seed_skill_file(&fs);
+        seed_skill_file(&fs)?;
         Ok(Self {
             session,
             store,
@@ -46,13 +46,15 @@ impl LoadFixture {
 #[test]
 fn concurrent_pending_load_refuses_to_return_skill_bytes() -> Result<(), String> {
     let fixture = LoadFixture::new("pending-conflict")?;
+    fixture.store.stages.set(
+        (fixture.session.clone(), canonical_record().key, 11),
+        LoadStageOutcome::PendingConflict,
+    );
     let deps = fixture.deps();
-    let first = stage_sql_opt(&deps, &fixture.session, DeliveryChannel::Cli, 10)?;
     let request = load_request(&fixture.session, DeliveryChannel::Cli, 11);
 
     let outcome = stage_skill_load(&deps, &request);
 
-    assert_eq!(first.stage_outcome, Some(LoadStageOutcome::Staged));
     assert_eq!(
         outcome,
         Err(ApplicationError::SessionBindingConflict(
@@ -65,13 +67,15 @@ fn concurrent_pending_load_refuses_to_return_skill_bytes() -> Result<(), String>
 #[test]
 fn bound_load_returns_distinct_duplicate_receipt_outcome() -> Result<(), String> {
     let fixture = LoadFixture::new("stage-replay")?;
+    fixture.store.stages.set(
+        (fixture.session.clone(), canonical_record().key, 10),
+        LoadStageOutcome::DuplicateReceipt,
+    );
     let deps = fixture.deps();
     let request = load_request(&fixture.session, DeliveryChannel::Mcp, 10);
-    let first = stage_skill_load(&deps, &request).map_err(|err| err.to_string())?;
 
     let replay = stage_skill_load(&deps, &request);
 
-    assert_eq!(first.stage_outcome, Some(LoadStageOutcome::Staged));
     assert_eq!(
         replay,
         Err(ApplicationError::SessionBindingConflict(
@@ -84,10 +88,16 @@ fn bound_load_returns_distinct_duplicate_receipt_outcome() -> Result<(), String>
 #[test]
 fn explicit_resource_heading_matches_case_insensitively() -> Result<(), String> {
     let fixture = LoadFixture::new("resource-section")?;
-    fixture.fs.resources.borrow_mut().insert(
-        ("skills/sql-opt".into(), "guide.md".into()),
-        guide("# Intro\nfirst\n# Query Plan\nselected\n## Example\nexample\n# Further Reading\nlast\n"),
-    );
+    let body =
+        "# Intro\nfirst\n# Query Plan\nselected\n## Example\nexample\n# Further Reading\nlast\n";
+    let slice = "# Query Plan\nselected\n## Example\nexample\n";
+    let hex = "33".repeat(32);
+    seed_resource_digest(&fixture.fs, "guide.md", "query plan", slice, &hex, &hex);
+    fixture
+        .fs
+        .resources
+        .borrow_mut()
+        .insert(("skills/sql-opt".into(), "guide.md".into()), guide(body));
     let deps = fixture.deps();
     let request = ReadResourceRequest {
         section: Some(" QUERY    PLAN ".into()),
@@ -184,6 +194,18 @@ fn rejects_catalog_version_mismatching_the_resource_manifest() -> Result<(), Str
             ..canonical_record()
         },
     )?;
+    let manifest_for_hash: [(&str, [u8; 32]); 1] = [(
+        "references/a.md",
+        [
+            0x48, 0x6f, 0x26, 0x87, 0xb2, 0x77, 0xe8, 0x21, 0x29, 0x96, 0xf8, 0xe1, 0x83, 0x82,
+            0x6c, 0x20, 0xc8, 0x72, 0xdc, 0x83, 0xd1, 0x7a, 0xe3, 0xcb, 0x56, 0x93, 0xe6, 0xe3,
+            0x6c, 0xe1, 0xbd, 0x38,
+        ],
+    )];
+    let encoded =
+        skill_issue_domain::identity::encode_skill_content_v1(BODY.as_bytes(), &manifest_for_hash)
+            .map_err(|e| e.to_string())?;
+    fixture.fs.set_digest(encoded, "44".repeat(32).as_str());
 
     let result = fixture.read_unbound();
 
@@ -245,7 +267,32 @@ fn substring_matches_across_reference_files_are_ambiguous() -> Result<(), String
         ),
     ];
     record.resource_count = 2;
+    let resources_for_hash: [(&str, [u8; 32]); 2] = [
+        (
+            "references/a.md",
+            [
+                0x48, 0x6f, 0x26, 0x87, 0xb2, 0x77, 0xe8, 0x21, 0x29, 0x96, 0xf8, 0xe1, 0x83, 0x82,
+                0x6c, 0x20, 0xc8, 0x72, 0xdc, 0x83, 0xd1, 0x7a, 0xe3, 0xcb, 0x56, 0x93, 0xe6, 0xe3,
+                0x6c, 0xe1, 0xbd, 0x38,
+            ],
+        ),
+        (
+            "references/b.md",
+            [
+                0x32, 0xcf, 0xcd, 0x38, 0x06, 0x5b, 0x2a, 0xbf, 0xf4, 0xa7, 0x38, 0xb2, 0xc4, 0x05,
+                0xdb, 0xd7, 0x88, 0x2b, 0xeb, 0x7b, 0x05, 0x7f, 0x57, 0x5d, 0x8f, 0x80, 0x5d, 0x0d,
+                0x9e, 0x46, 0x6c, 0xc6,
+            ],
+        ),
+    ];
     let fixture = LoadFixture::with_record("tied-reference-heading", record)?;
+    let encoded =
+        skill_issue_domain::identity::encode_skill_content_v1(BODY.as_bytes(), &resources_for_hash)
+            .map_err(|e| e.to_string())?;
+    fixture.fs.set_digest(
+        encoded,
+        "976c7136488318a00b8f0148dc3a38ba62ac78326bdb7b4616c6050d11e117a1",
+    );
     fixture.fs.resources.borrow_mut().extend([
         (
             ("skills/sql-opt".into(), "references/a.md".into()),

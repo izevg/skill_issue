@@ -1,7 +1,5 @@
 //! Deterministic fakes for `ClockPort`, `ConfigPort`, `LibraryFsPort`, and lock-scoped `UpdatePort`.
 
-mod sha256;
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -86,15 +84,24 @@ pub enum FsOpEvent {
     },
 }
 
+pub type StatMap = BTreeMap<(String, String), Result<Option<ArtifactStat>, ApplicationError>>;
+
 #[derive(Default)]
 pub struct MemoryFs {
     pub scanned: RefCell<Vec<RawSkillFile>>,
     pub files: RefCell<BTreeMap<String, ReadFileResult>>,
     pub resources: RefCell<BTreeMap<(String, String), ReadFileResult>>,
     pub targets: RefCell<BTreeMap<String, (GuardedTargetSnapshot, ReplacementCapability)>>,
-    pub stats: RefCell<BTreeMap<(String, String), ArtifactStat>>,
+    pub stats: RefCell<StatMap>,
+    pub digests: RefCell<BTreeMap<Vec<u8>, String>>,
     pub events: RefCell<Vec<FsOpEvent>>,
     pub fail_backup: RefCell<bool>,
+}
+
+impl MemoryFs {
+    pub fn set_digest(&self, input: impl Into<Vec<u8>>, hex: impl Into<String>) {
+        self.digests.borrow_mut().insert(input.into(), hex.into());
+    }
 }
 
 impl LibraryFsPort for MemoryFs {
@@ -149,7 +156,13 @@ impl LibraryFsPort for MemoryFs {
     }
 
     fn sha256_hex(&self, bytes: &[u8]) -> String {
-        sha256::hex_digest(bytes)
+        self.digests
+            .borrow()
+            .get(bytes)
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("missing digest fixture for {} bytes", bytes.len()); // test-panic: fail visibly on missing digest vector
+            })
     }
 
     fn create_durable_backup(&self, req: &BackupCreateRequest) -> Result<String, ApplicationError> {
@@ -172,16 +185,12 @@ impl LibraryFsPort for MemoryFs {
             .ok_or_else(|| ApplicationError::ResourceNotFound(key.clone()))?;
         file.content.clone_from(&req.proposed_content);
         file.total_bytes = file.content.len() as u64;
-        let post_sha256 = self.sha256_hex(files[key].content.as_bytes());
+        let post_sha256 = self.sha256_hex(file.content.as_bytes());
         let expected = skill_issue_domain::safety::FileImage::Present {
-            identity: files[key].file_obj_id,
+            identity: file.file_obj_id,
             sha256: post_sha256.clone(),
         };
-        files
-            .get_mut(key)
-            .ok_or_else(|| ApplicationError::ResourceNotFound(key.clone()))?
-            .sha256
-            .clone_from(&post_sha256);
+        file.sha256.clone_from(&post_sha256);
         (req.expected_post.image == expected)
             .then_some(())
             .ok_or_else(|| ApplicationError::PostImageMismatch(key.clone()))?;
@@ -216,11 +225,11 @@ impl LibraryFsPort for MemoryFs {
         scope_root_id: &str,
         canonical_path: &str,
     ) -> Result<Option<ArtifactStat>, ApplicationError> {
-        Ok(self
-            .stats
+        self.stats
             .borrow()
             .get(&(scope_root_id.to_string(), canonical_path.to_string()))
-            .cloned())
+            .cloned()
+            .unwrap_or(Ok(None))
     }
 }
 
@@ -239,7 +248,7 @@ pub struct MockUpdate {
     pub smoke_calls: RefCell<usize>,
     pub install_calls: RefCell<Vec<UpdateInstallRequest>>,
     pub claimed_keys: RefCell<Vec<String>>,
-    pub notice_error: RefCell<Option<ApplicationError>>,
+    pub notices: RefCell<BTreeMap<String, Result<Option<UpdateEvent>, ApplicationError>>>,
 }
 
 struct MockLockedHandle<'a>(&'a MockUpdate);
@@ -318,97 +327,7 @@ impl UpdatePort for MockUpdate {
         &self,
         claim_key: &str,
     ) -> Result<Option<UpdateEvent>, ApplicationError> {
-        self.notice_error.borrow_mut().take().map_or(Ok(()), Err)?;
-        let mut keys = self.claimed_keys.borrow_mut();
-        Ok((!keys.iter().any(|key| key == claim_key))
-            .then(|| {
-                keys.push(claim_key.to_string());
-                self.state.borrow_mut().take_pending()
-            })
-            .flatten())
+        self.claimed_keys.borrow_mut().push(claim_key.to_string());
+        self.notices.borrow()[claim_key].clone()
     }
-}
-
-pub fn build_snapshot(
-    reg: &skill_issue_domain::session::SessionRegistry,
-    session: &skill_issue_domain::session::SessionRef,
-    now_ms: u64,
-    anchor: Option<skill_issue_application::ports::SemanticAnchor>,
-    covered: u64,
-) -> Option<skill_issue_application::ports::SessionSnapshot> {
-    let state = reg.sessions.get(&session.key)?;
-    (state.session_ref() == session).then_some(())?;
-    let focus = reg.snapshot_focus(session, now_ms);
-    let bindings = state
-        .bindings
-        .values()
-        .filter(|b| b.generation == session.generation)
-        .map(|b| skill_issue_application::ports::BindingSnapshot {
-            key: b.key.clone(),
-            status: b.status.clone(),
-            delivered_via: b.delivered_via,
-            score: b.score,
-            last_recommended_turn: b.last_recommended_turn,
-            reentry_armed: b.reentry_armed,
-        })
-        .collect();
-    let has_material_delta = focus.as_ref().is_some_and(|f| (f.strong() & !covered) != 0);
-    Some(skill_issue_application::ports::SessionSnapshot {
-        session: session.clone(),
-        catalog_revision: reg.catalog.revision,
-        last_applied_turn_seq: state.last_applied_turn_seq,
-        focus,
-        has_material_delta,
-        weak_touch_mask: 0,
-        reset_pending: false,
-        anchor,
-        bindings,
-    })
-}
-
-pub fn record_commit_effects(
-    commit: &skill_issue_application::ports::ScoredTurnCommit,
-    anchors: &RefCell<
-        BTreeMap<
-            skill_issue_domain::session::SessionKey,
-            skill_issue_application::ports::SemanticAnchor,
-        >,
-    >,
-    covered_bits: &RefCell<BTreeMap<skill_issue_domain::session::SessionKey, u64>>,
-) {
-    commit.new_anchor.clone().into_iter().for_each(|anchor| {
-        anchors
-            .borrow_mut()
-            .insert(commit.session.key.clone(), anchor);
-    });
-    commit
-        .focus
-        .as_ref()
-        .filter(|_| commit.consume_focus)
-        .into_iter()
-        .for_each(|focus| {
-            let mut cov = covered_bits.borrow_mut();
-            let entry = cov.entry(commit.session.key.clone()).or_insert(0);
-            *entry = (*entry * u64::from(!commit.reset_covered)) | focus.strong();
-        });
-}
-
-pub fn apply_scored_in_reg(
-    reg: &mut skill_issue_domain::session::SessionRegistry,
-    commit: &skill_issue_application::ports::ScoredTurnCommit,
-) -> skill_issue_domain::session::TransitionOutcome {
-    reg.apply_turn_scored(
-        &commit.session,
-        &commit.prompt_id,
-        commit.turn_seq,
-        skill_issue_domain::session::ScoredTurn {
-            catalog_revision: commit.catalog_revision,
-            observations: &commit.observations,
-            final_list: &commit.final_list,
-            focus: commit.focus.as_ref().filter(|_| commit.consume_focus),
-            reset_covered: commit.reset_covered,
-            required_exit_bps: commit.required_exit_bps,
-        },
-        commit.event_ts_ms,
-    )
 }

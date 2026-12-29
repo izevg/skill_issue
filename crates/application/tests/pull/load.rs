@@ -1,19 +1,15 @@
 use skill_issue_application::ApplicationError;
 use skill_issue_application::ports::ReadFileResult;
 use skill_issue_application::pull::{
-    ConfirmLoadRequest, LoadDeps, LoadSkillOutput, LoadSkillRequest, ReadResourceRequest,
-    confirm_skill_load_terminal, read_skill_resource, stage_skill_load,
+    LoadDeps, LoadSkillOutput, LoadSkillRequest, ReadResourceRequest, read_skill_resource,
+    stage_skill_load,
 };
-use skill_issue_application::push::{PushDeps, PushOutcome, handle_user_prompt};
-use skill_issue_domain::governor::SkipReason;
 use skill_issue_domain::safety::{ObjId, PinnedFileIdentity, WalkEntry, WalkStepObservation};
-use skill_issue_domain::session::{BindingStatus, DeliveryChannel, SessionRef, TransitionOutcome};
+use skill_issue_domain::session::{DeliveryChannel, SessionRef};
 
-use crate::fixtures::mock_scorer::{MemoryCache, MockScorer};
-use crate::fixtures::system_fakes::{FixedClock, MemoryFs, StaticConfig};
+use crate::fixtures::system_fakes::{FixedClock, MemoryFs};
 use crate::fixtures::{
-    PROJECT_ROOT, contained_walk, global_root, make_skill_record, prompt_req, root_session,
-    started_store,
+    PROJECT_ROOT, contained_walk, global_root, make_skill_record, root_session, started_store,
 };
 
 const BODY: &str = "---\nname: sql-opt\n---\nBody";
@@ -32,9 +28,15 @@ fn canonical_record() -> skill_issue_application::ports::IndexedSkillRecord {
     record
 }
 
-fn seed_skill_file(fs: &MemoryFs) {
+fn seed_skill_file(fs: &MemoryFs) -> Result<(), String> {
     let root_id = ObjId { dev: 1, ino: 1 };
     let file_id = ObjId { dev: 1, ino: 11 };
+    let file_hex = FILE_SHA.trim_start_matches("sha256:");
+    let cat_hex = CATALOG_SHA.trim_start_matches("sha256:");
+    fs.set_digest(BODY.as_bytes(), file_hex);
+    let encoded = skill_issue_domain::identity::encode_skill_content_v1(BODY.as_bytes(), &[])
+        .map_err(|e| e.to_string())?;
+    fs.set_digest(encoded, cat_hex);
     fs.files.borrow_mut().insert(
         "skills/sql-opt/SKILL.md".into(),
         ReadFileResult {
@@ -47,6 +49,7 @@ fn seed_skill_file(fs: &MemoryFs) {
             total_bytes: BODY.len() as u64,
         },
     );
+    Ok(())
 }
 
 fn stage_sql_opt(
@@ -76,87 +79,38 @@ fn load_request(
 }
 
 #[test]
-fn two_phase_stage_then_confirm_suppresses_push() -> Result<(), String> {
-    let sref = root_session("ld-1")?;
-    let store = started_store(vec![canonical_record()], &sref)?;
-    let (fs, cache, scorer, clock) = (
-        MemoryFs::default(),
-        MemoryCache::default(),
-        MockScorer::default(),
-        FixedClock::at(1_000),
-    );
-    seed_skill_file(&fs);
-    let load_deps = LoadDeps {
-        store: &store,
-        fs: &fs,
-        clock: &clock,
-    };
-    let staged = stage_sql_opt(&load_deps, &sref, DeliveryChannel::Mcp, 7)?;
-    let confirmed = confirm_skill_load_terminal(
-        &load_deps,
-        &ConfirmLoadRequest {
-            session: sref.clone(),
-            skill_key: canonical_record().key,
-            invocation_id: 7,
-            channel: DeliveryChannel::Mcp,
-            model_visible_bytes: BODY.len() as u64,
-            model_visible_sha256: staged.file_sha256.clone(),
-            receipt_ts_ms: 1_500,
-            whole_untransformed: true,
-            event_ts_ms: 1_500,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    let cfg = StaticConfig::valid()?;
-    let push_deps = PushDeps {
-        store: &store,
-        cache: &cache,
-        scorer: &scorer,
-        config: &cfg,
-        clock: &clock,
-    };
-    clock.set(5_000);
-
-    let pushed = handle_user_prompt(
-        &push_deps,
-        &prompt_req(sref, "p-after", "optimize sql", 5_000),
-    );
-
-    assert!(staged.load_staged);
-    assert_eq!(staged.delivery_state, Some("load_requested"));
-    assert_eq!(confirmed.transition, TransitionOutcome::Applied);
-    assert_eq!(confirmed.delivery_state, "delivered");
-    assert_eq!(pushed, PushOutcome::Skipped(SkipReason::Empty));
-    assert_eq!(scorer.total_posts(), 0);
-    Ok(())
-}
-
-#[test]
-fn unconfirmed_stage_never_marks_delivered() -> Result<(), String> {
-    let sref = root_session("ld-unconf")?;
-    let store = started_store(vec![canonical_record()], &sref)?;
+fn cli_load_submits_the_exact_stage_without_confirming_delivery() -> Result<(), String> {
+    // Arrange
+    let session = root_session("ld-unconf")?;
+    let record = canonical_record();
+    let store = started_store(vec![record.clone()], &session)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    seed_skill_file(&fs);
+    seed_skill_file(&fs)?;
+    store.stages.set(
+        (session.clone(), record.key.clone(), 9),
+        skill_issue_application::ports::LoadStageOutcome::Staged,
+    );
     let deps = LoadDeps {
         store: &store,
         fs: &fs,
         clock: &clock,
     };
-
-    let staged = stage_sql_opt(&deps, &sref, DeliveryChannel::Cli, 9)?;
-
-    assert!(staged.load_staged);
-    let delivered = store
-        .registry
-        .borrow()
-        .sessions
-        .get(&sref.key)
-        .is_some_and(|s| {
-            s.bindings
-                .values()
-                .any(|b| matches!(b.status, BindingStatus::Delivered))
-        });
-    assert!(!delivered);
+    // Act
+    let loaded = stage_sql_opt(&deps, &session, DeliveryChannel::Cli, 9)?;
+    let calls = store.stage_calls.borrow();
+    let slot = &calls[0].slot;
+    // Assert
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].session, session);
+    assert_eq!(calls[0].key, record.key);
+    assert_eq!(slot.invocation_id, 9);
+    assert_eq!(slot.generation, 1);
+    assert_eq!(slot.channel, DeliveryChannel::Cli);
+    assert_eq!(slot.deadline_ms, 10_000);
+    assert_eq!(slot.expected_digest, record.digest);
+    assert_eq!(slot.expected_bytes, BODY.len() as u64);
+    assert!(loaded.load_staged);
+    assert_eq!(loaded.delivery_state, Some("load_requested"));
     Ok(())
 }
 
@@ -196,15 +150,46 @@ fn guide_request() -> ReadResourceRequest {
     }
 }
 
+fn seed_resource_digest(
+    fs: &MemoryFs,
+    path: &str,
+    section: &str,
+    bytes: &str,
+    body_hex: &str,
+    fp_hex: &str,
+) {
+    fs.set_digest(bytes.as_bytes(), body_hex);
+    let mut selector = Vec::new();
+    skill_issue_domain::identity::encode_length_framed(&mut selector, path.as_bytes());
+    skill_issue_domain::identity::encode_length_framed(&mut selector, path.as_bytes());
+    skill_issue_domain::identity::encode_length_framed(&mut selector, section.as_bytes());
+    let mut input = Vec::new();
+    for field in [
+        CATALOG_SHA.as_bytes(),
+        selector.as_slice(),
+        bytes.as_bytes(),
+    ] {
+        skill_issue_domain::identity::encode_length_framed(&mut input, field);
+    }
+    fs.set_digest(input, fp_hex);
+}
+
+fn guide_with_digest(fs: &MemoryFs, body: &str, hex: &str) -> ReadFileResult {
+    seed_resource_digest(fs, "guide.md", "", body, hex, hex);
+    let mut res = guide(body);
+    res.sha256 = hex.into();
+    res
+}
+
 #[test]
 fn resource_read_anchored_in_skill_dir_slices_utf8_window() -> Result<(), String> {
     let sref = root_session("ld-res")?;
     let store = started_store(vec![canonical_record()], &sref)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    seed_skill_file(&fs);
+    seed_skill_file(&fs)?;
     fs.resources.borrow_mut().insert(
         ("skills/sql-opt".into(), "guide.md".into()),
-        guide("alpha-beta-gamma"),
+        guide_with_digest(&fs, "alpha-beta-gamma", "11".repeat(32).as_str()),
     );
     let deps = LoadDeps {
         store: &store,
@@ -235,20 +220,22 @@ fn audit_resource_continuation_rejects_changed_bytes_at_same_catalog_revision() 
     let sref = root_session("ld-resource-drift")?;
     let store = started_store(vec![canonical_record()], &sref)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    seed_skill_file(&fs);
+    seed_skill_file(&fs)?;
     let key = ("skills/sql-opt".into(), "guide.md".into());
-    fs.resources
-        .borrow_mut()
-        .insert(key.clone(), guide("alpha-beta-gamma"));
+    fs.resources.borrow_mut().insert(
+        key.clone(),
+        guide_with_digest(&fs, "alpha-beta-gamma", "11".repeat(32).as_str()),
+    );
     let deps = LoadDeps {
         store: &store,
         fs: &fs,
         clock: &clock,
     };
     let first = read_skill_resource(&deps, &guide_request()).map_err(|err| err.to_string())?;
-    fs.resources
-        .borrow_mut()
-        .insert(key, guide("wholly different bytes"));
+    fs.resources.borrow_mut().insert(
+        key,
+        guide_with_digest(&fs, "wholly different bytes", "22".repeat(32).as_str()),
+    );
     let continuation = ReadResourceRequest {
         offset_bytes: first
             .next_offset
@@ -271,7 +258,7 @@ fn contained_resource_read_rejects_symlink_escape() -> Result<(), String> {
     let sref = root_session("ld-2")?;
     let store = started_store(vec![canonical_record()], &sref)?;
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(1_000));
-    seed_skill_file(&fs);
+    seed_skill_file(&fs)?;
     let root_id = DIRECTORY;
     fs.resources.borrow_mut().insert(
         ("skills/sql-opt".into(), "escape.md".into()),

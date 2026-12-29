@@ -1,6 +1,5 @@
 use super::*;
 use skill_issue_application::ports::ScorerWireOutcome;
-use skill_issue_domain::breaker::{BreakerMode, BreakerState, TripOrigin};
 
 #[test]
 fn audit_bound_search_rejects_project_claim_different_from_live_session() -> Result<(), String> {
@@ -45,16 +44,9 @@ fn auth_origin_opening_at_admission_prevents_lexical_fallback() -> Result<(), St
         FixedClock::at(2_000),
     );
     let cfg = StaticConfig::valid()?;
-    let endpoint = cfg.endpoint.clone().map_err(|error| error.to_string())?;
-    store.admission_breaker_override.borrow_mut().insert(
-        endpoint.canonical_identity().into(),
-        BreakerState {
-            mode: BreakerMode::Open,
-            epoch: 1,
-            open_until_ms: 60_000,
-            trip_origin: Some(TripOrigin::Auth),
-            ..BreakerState::closed()
-        },
+    store.admissions.set(
+        (FIRST.into(), bound(&session, "auth-race"), 1),
+        Ok(skill_issue_application::ports::PermitAdmission::AuthOrigin),
     );
     let deps = SearchDeps {
         store: &store,
@@ -88,6 +80,8 @@ fn choice_pull_ranks_on_the_margin_above_each_group_sentinel() -> Result<(), Str
         FixedClock::at(2_000),
     );
     let cfg = StaticConfig::valid()?;
+    store.permit(FIRST, bound(&session, "sentinel-rank"), 1, 1, 2_000);
+    store.permit(FIRST, bound(&session, "sentinel-rank"), 2, 2, 2_000);
     scorer.set_noul(
         (0..16).collect(),
         ScorerWireOutcome::Unsupported {
@@ -100,7 +94,18 @@ fn choice_pull_ranks_on_the_margin_above_each_group_sentinel() -> Result<(), Str
         (0..15).collect(),
         MockScorer::choice_single(0, 9_000, 8_500),
     );
-    scorer.set_choice(1, vec![15], MockScorer::choice_single(15, 7_800, 500));
+    scorer.set_choice(
+        1,
+        vec![15],
+        ScorerWireOutcome::Scores(skill_issue_application::ports::ScorerChunkResult {
+            observations: vec![skill_issue_domain::governor::CachedObservation {
+                handle: 15,
+                score_bps: 7_800,
+                group_id: 1,
+                none_bps: Some(500),
+            }],
+        }),
+    );
     let deps = SearchDeps {
         store: &store,
         cache: &cache,

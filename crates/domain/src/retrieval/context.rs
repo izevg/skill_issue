@@ -245,6 +245,14 @@ fn finish_state(
 /// Accounts for exact inter-section `"\n\n"` separator lengths before packing dialogue,
 /// and derives `READ DOMAINS` strictly from the static 64-bit domain bitmask table.
 pub fn pack_judge_state(input: &JudgeContextInput<'_>) -> Result<String, JudgeStateError> {
+    pack_judge_state_with_signals(input).map(|(rendered, _)| rendered)
+}
+
+/// Packs the judge state and returns `(rendered_state, used_read_domain_mask)` where
+/// `used_read_domain_mask` contains ONLY the strong bits actually emitted in `READ DOMAINS`.
+pub fn pack_judge_state_with_signals(
+    input: &JudgeContextInput<'_>,
+) -> Result<(String, u64), JudgeStateError> {
     let budget = input.state_max_chars.max(MIN_STATE_MAX_CHARS);
     let extra = input.approved.extra_secrets;
     let req = section_with_budget(
@@ -262,9 +270,10 @@ pub fn pack_judge_state(input: &JudgeContextInput<'_>) -> Result<String, JudgeSt
         extra,
         role_cap,
     );
-    let read_section = (input.approved.allow_read_signals && input.approved.read_domain_mask != 0)
+    let known_mask = input.approved.read_domain_mask & known_domain_bits_mask();
+    let read_section = (input.approved.allow_read_signals && known_mask != 0)
         .then(|| {
-            let tags = domain_tags_for_mask(input.approved.read_domain_mask);
+            let tags = domain_tags_for_mask(known_mask);
             (!tags.is_empty()).then(|| format!("READ DOMAINS: {}", tags.join(", ")))
         })
         .flatten();
@@ -277,12 +286,21 @@ pub fn pack_judge_state(input: &JudgeContextInput<'_>) -> Result<String, JudgeSt
     for opt in [role, dialogue, req].into_iter().flatten() {
         sections.push(opt);
     }
+    let mut used_read_mask = 0_u64;
     if let Some(read) = read_section {
         let cur_len = sections.join("\n\n").chars().count();
         let sep = usize::from(!sections.is_empty()) * 2;
         if cur_len + sep + read.chars().count() <= budget {
             sections.push(read);
+            used_read_mask = known_mask;
         }
     }
-    finish_state(sections, extra, budget)
+    let rendered = finish_state(sections, extra, budget)?;
+    Ok((rendered, used_read_mask))
+}
+
+fn known_domain_bits_mask() -> u64 {
+    crate::governor::touch_set::DOMAIN_BITS
+        .iter()
+        .fold(0_u64, |acc, (idx, _)| acc | (1_u64 << idx))
 }

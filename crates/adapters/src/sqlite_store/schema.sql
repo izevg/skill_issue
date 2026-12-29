@@ -14,7 +14,8 @@ CREATE UNIQUE INDEX idx_only_global_root ON skill_roots(scope_kind)
 
 CREATE TABLE catalog_meta (
     singleton           INTEGER PRIMARY KEY CHECK (singleton = 1),
-    revision            INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
+    revision            INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    pending_cleanup     INTEGER NOT NULL DEFAULT 0 CHECK (pending_cleanup IN (0, 1))
 );
 INSERT INTO catalog_meta(singleton) VALUES (1);
 
@@ -188,6 +189,9 @@ CREATE TABLE turn_reservations (
     catalog_revision    INTEGER NOT NULL,
     finalized           INTEGER NOT NULL DEFAULT 0,
     turn_posts_sent     INTEGER NOT NULL DEFAULT 0 CHECK (turn_posts_sent >= 0),
+    owner_expires_ms    INTEGER,
+    substantive         INTEGER NOT NULL DEFAULT 1 CHECK (substantive IN (0, 1)),
+    reset_pending       INTEGER NOT NULL DEFAULT 0 CHECK (reset_pending IN (0, 1)),
     PRIMARY KEY (session_pk, context_generation, turn_key),
     UNIQUE (session_pk, context_generation, turn_seq),
     UNIQUE (session_pk, prompt_event_id)
@@ -326,15 +330,13 @@ CREATE TABLE native_origins (
     PRIMARY KEY(session_pk, generation, tool_id)
 );
 
-CREATE TABLE touch_history (
-    touch_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_pk TEXT NOT NULL REFERENCES sessions(session_pk) ON DELETE CASCADE,
-    event_json TEXT NOT NULL
-);
-
 CREATE TABLE permit_clock (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    next_id INTEGER NOT NULL,
-    last_clock_ms INTEGER NOT NULL
+    next_id INTEGER NOT NULL
 );
-INSERT INTO permit_clock VALUES (1, 1, 0);
+INSERT INTO permit_clock VALUES (1, 1);
+
+CREATE TABLE endpoint_clocks (
+    endpoint_key TEXT PRIMARY KEY,
+    last_clock_ms INTEGER NOT NULL CHECK (last_clock_ms >= 0)
+);

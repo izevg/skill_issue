@@ -145,8 +145,8 @@ pub(super) fn status(scope: &Scope<'_>) -> Result<Value, ApplicationError> {
             session: scope.session.cloned(),
         },
     )?;
-    let config = deps.config.load_global_config()?;
-    let endpoint = deps.config.load_endpoint_config()?;
+    let (config, endpoint) =
+        skill_issue_application::scoring::validate_startup_config(deps.config)?;
     let context = scope.server.context;
     let roots: Vec<_> = context.scoped_roots.iter().map(root_json).collect();
     let origin = result.trip_origin.map(|origin| match origin {
@@ -162,14 +162,20 @@ pub(super) fn status(scope: &Scope<'_>) -> Result<Value, ApplicationError> {
         "store_healthy":result.store_healthy, "catalog_revision":result.catalog_revision,
         "indexed_skills":result.indexed_skills, "issue_count":result.issue_count,
         "scorer": {
-            "configured":config.scorer_enabled, "endpoint_host":endpoint_host(endpoint.base_url()),
-            "model_pin":endpoint.model_pin(), "circuit_breaker":result.breaker_state,
+            "configured":config.scorer_enabled,
+            "endpoint_host":endpoint_host(endpoint.base_url()),
+            "model_pin":endpoint.model_pin(),
+            "circuit_breaker":result.breaker_state,
             "last_error_kind":origin, "retry_until_ms":result.retry_until_ms,
             "privacy_allowlist": {
-                "current_request":privacy.allow_current_request, "catalog_metadata":privacy.allow_catalog_metadata,
-                "project_instructions":privacy.allow_project_instructions, "dialogue_history":privacy.allow_dialogue_history,
-                "changed_paths":privacy.allow_changed_paths, "read_signals":privacy.allow_read_signals,
-                "doctor_probe":privacy.allow_doctor_probe, "auth":privacy.allow_auth
+                "current_request": privacy.allow_current_request,
+                "catalog_metadata": privacy.allow_catalog_metadata,
+                "project_instructions": privacy.allow_project_instructions,
+                "dialogue_history": privacy.allow_dialogue_history,
+                "changed_paths": privacy.allow_changed_paths,
+                "read_signals": privacy.allow_read_signals,
+                "doctor_probe": privacy.allow_doctor_probe,
+                "auth": privacy.allow_auth
             }
         },
         "degraded_reasons":degraded(result.store_healthy, config.scorer_enabled, origin)

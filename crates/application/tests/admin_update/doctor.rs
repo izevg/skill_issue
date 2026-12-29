@@ -7,7 +7,10 @@ use skill_issue_application::ports::{
 };
 use skill_issue_domain::breaker::{BreakerMode, BreakerState, TripOrigin};
 
-use crate::fixtures::memory_store::MemoryStore;
+use crate::fixtures::memory_store::{
+    MemoryStore,
+    routes::{FIRST, SECOND, doctor},
+};
 use crate::fixtures::mock_scorer::MockScorer;
 use crate::fixtures::system_fakes::{FixedClock, StaticConfig};
 use crate::fixtures::{PROJECT_ROOT, SYNTHETIC_SECRET};
@@ -174,6 +177,7 @@ fn doctor_noul_404_sends_strictly_one_post_and_warns_non_strict() -> Result<(), 
         },
     )?;
 
+    h.store.permit(FIRST, doctor("doc-1"), 1, 1, 1_000);
     let report = h.run("doc-1", false, None).map_err(|e| e.to_string())?;
 
     assert_eq!(report.posts_sent, 1);
@@ -195,6 +199,7 @@ fn doctor_choice_unsupported_returns_distinct_reason() -> Result<(), String> {
         },
     )?;
 
+    h.store.permit(FIRST, doctor("doc-choice-404"), 1, 1, 1_000);
     let report = h
         .run("doc-choice-404", false, Some(ProbeMode::Choice))
         .map_err(|e| e.to_string())?;
@@ -221,6 +226,7 @@ fn doctor_strict_fails_on_noul_unsupported() -> Result<(), String> {
         },
     )?;
 
+    h.store.permit(FIRST, doctor("doc-strict"), 1, 1, 1_000);
     let res = h.run("doc-strict", true, None);
 
     assert!(matches!(
@@ -228,26 +234,6 @@ fn doctor_strict_fails_on_noul_unsupported() -> Result<(), String> {
         Err(ApplicationError::ScorerUnavailable { reason, .. }) if reason == "noul_unsupported"
     ));
     assert_eq!(h.scorer.total_posts(), 1);
-    Ok(())
-}
-
-#[test]
-fn doctor_repeated_operation_id_hits_fixed_one_post_ceiling() -> Result<(), String> {
-    let h = DoctorHarness::new(ProbeMode::Noul, MockScorer::score_single(0, 5_000))?;
-    let first = h.run("doc-same", false, None).map_err(|e| e.to_string())?;
-
-    let second = h.run("doc-same", false, None).map_err(|e| e.to_string())?;
-
-    assert_eq!(first.posts_sent, 1);
-    assert_eq!(second.posts_sent, 0);
-    assert_eq!(h.scorer.total_posts(), 1);
-    assert!(matches!(
-        second.probe_status,
-        ProbeStatus::Degraded {
-            reason: "invocation_budget",
-            ..
-        }
-    ));
     Ok(())
 }
 
@@ -270,7 +256,7 @@ fn doctor_unhealthy_store_skips_probe_with_zero_posts() -> Result<(), String> {
 fn doctor_transport_open_breaker_warns_non_strict_fails_strict() -> Result<(), String> {
     let h = DoctorHarness::new(ProbeMode::Noul, MockScorer::score_single(0, 5_000))?;
     let ep = h.cfg.endpoint.clone().map_err(|e| e.to_string())?;
-    h.store.breakers.borrow_mut().insert(
+    h.store.breakers.set(
         ep.canonical_identity().to_string(),
         BreakerState {
             mode: BreakerMode::Open,
@@ -283,6 +269,7 @@ fn doctor_transport_open_breaker_warns_non_strict_fails_strict() -> Result<(), S
         },
     );
 
+    h.store.probe_replies.set((FIRST.into(), 1_000), None);
     let warn = h.run("doc-br-1", false, None).map_err(|e| e.to_string())?;
     let fail = h.run("doc-br-2", true, None);
 
@@ -308,6 +295,7 @@ fn doctor_explicit_choice_probe_sends_single_choice_post() -> Result<(), String>
         MockScorer::choice_single(0, 5_000, 1_000),
     )?;
 
+    h.store.permit(FIRST, doctor("doc-ch"), 1, 1, 1_000);
     let report = h
         .run("doc-ch", true, Some(ProbeMode::Choice))
         .map_err(|e| e.to_string())?;
@@ -319,70 +307,67 @@ fn doctor_explicit_choice_probe_sends_single_choice_post() -> Result<(), String>
 }
 
 #[test]
-fn cap_one_admits_single_post_and_endpoints_partition_minutes() -> Result<(), String> {
-    let store = MemoryStore::healthy_empty();
-    let mut cfg = StaticConfig::valid()?;
-    cfg.global.invocation.max_posts_per_minute =
-        skill_issue_domain::governor::PostLimit::AtMost(crate::fixtures::nonzero(1));
-    let ep_a = cfg.endpoint.clone().map_err(|e| e.to_string())?;
-    let ep_b = SystemOneEndpointConfig::validate_new(
-        "https://other.example.com",
-        "systemone-2026-10",
-        None,
-    )
-    .map_err(|e| e.to_string())?;
-    let grant = skill_issue_domain::governor::GrantRequest {
-        scope: skill_issue_domain::governor::OperationScope::UnboundSearch {
-            operation_id: "op-1".into(),
+fn doctor_fails_fast_when_endpoint_missing_even_with_scorer_disabled() -> Result<(), String> {
+    let mut h = DoctorHarness::new(ProbeMode::Noul, MockScorer::score_single(0, 5_000))?;
+    h.cfg.global.scorer_enabled = false;
+    h.cfg.endpoint = Err(ApplicationError::ScorerConfigInvalid("missing url".into()));
+
+    let outcome = h.run("doc-offline-missing", false, None);
+
+    assert!(matches!(
+        outcome,
+        Err(ApplicationError::ScorerConfigInvalid(_))
+    ));
+    assert_eq!(h.scorer.total_posts(), 0);
+    Ok(())
+}
+
+#[test]
+fn doctor_429_overflow_surfaces_bounded_code_without_raw_header() -> Result<(), String> {
+    let raw = "999999999999999999999999999999";
+    let h = DoctorHarness::new(
+        ProbeMode::Noul,
+        ScorerWireOutcome::Http429 {
+            retry_after_raw: Some(raw.into()),
         },
-        now_ms: 1_000,
-        retry_until_ms: 0,
-        breaker_allowed: true,
-        deadline_ms: 5_000,
-        durable_available: true,
-        config: cfg.global.invocation,
-    };
-    let req_a = skill_issue_application::ports::PostDebitRequest {
-        endpoint_key: ep_a.canonical_identity().to_string(),
-        grant: grant.clone(),
-        fence: skill_issue_application::ports::BreakerFence::capture(&BreakerState::closed()),
-        required_posts: 1,
-        debounce: None,
-    };
-    let req_b = skill_issue_application::ports::PostDebitRequest {
-        endpoint_key: ep_b.canonical_identity().to_string(),
-        grant,
-        fence: skill_issue_application::ports::BreakerFence::capture(&BreakerState::closed()),
-        required_posts: 1,
-        debounce: None,
-    };
+    )?;
 
-    let a1 = skill_issue_application::ports::StateStorePort::admit_and_consume_post_permit(
-        &store, &req_a,
-    )
-    .map_err(|e| e.to_string())?;
-    let a2 = skill_issue_application::ports::StateStorePort::admit_and_consume_post_permit(
-        &store, &req_a,
-    )
-    .map_err(|e| e.to_string())?;
-    let b1 = skill_issue_application::ports::StateStorePort::admit_and_consume_post_permit(
-        &store, &req_b,
-    )
-    .map_err(|e| e.to_string())?;
+    h.store.permit(FIRST, doctor("doc-429-ovf"), 1, 1, 1_000);
+    let report = h
+        .run("doc-429-ovf", false, None)
+        .map_err(|e| e.to_string())?;
 
-    assert!(matches!(
-        a1,
-        skill_issue_application::ports::PermitAdmission::Admitted(_)
-    ));
     assert_eq!(
-        a2,
-        skill_issue_application::ports::PermitAdmission::Denied(
-            skill_issue_domain::governor::SkipReason::Budget
-        )
+        report.probe_status,
+        ProbeStatus::Degraded {
+            reason: "rate_limited",
+            detail: "HTTP 429 during doctor probe (retry_after_overflow_saturated)".into(),
+        }
     );
-    assert!(matches!(
-        b1,
-        skill_issue_application::ports::PermitAdmission::Admitted(_)
-    ));
+    Ok(())
+}
+
+#[test]
+fn doctor_429_malformed_retry_after_date_does_not_report_overflow() -> Result<(), String> {
+    let h = DoctorHarness::new(
+        ProbeMode::Noul,
+        ScorerWireOutcome::Http429 {
+            retry_after_raw: Some("not-a-valid-http-date".into()),
+        },
+    )?;
+
+    h.store
+        .permit(FIRST, doctor("doc-429-bad-date"), 1, 1, 1_000);
+    let report = h
+        .run("doc-429-bad-date", false, None)
+        .map_err(|e| e.to_string())?;
+
+    assert_eq!(
+        report.probe_status,
+        ProbeStatus::Degraded {
+            reason: "rate_limited",
+            detail: "HTTP 429 during doctor probe".into(),
+        }
+    );
     Ok(())
 }

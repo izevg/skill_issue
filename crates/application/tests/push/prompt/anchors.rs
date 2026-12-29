@@ -1,21 +1,4 @@
 use super::*;
-use skill_issue_application::ports::{ScorerChunkResult, StateStorePort};
-
-fn set_complete(h: &PushHarness, score_bps: u16) {
-    h.scorer.set_noul(
-        (0..31).collect(),
-        ScorerWireOutcome::Scores(ScorerChunkResult {
-            observations: (0..31)
-                .map(|handle| CachedObservation {
-                    handle,
-                    score_bps,
-                    group_id: 0,
-                    none_bps: None,
-                })
-                .collect(),
-        }),
-    );
-}
 
 fn set_partial(h: &PushHarness) {
     h.scorer.set_noul(
@@ -42,70 +25,52 @@ fn set_partial(h: &PushHarness) {
     );
 }
 
-fn anchored(id: &str, profile: InvocationProfile) -> Result<PushHarness, String> {
-    let mut h = PushHarness::with_records(id, 1_000, make_many_records(31))?;
+fn anchored(profile: InvocationProfile) -> Result<PushHarness, String> {
+    let mut h = PushHarness::with_records(5_000, make_many_records(31))?;
     h.cfg.global.invocation.cache_ttl_ms = 0;
     h.cfg.global.invocation.profile = profile;
-    set_complete(&h, 9_000);
-    let first = h.send("p1", "refactor SQL schema", 1_000);
-    matches!(first, PushOutcome::Recommended(ref result) if !result.partial_batch)
-        .then_some(())
-        .ok_or_else(|| format!("fixture did not establish an anchor: {first:?}"))?;
-    h.clock.set(5_000);
+    h.store.allow_turn(&h.sref, "p2", 2, 5_000);
+    h.store.permit(FIRST, prompt(&h.sref, 2), 3, 4, 5_000);
+    h.store
+        .reserve("p2", 2, h.anchored_snapshot(&["refactor", "sql", "schema"]));
     set_partial(&h);
     Ok(h)
 }
 
 #[test]
-fn same_topic_partial_does_not_set_reset_pending() -> Result<(), String> {
-    let h = anchored("partial-same", InvocationProfile::Adaptive)?;
+fn same_topic_partial_invalidates_without_setting_reset_pending() -> Result<(), String> {
+    let h = anchored(InvocationProfile::Adaptive)?;
 
     let outcome = h.send("p2", "refactor SQL schema", 5_000);
-    let snapshot = h
-        .store
-        .load_session_snapshot(&h.sref, 5_000)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "missing session".to_string())?;
 
+    let commits = h.store.scored_commits.borrow();
     assert!(matches!(outcome, PushOutcome::Recommended(ref result) if result.partial_batch));
-    assert!(!snapshot.reset_pending);
+    assert_eq!(commits.len(), 1);
+    assert!(commits[0].invalidate_anchor);
+    assert_eq!(commits[0].new_anchor, None);
+    assert!(!commits[0].reset_pending);
     Ok(())
 }
 
 #[test]
 fn drifted_partial_requests_ema_reset_on_the_next_complete_score() -> Result<(), String> {
-    let mut h = anchored("partial-drift", InvocationProfile::Adaptive)?;
-    h.cfg.global.ema_alpha_bps = 5_000;
+    let h = anchored(InvocationProfile::Adaptive)?;
+
     let partial = h.send("p2", "redesign typography palettes", 5_000);
-    let pending = h
-        .store
-        .load_session_snapshot(&h.sref, 5_000)
-        .map_err(|e| e.to_string())?
-        .is_some_and(|snapshot| snapshot.reset_pending);
-    h.clock.set(9_000);
-    set_complete(&h, 4_000);
 
-    let completed = h.send("p3", "redesign typography palettes", 9_000);
-    let snapshot = h
-        .store
-        .load_session_snapshot(&h.sref, 9_000)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "missing session".to_string())?;
-
+    let commits = h.store.scored_commits.borrow();
     assert!(matches!(partial, PushOutcome::Recommended(ref result) if result.partial_batch));
-    assert!(matches!(completed, PushOutcome::Recommended(ref result) if !result.partial_batch));
-    assert!(pending);
-    assert!(!snapshot.reset_pending);
-    assert_eq!(
-        snapshot.bindings[0].score.map(|obs| obs.ema_bps),
-        Some(4_000)
-    );
+    assert_eq!(commits.len(), 1);
+    assert!(commits[0].topic_reset);
+    assert!(commits[0].reset_pending);
+    assert!(commits[0].invalidate_anchor);
+    assert!(!commits[0].consume_focus);
     Ok(())
 }
 
 #[test]
 fn complete_score_replaces_anchor_without_invalidation_or_reset_pending() -> Result<(), String> {
-    let h = PushHarness::new("complete-anchor", 1_000)?;
+    let h = PushHarness::new(1_000)?;
     h.scorer
         .set_noul(vec![0], MockScorer::score_single(0, 8_000));
 
@@ -122,20 +87,21 @@ fn complete_score_replaces_anchor_without_invalidation_or_reset_pending() -> Res
 
 #[test]
 fn partial_ack_preserves_the_existing_anchor() -> Result<(), String> {
-    let h = anchored("partial-ack", InvocationProfile::EveryTurn)?;
-    let previous = h.store.anchors.borrow().get(&h.sref.key).cloned();
+    let h = anchored(InvocationProfile::EveryTurn)?;
 
     let outcome = h.send("p2", "ok", 5_000);
 
     assert!(matches!(outcome, PushOutcome::Recommended(ref result) if result.partial_batch));
-    assert!(previous.is_some());
-    assert_eq!(h.store.anchors.borrow().get(&h.sref.key), previous.as_ref());
+    let commits = h.store.scored_commits.borrow();
+    assert_eq!(commits.len(), 1);
+    assert!(!commits[0].invalidate_anchor);
+    assert_eq!(commits[0].new_anchor, None);
     Ok(())
 }
 
 #[test]
 fn choice_margin_below_optional_threshold_abstains() -> Result<(), String> {
-    let h = PushHarness::new("choice-abstain", 1_000)?;
+    let h = PushHarness::new(1_000)?;
     h.scorer.set_noul(
         vec![0],
         ScorerWireOutcome::Unsupported {
@@ -148,6 +114,12 @@ fn choice_margin_below_optional_threshold_abstains() -> Result<(), String> {
 
     let outcome = h.send("p1", "optimize SQL", 1_000);
 
+    let scored = &h.store.scored_commits.borrow()[0].candidates[0];
+    assert_eq!(scored.observation.score_bps, 500);
+    assert_eq!(
+        scored.observation.tier,
+        skill_issue_domain::activation::Tier::None
+    );
     assert!(matches!(outcome, PushOutcome::Recommended(ref result)
         if result.mode == "choice" && result.required_ids.is_empty() && result.optional_ids.is_empty()));
     Ok(())

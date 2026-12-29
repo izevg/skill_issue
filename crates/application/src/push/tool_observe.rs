@@ -134,16 +134,8 @@ fn classify_input(input: &ToolInput) -> ReadClass<&str> {
     }
 }
 
-fn input_succeeded(input: &ToolInput) -> bool {
-    match input {
-        ToolInput::ReadFile { success, .. } | ToolInput::ShellCommand { success, .. } => {
-            *success == Some(true)
-        }
-    }
-}
-
 fn workspace_operand<'a>(req: &ToolObserveRequest, syntax: &ReadClass<&'a str>) -> Option<&'a str> {
-    if !input_succeeded(&req.input) || req.tool_id.is_empty() {
+    if req.tool_id.is_empty() {
         return None;
     }
     match syntax {
@@ -154,34 +146,59 @@ fn workspace_operand<'a>(req: &ToolObserveRequest, syntax: &ReadClass<&'a str>) 
     }
 }
 
+fn inside_configured_skill_root(
+    deps: &ToolObserveDeps<'_>,
+    project_root: &str,
+    rel_path: &str,
+) -> Result<bool, crate::ApplicationError> {
+    let full = std::path::Path::new(project_root).join(rel_path);
+    for root in deps.store.list_skill_roots()? {
+        if full.starts_with(std::path::Path::new(&root.root_path)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_touch_target(
+    deps: &ToolObserveDeps<'_>,
+    req: &ToolObserveRequest,
+    operand: &str,
+) -> Result<Option<skill_issue_domain::governor::TouchSet>, crate::ApplicationError> {
+    let Some(rel_path) = deps
+        .fs
+        .resolve_workspace_operand(&req.session.scope.project_root, operand)?
+        .filter(|path| {
+            req.workspace_rel_path
+                .as_ref()
+                .is_none_or(|claim| claim == path)
+        })
+    else {
+        return Ok(None);
+    };
+    if inside_configured_skill_root(deps, &req.session.scope.project_root, &rel_path)? {
+        return Ok(None);
+    }
+    let touch = map_workspace_path(&rel_path);
+    Ok((!touch.is_empty()).then_some(touch))
+}
+
 fn record_workspace_touch(
     deps: &ToolObserveDeps<'_>,
     req: &ToolObserveRequest,
     syntax: &ReadClass<&str>,
 ) -> ToolObserveOutcome {
+    let Ok(event_ms) = u64::try_from(req.event_ts_ms) else {
+        return ToolObserveOutcome::NoOp;
+    };
     let Some(operand) = workspace_operand(req, syntax) else {
         return ToolObserveOutcome::NoOp;
     };
-    let rel_path = match deps
-        .fs
-        .resolve_workspace_operand(&req.session.scope.project_root, operand)
-    {
-        Ok(Some(path))
-            if req
-                .workspace_rel_path
-                .as_ref()
-                .is_none_or(|claim| *claim == path) =>
-        {
-            path
-        }
-        Ok(_) => return ToolObserveOutcome::NoOp,
+    let touch = match resolve_touch_target(deps, req, operand) {
+        Ok(Some(touch)) => touch,
+        Ok(None) => return ToolObserveOutcome::NoOp,
         Err(err) => return ToolObserveOutcome::Degraded(err.to_string()),
     };
-    let touch = map_workspace_path(&rel_path);
-    if touch.is_empty() {
-        return ToolObserveOutcome::NoOp;
-    }
-    let event_ms = u64::try_from(req.event_ts_ms.max(0)).unwrap_or(deps.clock.now_ms());
     match deps
         .store
         .record_workspace_touch(&req.session, &req.tool_id, touch, event_ms)

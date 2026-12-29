@@ -5,7 +5,8 @@ pub mod shortlist;
 pub mod tokenize;
 
 pub use context::{
-    ApprovedContext, JudgeContextInput, JudgeStateError, pack_judge_state, redact_secrets,
+    ApprovedContext, JudgeContextInput, JudgeStateError, pack_judge_state,
+    pack_judge_state_with_signals, redact_secrets,
 };
 pub use shortlist::{
     DEFAULT_SHORTLIST_MAX, LexicalEvidence, MAX_SHORTLIST_CAP, ShortlistCandidate,

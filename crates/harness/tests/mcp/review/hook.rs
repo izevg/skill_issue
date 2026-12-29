@@ -21,12 +21,44 @@ fn prompt_reaches_application_and_renders_a_real_recommendation() -> Result<(), 
     let binding = fixture.binding()?;
 
     // Act
-    let response = fixture.run_start(PROMPT, binding);
+    let response = fixture.run_prompt_event(PROMPT, binding, "p-1");
 
     // Assert
-    assert_eq!(fixture.prompt_ids(), ["p-1"]);
-    assert!(response.stdout.contains("sql-opt"));
+    let frame: serde_json::Value = serde_json::from_str(&response.stdout)?;
+    assert_eq!(response.exit_code, 0);
     assert_eq!(response.stderr, "");
+    assert_eq!(fixture.prompt_ids(), ["p-1"]);
+    assert_eq!(
+        frame["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    let context = frame["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .ok_or("missing additionalContext string")?;
+    assert_eq!(
+        context,
+        "Relevant skills:\n- Required: sql-opt \u{2014} SQL optimization\nLoad with load_skill(skill_id).\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn conflicting_payload_prompt_id_is_rejected_against_authenticated_event_id() -> Result<(), Error> {
+    // Arrange
+    let fixture = Fixture::new()?.with_score(10_000);
+    let binding = fixture.binding()?;
+
+    // Act
+    let response = fixture.run_prompt_event(PROMPT, binding, "auth-ev-9");
+
+    // Assert
+    assert_eq!(response.exit_code, 0);
+    assert_eq!(response.stdout, "");
+    assert_eq!(
+        response.stderr,
+        "skill-issue: inconsistent_event_identity\n"
+    );
+    assert!(fixture.prompt_ids().is_empty());
     Ok(())
 }
 
@@ -37,7 +69,7 @@ fn scored_but_ineligible_candidate_does_not_emit_empty_context() -> Result<(), E
     let binding = fixture.binding()?;
 
     // Act
-    let response = fixture.run_start(PROMPT, binding);
+    let response = fixture.run_prompt_event(PROMPT, binding, "p-1");
 
     // Assert
     assert_eq!(fixture.prompt_ids(), ["p-1"]);
@@ -75,7 +107,7 @@ fn prompt_port_failure_becomes_a_safe_diagnostic() -> Result<(), Error> {
     let binding = fixture.binding()?;
 
     // Act
-    let reply = fixture.run_start(PROMPT, binding);
+    let reply = fixture.run_prompt_event(PROMPT, binding, "p-1");
 
     // Assert
     assert_eq!(reply.stderr, "skill-issue: store_unavailable\n");
@@ -87,15 +119,26 @@ fn prompt_port_failure_becomes_a_safe_diagnostic() -> Result<(), Error> {
 fn tool_reads_record_touches_only_with_known_partial_visibility() -> Result<(), Error> {
     // Arrange
     let fixture = Fixture::new()?.with_workspace_target(Ok(Some("db/schema.sql".into())));
-    let payloads = [
-        r#"{"hook_event_name":"PostToolUse","session_id":"root","tool_use_id":"truncated","tool_name":"Bash","tool_input":{"command":"cat db/schema.sql"},"truncated":true}"#,
-        r#"{"hook_event_name":"PostToolUse","session_id":"root","tool_use_id":"unknown","tool_name":"Bash","tool_input":{"command":"cat db/schema.sql"}}"#,
-        r#"{"hook_event_name":"PostToolUse","session_id":"root","tool_use_id":"ranged","tool_name":"Read","tool_input":{"file_path":"/repo/db/schema.sql","limit":1}}"#,
+    let cases = [
+        (
+            "truncated",
+            r#"{"hook_event_name":"PostToolUse","session_id":"root","tool_use_id":"truncated","tool_name":"Bash","tool_input":{"command":"cat db/schema.sql"},"truncated":true}"#,
+        ),
+        (
+            "unknown",
+            r#"{"hook_event_name":"PostToolUse","session_id":"root","tool_use_id":"unknown","tool_name":"Bash","tool_input":{"command":"cat db/schema.sql"}}"#,
+        ),
+        (
+            "ranged",
+            r#"{"hook_event_name":"PostToolUse","session_id":"root","tool_use_id":"ranged","tool_name":"Read","tool_input":{"file_path":"/repo/db/schema.sql","limit":1}}"#,
+        ),
     ];
     let binding = fixture.binding()?;
 
     // Act
-    let replies = payloads.map(|input| fixture.run_start(&native_frame(input), binding.clone()));
+    let replies = cases.map(|(event_id, input)| {
+        fixture.run_prompt_event(&native_frame(input), binding.clone(), event_id)
+    });
 
     // Assert
     assert_eq!(fixture.touch_ids(), ["truncated", "ranged"]);
@@ -104,6 +147,24 @@ fn tool_reads_record_touches_only_with_known_partial_visibility() -> Result<(), 
             .iter()
             .all(|reply| reply.stdout.is_empty() && reply.stderr.is_empty())
     );
+    Ok(())
+}
+
+#[test]
+fn conflicting_payload_tool_id_is_rejected_against_authenticated_event_id() -> Result<(), Error> {
+    // Arrange
+    let fixture = Fixture::new()?.with_workspace_target(Ok(Some("db/schema.sql".into())));
+    let input = r#"{"hook_event_name":"PostToolUse","session_id":"root","tool_use_id":"spoofed-tool","tool_name":"Bash","tool_input":{"command":"cat db/schema.sql"},"truncated":true}"#;
+    let binding = fixture.binding()?;
+
+    // Act
+    let reply = fixture.run_prompt_event(&native_frame(input), binding, "auth-tool-1");
+
+    // Assert
+    assert_eq!(reply.exit_code, 0);
+    assert_eq!(reply.stdout, "");
+    assert_eq!(reply.stderr, "skill-issue: inconsistent_event_identity\n");
+    assert!(fixture.touch_ids().is_empty());
     Ok(())
 }
 

@@ -1,19 +1,27 @@
-use skill_issue_application::ports::{FenceResult, PermitAdmission, StateStorePort};
+use std::num::NonZeroU32;
+
+use skill_issue_application::ports::{
+    DebitSessionFence, FenceResult, PermitAdmission, StateStorePort,
+};
 use skill_issue_domain::{
     breaker::{BreakerState, CompletionOutcome},
-    governor::{OperationScope, PostLimit, SkipReason},
+    governor::{CommittedPermit, OperationScope, PostLimit, SkipReason},
 };
 
-use super::{ENDPOINT, TestResult, completion, database, permit_request, spent, unbound};
+use super::{
+    ENDPOINT, TestResult, completion, database, permit_request, session, spent, start, unbound,
+};
 
 #[test]
 fn doctor_probe_caps_each_independent_operation_at_one_post() -> TestResult {
     // Arrange
-    let (_dir, store) = database()?;
+    let (_dir, store, clock) = database()?;
+    clock.set(10_000);
     let mut request = permit_request(
         OperationScope::DoctorProbe {
             operation_id: "first".into(),
         },
+        DebitSessionFence::Unbound,
         10_000,
     );
     request.grant.config.max_posts_per_minute = PostLimit::Unlimited;
@@ -32,10 +40,42 @@ fn doctor_probe_caps_each_independent_operation_at_one_post() -> TestResult {
 }
 
 #[test]
+fn per_endpoint_clock_floor_isolates_independent_endpoints_on_clock_regression() -> TestResult {
+    // Arrange
+    let (_directory, store, clock) = database()?;
+    let endpoint_a = "https://scorer-a.example/v1/systemone";
+    let endpoint_b = "https://scorer-b.example/v1/systemone";
+    clock.set(10_000);
+    let mut req_a = permit_request(unbound("op-a1"), DebitSessionFence::Unbound, 10_000);
+    req_a.endpoint_key = endpoint_a.into();
+    req_a.grant.deadline_ms = 15_000;
+    let first_a = store.admit_and_consume_post_permit(&req_a)?;
+    clock.set(5_000);
+    let mut req_b = permit_request(unbound("op-b1"), DebitSessionFence::Unbound, 5_000);
+    req_b.endpoint_key = endpoint_b.into();
+    req_b.grant.deadline_ms = 6_000;
+    let mut req_a_stale = permit_request(unbound("op-a2"), DebitSessionFence::Unbound, 5_000);
+    req_a_stale.endpoint_key = endpoint_a.into();
+    req_a_stale.grant.deadline_ms = 6_000;
+    // Act
+    let b_admitted = store.admit_and_consume_post_permit(&req_b)?;
+    let a_clamped_denied = store.admit_and_consume_post_permit(&req_a_stale)?;
+    // Assert
+    assert!(matches!(first_a, PermitAdmission::Admitted(ref p) if p.charged_ms == 10_000));
+    assert!(matches!(b_admitted, PermitAdmission::Admitted(ref p) if p.charged_ms == 5_000));
+    assert_eq!(
+        a_clamped_denied,
+        PermitAdmission::Denied(SkipReason::DeadlineExpired)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_durable_operation_cannot_switch_endpoint_midflight() -> TestResult {
     // Arrange
-    let (_dir, store) = database()?;
-    let mut req = permit_request(unbound("one-operation"), 10_000);
+    let (_dir, store, clock) = database()?;
+    clock.set(10_000);
+    let mut req = permit_request(unbound("one-operation"), DebitSessionFence::Unbound, 10_000);
     req.grant.config.max_posts_per_minute = PostLimit::Unlimited;
     spent(store.admit_and_consume_post_permit(&req)?)?;
     req.endpoint_key = "other-endpoint".into();
@@ -49,14 +89,17 @@ fn a_durable_operation_cannot_switch_endpoint_midflight() -> TestResult {
 #[test]
 fn breaker_timestamps_do_not_regress_between_concurrent_completions() -> TestResult {
     // Arrange
-    let (_dir, store) = database()?;
-    let mut req = permit_request(unbound("parallel"), 10_000);
+    let (_dir, store, clock) = database()?;
+    clock.set(10_000);
+    let mut req = permit_request(unbound("parallel"), DebitSessionFence::Unbound, 10_000);
     req.grant.config.max_posts_per_minute = PostLimit::Unlimited;
     let first = spent(store.admit_and_consume_post_permit(&req)?)?;
     let second = spent(store.admit_and_consume_post_permit(&req)?)?;
+    clock.set(11_000);
     let mut parse = completion(first, CompletionOutcome::Parse);
     parse.now_ms = 11_000;
     store.finalize_breaker_outcome(&parse)?;
+    clock.set(9_999);
     let mut success = completion(second, CompletionOutcome::Success);
     success.now_ms = 9_999;
     let db = rusqlite::Connection::open(store.path())?;
@@ -74,5 +117,221 @@ fn breaker_timestamps_do_not_regress_between_concurrent_completions() -> TestRes
     assert_eq!(last_error, "parse");
     assert_eq!(applied, FenceResult::Accepted(BreakerState::closed()));
     assert_eq!(stamps, (11_000, None, 11_000, 11_000));
+    Ok(())
+}
+
+#[test]
+fn rolling_debit_expires_at_exactly_sixty_seconds() -> TestResult {
+    // Arrange
+    let (_directory, store, clock) = database()?;
+    clock.set(1_000);
+    spent(store.admit_and_consume_post_permit(&permit_request(
+        unbound("first"),
+        DebitSessionFence::Unbound,
+        1_000,
+    ))?)?;
+    // Act
+    clock.set(60_999);
+    let prior = store.admit_and_consume_post_permit(&permit_request(
+        unbound("boundary"),
+        DebitSessionFence::Unbound,
+        60_999,
+    ))?;
+    clock.set(61_000);
+    let expired = store.admit_and_consume_post_permit(&permit_request(
+        unbound("boundary"),
+        DebitSessionFence::Unbound,
+        61_000,
+    ))?;
+    // Assert
+    assert_eq!(prior, PermitAdmission::Denied(SkipReason::Budget));
+    assert!(matches!(
+        expired,
+        PermitAdmission::Admitted(CommittedPermit {
+            charged_ms: 61_000,
+            consumed: true,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn lifetime_session_debit_survives_a_new_turn_and_minute() -> TestResult {
+    // Arrange
+    let (_directory, store, clock) = database()?;
+    clock.set(2_000);
+    let session = session()?;
+    start(&store, &session)?;
+    let session_id = session.key.canonical_session_id();
+    let request_for = |operation_id: &str, now| {
+        let mut request = permit_request(
+            OperationScope::BoundSearch {
+                session_id: session_id.clone(),
+                operation_id: operation_id.into(),
+                turn_seq: None,
+            },
+            DebitSessionFence::BoundSearch {
+                session: session.clone(),
+                turn_seq: None,
+            },
+            now,
+        );
+        request.grant.config.max_posts_per_session = PostLimit::AtMost(NonZeroU32::MIN);
+        request
+    };
+    spent(store.admit_and_consume_post_permit(&request_for("before", 2_000))?)?;
+    // Act
+    clock.set(72_000);
+    let after = store.admit_and_consume_post_permit(&request_for("after", 72_000))?;
+    // Assert
+    assert_eq!(after, PermitAdmission::Denied(SkipReason::Budget));
+    Ok(())
+}
+
+fn doctor_request(
+    operation: &str,
+    endpoint: &str,
+) -> skill_issue_application::ports::PostDebitRequest {
+    let mut req = permit_request(
+        OperationScope::DoctorProbe {
+            operation_id: operation.into(),
+        },
+        DebitSessionFence::Unbound,
+        10_000,
+    );
+    req.endpoint_key = endpoint.into();
+    req
+}
+
+#[test]
+fn in_progress_search_charges_the_shared_doctor_minute_before_completion() -> TestResult {
+    // Arrange
+    let (_dir, store, clock) = database()?;
+    clock.set(10_000);
+    let search = permit_request(unbound("search"), DebitSessionFence::Unbound, 10_000);
+    let doctor = doctor_request("doctor", ENDPOINT);
+    // Act
+    let admitted = store.admit_and_consume_post_permit(&search)?;
+    let refused = store.admit_and_consume_post_permit(&doctor)?;
+    let pending: (u64, u64) = rusqlite::Connection::open(store.path())?.query_row(
+        "SELECT count(*),sum(completed) FROM endpoint_debits",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    // Assert
+    assert!(matches!(
+        admitted,
+        PermitAdmission::Admitted(CommittedPermit {
+            id: 1,
+            consumed: true,
+            ..
+        })
+    ));
+    assert_eq!(refused, PermitAdmission::Denied(SkipReason::Budget));
+    assert_eq!(pending, (1, 0));
+    Ok(())
+}
+
+#[test]
+fn doctor_endpoint_switch_has_independent_minute_room_but_cannot_rebill_an_operation() -> TestResult
+{
+    // Arrange
+    let (_dir, store, clock) = database()?;
+    clock.set(10_000);
+    let first = doctor_request("original", ENDPOINT);
+    let repeated = doctor_request("original", "second");
+    let fresh = doctor_request("fresh", "second");
+    // Act
+    let a = spent(store.admit_and_consume_post_permit(&first)?)?;
+    let replay = store.admit_and_consume_post_permit(&repeated)?;
+    let b = spent(store.admit_and_consume_post_permit(&fresh)?)?;
+    let db = rusqlite::Connection::open(store.path())?;
+    let ledger = db
+        .prepare("SELECT endpoint_key,permit_id,ordinal FROM endpoint_debits ORDER BY permit_id")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, u64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    // Assert
+    assert_eq!(a.scope, first.grant.scope);
+    assert_eq!(replay, PermitAdmission::Denied(SkipReason::Budget));
+    assert_eq!(b.scope, fresh.grant.scope);
+    assert_eq!(ledger, [(ENDPOINT.into(), 1, 0), ("second".into(), 2, 0)]);
+    Ok(())
+}
+
+#[test]
+fn session_capacity_is_shared_across_endpoints() -> TestResult {
+    // Arrange
+    let (_dir, store, clock) = database()?;
+    clock.set(10_000);
+    let target = session()?;
+    start(&store, &target)?;
+    let request = |op: &str, endpoint: &str| {
+        let mut req = permit_request(
+            OperationScope::BoundSearch {
+                session_id: target.key.canonical_session_id(),
+                operation_id: op.into(),
+                turn_seq: None,
+            },
+            DebitSessionFence::BoundSearch {
+                session: target.clone(),
+                turn_seq: None,
+            },
+            10_000,
+        );
+        req.grant.config.max_posts_per_session = PostLimit::AtMost(NonZeroU32::MIN);
+        req.endpoint_key = endpoint.into();
+        req
+    };
+    // Act
+    let first = store.admit_and_consume_post_permit(&request("a", "one"))?;
+    let next = store.admit_and_consume_post_permit(&request("b", "two"))?;
+    // Assert
+    assert!(matches!(
+        first,
+        PermitAdmission::Admitted(CommittedPermit {
+            id: 1,
+            consumed: true,
+            ..
+        })
+    ));
+    assert_eq!(next, PermitAdmission::Denied(SkipReason::Budget));
+    Ok(())
+}
+
+#[test]
+fn phase_admission_requires_capacity_for_every_remaining_group() -> TestResult {
+    // Arrange
+    let (_dir, store, clock) = database()?;
+    clock.set(10_000);
+    let mut req = permit_request(unbound("phase"), DebitSessionFence::Unbound, 10_000);
+    req.grant.config.max_posts_per_turn = PostLimit::AtMost(NonZeroU32::new(2).ok_or("Zero cap")?);
+    req.grant.config.max_posts_per_minute = PostLimit::Unlimited;
+    // Act
+    let initial = store.admit_and_consume_post_permit(&req)?;
+    req.required_posts = 3;
+    let phase = store.admit_and_consume_post_permit(&req)?;
+    let debits: u64 = rusqlite::Connection::open(store.path())?.query_row(
+        "SELECT count(*) FROM endpoint_debits",
+        [],
+        |r| r.get(0),
+    )?;
+    // Assert
+    assert!(matches!(
+        initial,
+        PermitAdmission::Admitted(CommittedPermit {
+            id: 1,
+            consumed: true,
+            ..
+        })
+    ));
+    assert_eq!(phase, PermitAdmission::Denied(SkipReason::Budget));
+    assert_eq!(debits, 1);
     Ok(())
 }
