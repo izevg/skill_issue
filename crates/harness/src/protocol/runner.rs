@@ -1,0 +1,265 @@
+use skill_issue_application::push::{
+    LifecycleDeps, LifecycleEvent, PromptRequest, PushDeps, PushOutcome, ToolInput,
+    ToolObserveDeps, ToolObserveRequest, handle_lifecycle_event, handle_tool_observed,
+    handle_user_prompt,
+};
+use skill_issue_domain::{
+    governor::Visibility,
+    session::{HostIdentity, SessionRef},
+};
+
+use super::{HarnessAdapter, Response, SessionHint, SkillEvent, SkillOutcome};
+
+/// Independently authenticated identity, including the current generation.
+#[derive(Debug, Clone)]
+pub struct HookBinding {
+    pub(crate) session: SessionRef,
+    pub(crate) host_session_id: String,
+    pub(crate) child_id: Option<String>,
+}
+
+impl HookBinding {
+    /// Construct from trusted launcher evidence. Plain hook payloads cannot establish a binding.
+    pub fn from_verified_launcher(
+        session: SessionRef,
+        host_session_id: String,
+        child_id: Option<String>,
+    ) -> Option<Self> {
+        if session.validate().is_err() || host_session_id.trim().is_empty() {
+            return None;
+        }
+        let consistent = match (&session.key.host, &child_id) {
+            (HostIdentity::Root(root), None) => root == &host_session_id,
+            (host @ HostIdentity::Child(_), Some(child)) => {
+                !child.trim().is_empty() && host == &Self::child_identity(&host_session_id, child)
+            }
+            _ => false,
+        };
+        consistent.then_some(Self {
+            session,
+            host_session_id,
+            child_id,
+        })
+    }
+
+    /// Encodes the host session and child pair for the domain's typed child key.
+    pub fn child_identity(host_session_id: &str, child_id: &str) -> HostIdentity {
+        HostIdentity::Child(format!(
+            "{}:{host_session_id}{child_id}",
+            host_session_id.len()
+        ))
+    }
+
+    fn matches(&self, hint: &SessionHint) -> bool {
+        self.session.key.harness == hint.harness_id.into()
+            && hint.host_session_id.as_ref() == Some(&self.host_session_id)
+            && hint.child_id_opt == self.child_id
+            && (!hint.is_subagent || self.child_id.is_some())
+    }
+}
+
+/// Trusted event correlation supplied by the launcher alongside the session binding.
+#[derive(Debug, Clone)]
+pub struct HookEventEvidence {
+    pub binding: HookBinding,
+    /// Verified live parent reference when starting a child session.
+    pub parent: Option<SessionRef>,
+    pub event_id: String,
+    pub event_ts_ms: i64,
+}
+
+pub struct HookDeps<'a> {
+    pub push: PushDeps<'a>,
+    pub tool_observe: ToolObserveDeps<'a>,
+    pub lifecycle: LifecycleDeps<'a>,
+}
+
+/// Parse, dispatch, and render one invocation. The resolver must use a trusted launcher channel.
+pub fn run_hook(
+    adapter: &dyn HarnessAdapter,
+    stdin: &str,
+    deps: &HookDeps<'_>,
+    verify: impl FnOnce(&SessionHint) -> Option<HookEventEvidence>,
+) -> Response {
+    let event = match adapter.parse_event(stdin) {
+        Ok(event) => event,
+        Err(error) => return adapter.fail_open(None, &error.to_string()),
+    };
+    let outcome = match event.hint() {
+        Some(hint) if !matches!(event, SkillEvent::Stop { .. }) => {
+            match verify(hint).filter(|evidence| evidence.binding.matches(hint)) {
+                Some(evidence) => dispatch(deps, &event, &evidence),
+                None => degradation("hook session binding unavailable or conflicting"),
+            }
+        }
+        _ => SkillOutcome::Silent,
+    };
+    adapter.render(&event, &outcome)
+}
+
+fn degradation(message: &str) -> SkillOutcome {
+    SkillOutcome::FailOpen {
+        diagnostic: message.into(),
+    }
+}
+
+fn dispatch(deps: &HookDeps<'_>, event: &SkillEvent, evidence: &HookEventEvidence) -> SkillOutcome {
+    if crate::validate_runtime_config(deps.push.config).is_err() {
+        return degradation("scorer configuration is unavailable or invalid");
+    }
+    match event {
+        SkillEvent::PromptSubmit {
+            prompt,
+            prompt_id,
+            turn_id,
+            ..
+        } => {
+            let id = prompt_id
+                .as_ref()
+                .or(turn_id.as_ref())
+                .unwrap_or(&evidence.event_id);
+            prompt_outcome(deps, evidence, id, prompt)
+        }
+        SkillEvent::ToolObserved { .. } => observe(deps, event, evidence),
+        SkillEvent::SessionStart { .. } | SkillEvent::Compact { .. } => {
+            lifecycle(deps, event, evidence)
+        }
+        _ => SkillOutcome::Silent,
+    }
+}
+
+fn prompt_outcome(
+    deps: &HookDeps<'_>,
+    evidence: &HookEventEvidence,
+    id: &str,
+    prompt: &str,
+) -> SkillOutcome {
+    let req = PromptRequest {
+        session: evidence.binding.session.clone(),
+        prompt_id: id.into(),
+        request_digest: deps.tool_observe.fs.sha256_hex(prompt.as_bytes()),
+        event_ts_ms: evidence.event_ts_ms,
+        prompt: prompt.into(),
+        project_instructions: None,
+        dialogue_turns: Vec::new(),
+        explicit_reask: false,
+        reset_covered: false,
+    };
+    match handle_user_prompt(&deps.push, &req) {
+        PushOutcome::Recommended(report) if !report.frame.is_empty() => SkillOutcome::Recommend {
+            model_text: report.frame,
+            user_text: None,
+        },
+        PushOutcome::Degraded { reason, .. } => degradation(reason),
+        _ => SkillOutcome::Silent,
+    }
+}
+
+fn observe(deps: &HookDeps<'_>, event: &SkillEvent, evidence: &HookEventEvidence) -> SkillOutcome {
+    let SkillEvent::ToolObserved {
+        tool_name,
+        command,
+        paths,
+        is_error,
+        truncated,
+        ranged_or_partial,
+        tool_id,
+        ..
+    } = event
+    else {
+        return SkillOutcome::Silent;
+    };
+    let visible = if *truncated == Some(true) {
+        Visibility::Truncated
+    } else {
+        Visibility::Unknown
+    };
+    let success = Some(!is_error);
+    let input = if let Some(command) = command {
+        ToolInput::ShellCommand {
+            command: command.clone(),
+            success,
+            visible,
+        }
+    } else if let Some(path) = paths.first().filter(|_| super::is_read(tool_name)) {
+        ToolInput::ReadFile {
+            path: path.clone(),
+            success,
+            visible,
+            has_range: *ranged_or_partial == Some(true),
+            has_filter: false,
+        }
+    } else {
+        return SkillOutcome::Silent;
+    };
+    let request = ToolObserveRequest {
+        session: evidence.binding.session.clone(),
+        tool_id: tool_id.as_ref().unwrap_or(&evidence.event_id).clone(),
+        input,
+        workspace_rel_path: None,
+        host_receipt: None,
+        event_ts_ms: evidence.event_ts_ms,
+    };
+    match handle_tool_observed(&deps.tool_observe, &request) {
+        skill_issue_application::push::ToolObserveOutcome::Degraded(_) => {
+            degradation("tool observation failed")
+        }
+        _ => SkillOutcome::Silent,
+    }
+}
+
+fn lifecycle(
+    deps: &HookDeps<'_>,
+    event: &SkillEvent,
+    evidence: &HookEventEvidence,
+) -> SkillOutcome {
+    let session = evidence.binding.session.clone();
+    let source_id = evidence.event_id.clone();
+    let event_ts_ms = evidence.event_ts_ms;
+    let event = match event {
+        SkillEvent::SessionStart { .. } if evidence.binding.child_id.is_some() => {
+            let Some(parent) = evidence
+                .parent
+                .as_ref()
+                .filter(|parent| parent_matches(evidence, parent))
+            else {
+                return degradation("child session has no verified parent");
+            };
+            LifecycleEvent::ForkSession {
+                parent: parent.clone(),
+                child: session,
+                event_ts_ms,
+            }
+        }
+        SkillEvent::SessionStart { source, .. } if source.as_deref() != Some("clear") => {
+            LifecycleEvent::SessionStart {
+                session,
+                source_id,
+                event_ts_ms,
+            }
+        }
+        _ => LifecycleEvent::CompactGeneration {
+            expected_gen: session.generation,
+            session,
+            source_id,
+            event_ts_ms,
+        },
+    };
+    match handle_lifecycle_event(&deps.lifecycle, event) {
+        Ok(result) if result.update_notice_error.is_none() => {
+            result
+                .update_notice
+                .map_or(SkillOutcome::Silent, |notice| SkillOutcome::UserNotice {
+                    user_text: notice.to_string(),
+                })
+        }
+        _ => degradation("session lifecycle processing failed"),
+    }
+}
+
+fn parent_matches(evidence: &HookEventEvidence, parent: &SessionRef) -> bool {
+    let child = &evidence.binding;
+    matches!(&parent.key.host, HostIdentity::Root(host) if host == &child.host_session_id)
+        && parent.key.harness == child.session.key.harness
+        && parent.scope == child.session.scope
+}
