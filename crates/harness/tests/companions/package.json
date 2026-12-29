@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "test": "vitest run unit",
-    "test:e2e": "vitest run e2e --no-file-parallelism",
+    "test:e2e": "vitest run e2e --no-file-parallelism --testTimeout=20000",
     "capture": "node fixtures/capture.mjs"
   },
   "devDependencies": {

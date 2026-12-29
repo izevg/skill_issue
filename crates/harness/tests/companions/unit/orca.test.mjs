@@ -70,6 +70,14 @@ test.each([
   expect(result).toContain(envelope.remediation_hints[0]);
 });
 
+test('Orca reports the code from a Doctor error envelope', () => {
+  const envelope = { schema_version: '1', error: { code: 'internal_error' } };
+
+  const report = () => doctorReport(envelope);
+
+  expect(report).toThrow(new Error('Doctor reported internal_error.'));
+});
+
 test.each([
   [{ workspaceId: 'other' }, /focused worktree has changed/],
   [{ key: '["codex","other",null]' }, /Select a concrete session/],

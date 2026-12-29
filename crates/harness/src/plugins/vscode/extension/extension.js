@@ -74,15 +74,14 @@ async function consumeFeed(connection, cursor, signal, update) {
 
 async function followFeed(connection, signal, publish) {
   let cursor;
-  const update = async id => { cursor = id; await publish(); };
+  const update = (id, snapshot) => { cursor = id; return publish(snapshot); };
   while (!signal.aborted) {
     try {
       if (await consumeFeed(connection, cursor, signal, update)) {
         const snapshot = await get(connection, '/snapshot');
         const watermark = snapshot.snapshot_event_seq;
         if (!Number.isSafeInteger(watermark) || watermark < 0) throw new Error('Invalid skill-issue snapshot cursor.');
-        cursor = String(watermark);
-        await publish(snapshot);
+        await update(String(watermark), snapshot);
       }
     } catch (error) {
       if (!signal.aborted) await publish(undefined, error);
@@ -346,12 +345,13 @@ function dashboardView(path, webview, lookup, status) {
   const report = error => post({ type: 'feedError', error: error.message });
   function connect() {
     if (!ready) return;
-    const server = lookup(path);
-    if (server?.error) return report(new Error(server.error));
-    if (!server?.connection || connection === server.connection) return;
+    const { connection: next, error } = lookup(path) ?? {};
+    if (connection && connection === next) return;
     feed?.abort();
-    connection = server.connection;
-    feed = new AbortController();
+    revision += 1;
+    connection = next;
+    feed = connection ? new AbortController() : undefined;
+    if (!feed) return error && report(new Error(error));
     const { signal } = feed;
     followFeed(connection, signal, (snapshot, error) => !signal.aborted && (error ? report(error) : refresh(snapshot))).catch(error => {
       if (!signal.aborted) console.error(error.message);
@@ -365,7 +365,7 @@ function dashboardView(path, webview, lookup, status) {
       const saved = Number.isFinite(savings) ? savings : '—';
       status.text = 'skill-issue · ' + Number(delivery) + '/' + Number(total) + ' delivered · ' + saved + ' tokens';
     },
-    doctor: message => replyTo(message, runDoctor(connection, lifetime.signal).then(data => ({ data }))),
+    doctor: message => replyTo(message, runDoctor(lookup(path)?.connection, lifetime.signal).then(data => ({ data }))),
     api: message => replyTo(message, proxy(lookup(path)?.connection, message)),
   };
   const listener = webview.onDidReceiveMessage(message => {

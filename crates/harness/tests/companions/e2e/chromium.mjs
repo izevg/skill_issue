@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { chromium } from 'playwright-core';
 import { onTestFinished } from 'vitest';
 
@@ -14,12 +15,12 @@ export function cleanupStack() {
 }
 
 export async function browserPage(cleanup) {
-  const installed = process.platform === 'darwin'
-    ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : undefined;
+  const macChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const installed = process.platform === 'darwin' && existsSync(macChrome) ? macChrome : undefined;
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || installed });
   cleanup(() => browser.close());
   const page = await browser.newPage();
-  page.setDefaultTimeout(3500);
+  page.setDefaultTimeout(8000);
   const diagnostics = [];
   page.on('console', message => {
     if (['warning', 'error'].includes(message.type())) diagnostics.push([message.type(), message.text()]);

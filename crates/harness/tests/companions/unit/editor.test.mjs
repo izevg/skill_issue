@@ -21,7 +21,7 @@ beforeAll(() => server.listen({ onUnhandledFrame: 'error' }));
 afterAll(() => server.close());
 afterEach(() => server.resetHandlers());
 
-async function editor() {
+async function editor(publish) {
   const cleanup = [];
   const folder = await mkdtemp(join(tmpdir(), 'editor-companion-'));
   cleanup.push(() => rm(folder, { recursive: true, force: true }));
@@ -33,16 +33,20 @@ async function editor() {
     require('node:fs').writeFileSync(${JSON.stringify(tokenFile)}, JSON.stringify({ pid, url: ${JSON.stringify(url)}, token: ${JSON.stringify(token)} }));
     console.log(JSON.stringify({ schema_version: '1', pid, url: ${JSON.stringify(url)}, token_file: ${JSON.stringify(tokenFile)} }));
     setInterval(() => {}, 1000);`;
+  let child;
   const host = editorHost({
-    folders: [folder], binary: process.execPath, cleanup: action => cleanup.push(action),
-    launch: (binary, _args, options) => spawn(binary, ['-e', script], options),
+    folders: [folder], binary: process.execPath, cleanup: action => cleanup.push(action), publish,
+    launch(binary, _args, options) {
+      child = spawn(binary, ['-e', script], options);
+      return child;
+    },
   });
   await host.children[0].output;
   // Wait until the readiness handshake has authenticated a JSON request.
   server.use(http.get(api + 'health', () => HttpResponse.json(fixture.health)));
   await waitForConnection(host);
   host.posts.length = 0;
-  return host;
+  return { ...host, exit() { child.kill(); return host.children[0].closed; } };
 }
 
 async function waitForConnection(host) {
@@ -136,6 +140,30 @@ test('VS Code resumes after the snapshot watermark and after delivering the next
   const updates = host.posts.filter(message => message.type === 'dashboard');
   expect(updates.slice(0, 2).map(update => update.snapshot_event_seq)).toEqual([watermark, watermark]);
   expect(updates[0].sessions).toEqual(fixture.snapshot.sessions);
+});
+
+test('VS Code cancels the event stream reconnect when its child exits', async () => {
+  const dashboard = Promise.withResolvers();
+  const observers = new Map([['dashboard', dashboard.resolve]]);
+  const host = await editor(message => observers.get(message.type)?.());
+  const cursors = [];
+  server.use(
+    http.get(api + 'events/stream', ({ request }) => {
+      cursors.push(request.headers.get('last-event-id'));
+      return HttpResponse.text('event: resync_required\ndata: {}\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+    }),
+    http.get(api + 'snapshot', () => HttpResponse.json(fixture.snapshot)),
+    http.get(api + 'skills', () => HttpResponse.json(fixture.library)),
+  );
+  await host.receive({ type: 'ready' });
+  await dashboard.promise;
+
+  await host.exit();
+  const cursorsAtExit = cursors.slice();
+  await delay(600); // Allow the pending 500 ms reconnect to run if it was not cancelled.
+
+  expect(cursors).toEqual(cursorsAtExit);
+  expect(host.posts.at(-1)).toEqual({ type: 'feedError', error: 'skill-issue UI exited (signal).' });
 });
 
 function doctorHandlers(operation) {
