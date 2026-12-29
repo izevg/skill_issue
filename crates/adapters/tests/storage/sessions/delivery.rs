@@ -44,6 +44,7 @@ fn load_delivery_requires_a_correlated_terminal_report_committed_to_disk() -> Te
     let (dir, store, clock) = database()?;
     clock.set(5);
     let (root, target, row) = indexed_session(&store, dir.path())?;
+    // Act
     let initial = store.stage_load_request(&stage(root, target.clone(), &row))?;
     clock.set(7);
     let commit = LoadTerminalCommit {
@@ -61,7 +62,6 @@ fn load_delivery_requires_a_correlated_terminal_report_committed_to_disk() -> Te
         event_ts_ms: 7,
     };
     let reopened = SqliteStore::open_with_clock(store.path(), clock.clone())?;
-    // Act
     let result = reopened.apply_load_terminal_report(&commit)?;
     clock.set(8);
     let snap = store
@@ -200,100 +200,62 @@ fn proof_carrying_native_read_records_delivery_for_the_live_scope() -> TestResul
     Ok(())
 }
 
-fn second_session(store: &SqliteStore, id: &str) -> TestResult<SessionRef> {
-    let other = SessionRef::try_root(
-        skill_issue_domain::session::HarnessNamespace::Codex,
-        skill_issue_domain::session::ScopeKey::new("/project", "/project/wt-2"),
-        id,
-    )?;
-    store.apply_lifecycle(&skill_issue_application::ports::LifecycleTransition::Start(
-        skill_issue_application::ports::SessionEventMeta {
-            session: other.clone(),
-            source_id: format!("start-{id}"),
-            event_ts_ms: 1,
-        },
-    ))?;
-    Ok(other)
-}
+#[path = "delivery/recovery.rs"]
+mod recovery;
 
 #[test]
-fn overdue_loads_expire_across_all_channels_and_fresh_snapshot_stays_read_only() -> TestResult {
+fn staging_with_an_unknown_session_is_rejected() -> TestResult {
     // Arrange
     let (dir, store, clock) = database()?;
     clock.set(5);
-    let (root, mcp_sess, row) = indexed_session(&store, dir.path())?;
-    let cli_sess = second_session(&store, "cli-sess")?;
-    let nat_sess = second_session(&store, "nat-sess")?;
-    let fresh_sess = second_session(&store, "fresh-sess")?;
-    for (sess, chan, inv, tool_id) in [
-        (&mcp_sess, DeliveryChannel::Mcp, 10, None),
-        (&cli_sess, DeliveryChannel::Cli, 11, None),
-        (
-            &nat_sess,
-            DeliveryChannel::Native,
-            12,
-            Some("nat-call".into()),
-        ),
-    ] {
-        let mut req = stage(root.clone(), sess.clone(), &row);
-        req.slot.channel = chan;
-        req.slot.invocation_id = inv;
-        req.slot.tool_id = tool_id;
-        assert_eq!(store.stage_load_request(&req)?, LoadStageOutcome::Staged);
-    }
-    let mut fresh_req = stage(root, fresh_sess.clone(), &row);
-    fresh_req.slot.invocation_id = 13;
-    fresh_req.slot.deadline_ms = 500;
-    assert_eq!(
-        store.stage_load_request(&fresh_req)?,
-        LoadStageOutcome::Staged
-    );
-    // Hold an exclusive write lock on a second connection to prove read-only snapshot skips write tx.
-    let writer = rusqlite::Connection::open(store.path())?;
-    writer.execute_batch("BEGIN IMMEDIATE;")?;
-    clock.set(51);
-    // Act
-    let fresh_snap = store
-        .load_session_snapshot(&fresh_sess, 51)?
-        .ok_or("Missing fresh snapshot")?;
-    writer.execute_batch("ROLLBACK;")?;
-    let mcp_snap = store
-        .load_session_snapshot(&mcp_sess, 51)?
-        .ok_or("Missing mcp snapshot")?;
-    let cli_snap = store
-        .load_session_snapshot(&cli_sess, 51)?
-        .ok_or("Missing cli snapshot")?;
-    let nat_snap = store
-        .load_session_snapshot(&nat_sess, 51)?
-        .ok_or("Missing native snapshot")?;
-    // Assert
-    assert!(matches!(
-        fresh_snap.bindings[0].status,
-        BindingStatus::LoadPending(_)
-    ));
-    assert_eq!(mcp_snap.bindings[0].status, BindingStatus::LoadUnknown);
-    assert_eq!(cli_snap.bindings[0].status, BindingStatus::LoadUnknown);
-    assert_eq!(nat_snap.bindings[0].status, BindingStatus::LoadUnknown);
-    Ok(())
-}
-
-#[test]
-fn stage_prechecks_explicit_timeout_and_inactive_native_read_boundaries() -> TestResult {
-    // Arrange
-    let (dir, store, clock) = database()?;
-    clock.set(5);
-    let (root, target, row) = indexed_session(&store, dir.path())?;
+    let (root, _target, row) = indexed_session(&store, dir.path())?;
     let unknown = SessionRef::try_root(
         skill_issue_domain::session::HarnessNamespace::Codex,
         skill_issue_domain::session::ScopeKey::new("/project", "/project/wt"),
         "ghost",
     )?;
+    // Act
     let stale_scope = store.stage_load_request(&stage(root.clone(), unknown, &row))?;
-    let first_stage = store.stage_load_request(&stage(root.clone(), target.clone(), &row))?;
-    let dup_receipt = store.stage_load_request(&stage(root.clone(), target.clone(), &row))?;
-    let mut second_inv = stage(root.clone(), target.clone(), &row);
-    second_inv.slot.invocation_id = 43;
-    let pending_conflict = store.stage_load_request(&second_inv)?;
+    // Assert
+    assert_eq!(stale_scope, LoadStageOutcome::StaleScope);
+    Ok(())
+}
+
+#[test]
+fn a_pending_slot_distinguishes_replay_from_a_competing_invocation() -> TestResult {
+    // Arrange
+    let (dir, store, clock) = database()?;
+    clock.set(5);
+    let (root, target, row) = indexed_session(&store, dir.path())?;
+    let request = stage(root, target, &row);
+    let mut second = request.clone();
+    second.slot.invocation_id = 43;
+    // Act
+    let first = store.stage_load_request(&request)?;
+    let replay = store.stage_load_request(&request)?;
+    let conflict = store.stage_load_request(&second)?;
+    // Assert
+    assert_eq!(first, LoadStageOutcome::Staged);
+    assert_eq!(replay, LoadStageOutcome::DuplicateReceipt);
+    assert_eq!(conflict, LoadStageOutcome::PendingConflict);
+    Ok(())
+}
+
+#[test]
+fn a_timed_out_slot_can_be_retried_once_then_suppresses_further_loads() -> TestResult {
+    // Arrange
+    let (dir, store, clock) = database()?;
+    clock.set(5);
+    let (root, target, row) = indexed_session(&store, dir.path())?;
+    let request = stage(root, target.clone(), &row);
+    let mut retry = request.clone();
+    retry.slot.invocation_id = 44;
+    retry.event_ts_ms = 51;
+    retry.slot.deadline_ms = 100;
+    let mut after_delivered = retry.clone();
+    after_delivered.slot.invocation_id = 45;
+    // Act
+    let first_stage = store.stage_load_request(&request)?;
     clock.set(51);
     let explicit_timeout = store.apply_load_terminal_report(&LoadTerminalCommit {
         session: target.clone(),
@@ -304,48 +266,48 @@ fn stage_prechecks_explicit_timeout_and_inactive_native_read_boundaries() -> Tes
         native_witness: None,
         event_ts_ms: 51,
     })?;
-    let mut retry = stage(root.clone(), target.clone(), &row);
-    retry.slot.invocation_id = 44;
-    retry.event_ts_ms = 51;
-    retry.slot.deadline_ms = 100;
-    assert_eq!(store.stage_load_request(&retry)?, LoadStageOutcome::Staged);
-    assert_eq!(
-        store.apply_load_terminal_report(&LoadTerminalCommit {
-            session: target.clone(),
-            key: row.key.clone(),
-            invocation_id: 44,
-            channel: DeliveryChannel::Mcp,
-            payload: TerminalPayload::FullSuccess {
-                digest: row.digest.clone(),
-                bytes: row.bytes,
-                receipt_ts_ms: 51,
-                whole_untransformed: true,
-            },
-            native_witness: None,
-            event_ts_ms: 51,
-        })?,
-        TransitionOutcome::Applied
-    );
-    let mut after_delivered = stage(root.clone(), target.clone(), &row);
-    after_delivered.slot.invocation_id = 45;
-    after_delivered.event_ts_ms = 51;
+    let retried = store.stage_load_request(&retry)?;
+    let delivered = store.apply_load_terminal_report(&LoadTerminalCommit {
+        session: target.clone(),
+        key: row.key.clone(),
+        invocation_id: 44,
+        channel: DeliveryChannel::Mcp,
+        payload: TerminalPayload::FullSuccess {
+            digest: row.digest.clone(),
+            bytes: row.bytes,
+            receipt_ts_ms: 51,
+            whole_untransformed: true,
+        },
+        native_witness: None,
+        event_ts_ms: 51,
+    })?;
     let already_delivered = store.stage_load_request(&after_delivered)?;
+    // Assert
+    assert_eq!(first_stage, LoadStageOutcome::Staged);
+    assert_eq!(explicit_timeout, TransitionOutcome::Applied);
+    assert_eq!(retried, LoadStageOutcome::Staged);
+    assert_eq!(delivered, TransitionOutcome::Applied);
+    assert_eq!(already_delivered, LoadStageOutcome::AlreadyDelivered);
+    Ok(())
+}
+
+#[test]
+fn an_inactive_skill_rejects_a_native_receipt() -> TestResult {
+    // Arrange
+    let (dir, store, clock) = database()?;
+    clock.set(5);
+    let (root, target, row) = indexed_session(&store, dir.path())?;
     rusqlite::Connection::open(store.path())?.execute("UPDATE skills SET is_active = 0", [])?;
-    let witness = native_witness(&root, &target, &row, 51, "inactive-native")?;
+    let witness = native_witness(&root, &target, &row, 5, "inactive-native")?;
+    // Act
     let inactive_native = store.apply_native_read_event(&NativeReadCommit {
         session: target,
         key: row.key,
         witness,
-        receipt_ts_ms: 51,
-        event_ts_ms: 51,
+        receipt_ts_ms: 5,
+        event_ts_ms: 5,
     })?;
     // Assert
-    assert_eq!(stale_scope, LoadStageOutcome::StaleScope);
-    assert_eq!(first_stage, LoadStageOutcome::Staged);
-    assert_eq!(dup_receipt, LoadStageOutcome::DuplicateReceipt);
-    assert_eq!(pending_conflict, LoadStageOutcome::PendingConflict);
-    assert_eq!(explicit_timeout, TransitionOutcome::Applied);
-    assert_eq!(already_delivered, LoadStageOutcome::AlreadyDelivered);
     assert_eq!(inactive_native, TransitionOutcome::NoOp);
     Ok(())
 }
@@ -359,8 +321,8 @@ fn skewed_caller_now_ms_on_snapshot_never_commits_premature_load_expiry() -> Tes
     let mut req = stage(root, target.clone(), &row);
     req.event_ts_ms = 2_000;
     req.slot.deadline_ms = 5_000;
+    // Act
     let staged = store.stage_load_request(&req)?;
-    // Act: caller passes future now_ms=5001 while store's trusted clock is still 2000
     let snap = store
         .load_session_snapshot(&target, 5_001)?
         .ok_or("Missing session snapshot")?;

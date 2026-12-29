@@ -224,3 +224,40 @@ fn indexed_artifact_promotes_an_authenticated_native_receipt() -> TestResult {
     assert_eq!(result, ToolObserveOutcome::DeliveredUnsolicited);
     Ok(())
 }
+
+#[test]
+fn workspace_touch_replay_is_deduplicated_by_tool_id_across_reopen() -> TestResult {
+    // Arrange
+    let lib = library()?;
+    let workspace = lib.home.path().join("workspace");
+    fs::create_dir(&workspace)?;
+    let file = workspace.join("schema.sql");
+    fs::write(&file, "")?;
+    let (store, session) = registered(&lib, &workspace)?;
+    let req = observed(session.clone(), path_text(&file)?);
+    let deps = ToolObserveDeps {
+        store: &store,
+        fs: &lib.adapter,
+        clock: &SystemClock,
+    };
+    // Act
+    let first = handle_tool_observed(&deps, &req);
+    let before = store.load_session_snapshot(&session, SystemClock.now_ms())?;
+    let reopened = SqliteStore::open(store.path())?;
+    let replay = handle_tool_observed(
+        &ToolObserveDeps {
+            store: &reopened,
+            ..deps
+        },
+        &req,
+    );
+    let after = reopened.load_session_snapshot(&session, SystemClock.now_ms())?;
+    // Assert
+    assert_eq!(
+        first,
+        ToolObserveOutcome::TouchRecorded { strong: 4, weak: 0 }
+    );
+    assert_eq!(replay, ToolObserveOutcome::NoOp);
+    assert_eq!(after, before);
+    Ok(())
+}

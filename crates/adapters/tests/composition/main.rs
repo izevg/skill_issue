@@ -47,12 +47,16 @@ pub fn run_noul_with_barrier_reply(
     let entered = BoundedBarrier::new(2);
     let release = BoundedBarrier::new(2);
     let (e_bg, r_bg) = (Arc::clone(&entered), Arc::clone(&release));
-    let server = LoopbackServer::start(Arc::new(move |seq, _| {
-        if seq == barrier_seq && (e_bg.wait().is_err() || r_bg.wait().is_err()) {
-            return HttpReply::status(500, "barrier cancelled");
-        }
-        reply_for_seq(seq)
-    }))?;
+    let server = LoopbackServer::synchronized(
+        vec![entered.clone(), release.clone()],
+        Arc::new(move |seq, _| {
+            if seq == barrier_seq {
+                e_bg.wait()?;
+                r_bg.wait()?;
+            }
+            Ok(reply_for_seq(seq))
+        }),
+    )?;
     Ok((entered, release, server))
 }
 

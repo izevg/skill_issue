@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::Write,
+    hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
 };
 
@@ -11,8 +11,8 @@ use skill_issue_application::{
 };
 use skill_issue_domain::safety::FileImage;
 
-use super::Node;
-use crate::{config::ensure_disjoint_from_cache, digest::sha256_hex, files::sync_directory};
+use super::{Node, SKILL_LIMIT, walk};
+use crate::{config::ensure_disjoint_from_cache, digest::sha256_hex};
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct Manifest {
@@ -60,48 +60,127 @@ fn folder(
     }
 }
 
-fn verify_destination_handle(folder: &Path, cache_dir: &Path) -> Result<Node, ApplicationError> {
-    let handle = Node::anchor(folder)?;
-    ensure_disjoint_from_cache(&handle.path, cache_dir, "backup_destination")?;
-    if let Ok(cache_handle) = Node::anchor(cache_dir) {
-        let mut cursor = Some(handle.path.as_path());
-        while let Some(ancestor) = cursor {
-            if let Ok(anc_node) = Node::anchor(ancestor)
-                && anc_node.id == cache_handle.id
-            {
-                return Err(ApplicationError::InvalidArgs(
-                    "Backup destination resolves inside disposable cache directory".into(),
-                ));
+fn cache_node(path: &Path) -> Result<Option<Node>, ApplicationError> {
+    // A dangling symlink or a non-directory is not an absent cache.
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let node = Node::anchor(ancestor)?;
+                return Ok((ancestor == path).then_some(node));
             }
-            cursor = ancestor.parent();
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io(e)),
         }
     }
-    Ok(handle)
+    Err(io("Cannot identify cache directory"))
 }
 
-fn write_backup_payload(
-    verified_dir: &Path,
-    req: &BackupCreateRequest,
-    now: u64,
-) -> Result<String, ApplicationError> {
-    let prefix = format!("{now}-{}-", &req.pre_image_sha256[..12]);
-    let mut backup = tempfile::Builder::new()
-        .prefix(&prefix)
-        .suffix(".bak")
-        .tempfile_in(verified_dir)
-        .map_err(io)?;
-    let backup_id = backup
-        .path()
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .ok_or_else(|| io("Backup ID is not UTF-8"))?
-        .to_owned();
-    backup
-        .write_all(req.original_content.as_bytes())
-        .map_err(io)?;
-    backup.as_file().sync_all().map_err(io)?;
-    backup.keep().map_err(io)?;
-    Ok(backup_id)
+pub(super) struct Destination {
+    node: Node,
+    folder: PathBuf,
+}
+
+impl Destination {
+    fn prepare(folder: PathBuf, cache: &Path) -> Result<Self, ApplicationError> {
+        ensure_disjoint_from_cache(&folder, cache, "backup_destination")?;
+        fs::create_dir_all(&folder).map_err(io)?;
+        Self::open(folder, cache)
+    }
+
+    fn manifest(&self, backup_id: &str) -> Result<Manifest, ApplicationError> {
+        if !backup_id.ends_with(&self.identity_suffix()) {
+            return Err(changed_directory());
+        }
+        let bytes = self.read(&format!("{backup_id}.meta.json"), 64 * 1024)?;
+        serde_json::from_slice(&bytes).map_err(io)
+    }
+
+    fn open(folder: PathBuf, cache: &Path) -> Result<Self, ApplicationError> {
+        let node = Node::anchor(&folder)?;
+        ensure_disjoint_from_cache(&node.path, cache, "backup_destination")?;
+        if let Some(disposable) = cache_node(cache)? {
+            check_ancestry(&node, &disposable)?;
+            check_ancestry(&disposable, &node)?;
+        }
+        Ok(Self { node, folder })
+    }
+
+    fn identity_suffix(&self) -> String {
+        format!("-{:x}-{:x}", self.node.id.dev, self.node.id.ino)
+    }
+
+    pub(super) fn revalidate(&self, cache: &Path) -> Result<(), ApplicationError> {
+        let current = Self::open(self.folder.clone(), cache)?;
+        if current.node.id != self.node.id || current.node.path != self.node.path {
+            return Err(changed_directory());
+        }
+        Ok(())
+    }
+
+    fn sync(&self, root: &Path) -> Result<(), ApplicationError> {
+        self.node.file.sync_all().map_err(io)?;
+        let root = Node::anchor(root)?;
+        if !self.node.path.starts_with(&root.path) {
+            return Err(changed_directory());
+        }
+        for parent in self.node.path.ancestors().skip(1) {
+            let directory = Node::anchor(parent)?;
+            directory.file.sync_all().map_err(io)?;
+            if directory.id == root.id {
+                return Ok(());
+            }
+        }
+        Err(changed_directory())
+    }
+
+    fn read(&self, name: &str, limit: u64) -> Result<Vec<u8>, ApplicationError> {
+        match walk::lookup(&self.node, name)? {
+            walk::Entry::Node(file) if file.id.dev == self.node.id.dev => file.read(limit),
+            _ => Err(changed_directory()),
+        }
+    }
+}
+
+fn changed_directory() -> ApplicationError {
+    ApplicationError::PreImageMismatch("Durable backup directory identity changed".into())
+}
+
+fn check_ancestry(node: &Node, excluded: &Node) -> Result<(), ApplicationError> {
+    for path in node.path.ancestors() {
+        if Node::anchor(path)?.id == excluded.id {
+            return Err(ApplicationError::InvalidArgs(
+                "Durable backup and cache directories overlap".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn publish(dir: &Node, name: &str, bytes: &[u8]) -> Result<(), ApplicationError> {
+    use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, unlinkat};
+    use std::io::Write;
+
+    let fd = &dir.file;
+    let temp = format!(".{name}.tmp");
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file =
+        fs::File::from(openat(fd, temp.as_str(), flags, Mode::RUSR | Mode::WUSR).map_err(io)?);
+    let result = (|| {
+        file.write_all(bytes).map_err(io)?;
+        file.sync_all().map_err(io)?;
+        linkat(fd, temp.as_str(), fd, name, AtFlags::empty()).map_err(io)
+    })();
+    let cleanup = unlinkat(fd, temp.as_str(), AtFlags::empty()).map_err(io);
+    match (result, cleanup) {
+        (Err(primary), Err(cleanup)) => Err(io(format!("{primary}, cleanup failed: {cleanup}"))),
+        (published, removed) => published.and(removed),
+    }
+}
+
+#[cfg(not(unix))]
+fn publish(_: &Node, _: &str, _: &[u8]) -> Result<(), ApplicationError> {
+    Err(io("Directory-relative backup publication unavailable"))
 }
 
 pub(super) fn create(
@@ -112,10 +191,18 @@ pub(super) fn create(
     now: u64,
 ) -> Result<String, ApplicationError> {
     let folder = folder(root, &req.backup_dir_label, &req.target)?;
-    ensure_disjoint_from_cache(&folder, cache_dir, "backup_destination")?;
-    fs::create_dir_all(&folder).map_err(io)?;
-    let verified = verify_destination_handle(&folder, cache_dir)?;
-    let backup_id = write_backup_payload(&verified.path, req, now)?;
+    let verified = Destination::prepare(folder, cache_dir)?;
+    let nonce = RandomState::new().hash_one(now);
+    let backup_id = format!(
+        "{now}-{}-{nonce:x}{}",
+        &req.pre_image_sha256[..12],
+        verified.identity_suffix()
+    );
+    publish(
+        &verified.node,
+        &format!("{backup_id}.bak"),
+        req.original_content.as_bytes(),
+    )?;
     let manifest = Manifest {
         backup_id: backup_id.clone(),
         scope_root_id: req.target.scope_root_id.clone(),
@@ -125,33 +212,15 @@ pub(super) fn create(
         post_image_sha256: req.post_image_sha256.clone(),
         created_at_ms: now,
     };
-    write_manifest(&verified.path, &manifest)?;
-    sync_backup_path(root, &verified.path).map(|()| backup_id)
-}
-
-fn sync_backup_path(root: &Path, folder: &Path) -> Result<(), ApplicationError> {
-    for directory in folder
-        .ancestors()
-        .take_while(|directory| directory.starts_with(root))
-    {
-        sync_directory(directory).map_err(io)?;
-    }
-    Ok(())
-}
-
-fn write_manifest(folder: &Path, manifest: &Manifest) -> Result<(), ApplicationError> {
-    let mut metadata = tempfile::NamedTempFile::new_in(folder).map_err(io)?;
-    serde_json::to_writer(metadata.as_file_mut(), manifest).map_err(io)?;
-    metadata.as_file().sync_all().map_err(io)?;
-    metadata
-        .persist_noclobber(folder.join(format!("{}.meta.json", manifest.backup_id)))
-        .map_err(io)?;
-    Ok(())
-}
-
-fn read_manifest(folder: &Path, backup_id: &str) -> Result<Manifest, ApplicationError> {
-    let meta = fs::read(folder.join(format!("{backup_id}.meta.json"))).map_err(io)?;
-    serde_json::from_slice(&meta).map_err(io)
+    verified.revalidate(cache_dir)?;
+    publish(
+        &verified.node,
+        &format!("{backup_id}.meta.json"),
+        &serde_json::to_vec(&manifest).map_err(io)?,
+    )?;
+    verified.sync(root)?;
+    verified.revalidate(cache_dir)?;
+    Ok(backup_id)
 }
 
 pub(super) fn verify(
@@ -160,17 +229,19 @@ pub(super) fn verify(
     path: &Path,
     req: &GuardedReplaceRequest,
     post_hash: &str,
-) -> Result<(), ApplicationError> {
+) -> Result<Destination, ApplicationError> {
     if req.plan_id.is_empty() || component(&req.backup_id)? != req.backup_id {
         return Err(ApplicationError::InvalidArgs(
             "Missing repair plan or invalid backup ID".into(),
         ));
     }
     let folder = folder(root, "repair", &req.target)?;
-    let verified = verify_destination_handle(&folder, cache_dir)?;
-    let manifest = read_manifest(&verified.path, &req.backup_id)?;
-    let original = fs::read(verified.path.join(format!("{}.bak", req.backup_id))).map_err(io)?;
-    verify_image(path, req, post_hash, &manifest, &original)
+    let verified = Destination::open(folder, cache_dir)?;
+    let manifest = verified.manifest(&req.backup_id)?;
+    let original = verified.read(&format!("{}.bak", req.backup_id), SKILL_LIMIT)?;
+    verify_image(path, req, post_hash, &manifest, &original)?;
+    verified.revalidate(cache_dir)?;
+    Ok(verified)
 }
 
 fn verify_image(

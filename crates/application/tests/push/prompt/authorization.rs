@@ -41,7 +41,7 @@ impl ConfigPort for LivePolicy<'_> {
 
 #[test]
 fn audit_choice_cache_requires_fresh_policy_check() -> Result<(), String> {
-    let h = PushHarness::new("choice-policy", 1_000)?;
+    let h = PushHarness::new(1_000)?;
     let revoked = Cell::new(false);
     let config = LivePolicy {
         base: &h.cfg,
@@ -74,7 +74,6 @@ fn audit_choice_cache_requires_fresh_policy_check() -> Result<(), String> {
         rendered_state: &state,
         candidates: &candidates,
     });
-    use skill_issue_application::ports::ScorerCachePort;
     let batch = CacheBatch {
         key,
         created_ms: 1_000,
@@ -86,8 +85,7 @@ fn audit_choice_cache_requires_fresh_policy_check() -> Result<(), String> {
             none_bps: Some(1_000),
         }],
     };
-    h.cache.put_cached_batch(&batch).map_err(|e| e.detail)?;
-    *h.cache.put_calls.borrow_mut() = 0;
+    h.cache.entries.borrow_mut().push(batch);
     h.scorer.set_noul(
         vec![0],
         ScorerWireOutcome::Unsupported {
@@ -112,7 +110,7 @@ fn audit_choice_cache_requires_fresh_policy_check() -> Result<(), String> {
 }
 
 fn seed_expired_breaker(h: &PushHarness, key: &str) {
-    h.store.breakers.borrow_mut().insert(
+    h.store.breakers.set(
         key.into(),
         BreakerState {
             mode: BreakerMode::Open,
@@ -128,7 +126,7 @@ fn half_open_dispatch_clamps_deadline_and_takeover_discards_completion() -> Resu
     use skill_issue_application::ports::{ClaimedProbe, FenceResult};
     use skill_issue_domain::breaker::ProbeLease;
 
-    let mut h = PushHarness::new("probe-takeover", 1_000)?;
+    let mut h = PushHarness::new(1_000)?;
     h.cfg.global.breaker.probe_lease_ms = 100;
     let endpoint = h.endpoint()?;
     let key = endpoint.canonical_identity();
@@ -144,18 +142,17 @@ fn half_open_dispatch_clamps_deadline_and_takeover_discards_completion() -> Resu
         trip_origin: Some(TripOrigin::Transport),
         ..BreakerState::closed()
     };
-    h.store
-        .claim_probe_queue
-        .borrow_mut()
-        .push_back(Some(ClaimedProbe {
+    h.store.probe_replies.set(
+        (FIRST.into(), 1_000),
+        Some(ClaimedProbe {
             epoch: 1,
             breaker: half_open,
             owner: "op-1000-0".into(),
-        }));
+        }),
+    );
     h.store
-        .finalize_queue
-        .borrow_mut()
-        .push_back(Ok(FenceResult::StaleFence));
+        .completions
+        .set((FIRST.into(), 1), FenceResult::StaleFence);
     h.scorer
         .set_noul(vec![0], MockScorer::score_single(0, 7_500));
 
@@ -177,10 +174,13 @@ fn half_open_dispatch_clamps_deadline_and_takeover_discards_completion() -> Resu
 
 #[test]
 fn stale_closed_epoch_refuses_dispatch() -> Result<(), String> {
-    let h = PushHarness::new("closed-epoch", 1_000)?;
-    h.store.admit_queue.borrow_mut().push_back(Ok(
-        skill_issue_application::ports::PermitAdmission::Denied(SkipReason::BreakerDenied),
-    ));
+    let h = PushHarness::new(1_000)?;
+    h.store.admissions.set(
+        (FIRST.into(), prompt(&h.sref, 1), 1),
+        Ok(skill_issue_application::ports::PermitAdmission::Denied(
+            SkipReason::BreakerDenied,
+        )),
+    );
 
     let outcome = h.send("p1", "Tune query", 1_000);
 
@@ -201,7 +201,7 @@ fn half_open_admission_store_error_releases_the_owned_lease() -> Result<(), Stri
     use skill_issue_application::ports::ClaimedProbe;
     use skill_issue_domain::breaker::{CompletionOutcome, ProbeLease};
 
-    let h = PushHarness::new("probe-debit-failure", 1_000)?;
+    let h = PushHarness::new(1_000)?;
     let endpoint = h.endpoint()?;
     let key = endpoint.canonical_identity();
     seed_expired_breaker(&h, key);
@@ -216,20 +216,22 @@ fn half_open_admission_store_error_releases_the_owned_lease() -> Result<(), Stri
         trip_origin: Some(TripOrigin::Transport),
         ..BreakerState::closed()
     };
-    h.store
-        .claim_probe_queue
-        .borrow_mut()
-        .push_back(Some(ClaimedProbe {
+    h.store.probe_replies.set(
+        (FIRST.into(), 1_000),
+        Some(ClaimedProbe {
             epoch: 1,
             breaker: half_open,
             owner: "op-1000-0".into(),
-        }));
-    h.store
-        .admit_queue
-        .borrow_mut()
-        .push_back(Err(ApplicationError::StoreUnavailable(
-            "debit failed".into(),
-        )));
+        }),
+    );
+    h.store.completions.set(
+        (FIRST.into(), 1),
+        skill_issue_application::ports::FenceResult::Accepted(BreakerState::closed()),
+    );
+    h.store.admissions.set(
+        (FIRST.into(), prompt(&h.sref, 1), 1),
+        Err(ApplicationError::StoreUnavailable("debit failed".into())),
+    );
 
     let outcome = h.send("p1", "Tune query", 1_000);
 

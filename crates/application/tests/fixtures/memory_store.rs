@@ -1,9 +1,10 @@
-//! Thin scripted `StateStorePort` unit double (keyed/queued responses + captured calls, zero policy copies).
+//! Thin scripted `StateStorePort` unit double (keyed responses + captured calls, zero policy copies).
 
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cell::RefCell;
 
-mod prompt;
+pub mod prompt;
+pub mod routes;
+use routes::{Admission, DebitKey, Routes};
 
 use skill_issue_application::ApplicationError;
 use skill_issue_application::ports::{
@@ -12,68 +13,86 @@ use skill_issue_application::ports::{
     LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit,
     LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission, PostDebitRequest,
     PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest, ScopedSkillRoot,
-    ScoredTurnCommit, SemanticAnchor, SessionSnapshot, SkillIssueRecord, SkippedTurnCommit,
-    StateStorePort, StoreHealth,
+    ScoredTurnCommit, SessionSnapshot, SkippedTurnCommit, StateStorePort, StoreHealth,
 };
 use skill_issue_domain::breaker::BreakerState;
-use skill_issue_domain::governor::{CommittedPermit, TouchSet};
+use skill_issue_domain::governor::TouchSet;
 use skill_issue_domain::session::{
-    ActiveCatalog, CommittedTurnDecision, NativeReadReport, SessionKey, SessionRef,
-    SessionRegistry, TerminalReport, TransitionOutcome,
+    ActiveCatalog, CommittedTurnDecision, SessionRef, SessionRegistry, SkillKey, TransitionOutcome,
 };
 
 #[derive(Default)]
 pub struct MemoryStore {
     pub registry: RefCell<SessionRegistry>,
-    pub next_permit_id: Cell<u64>,
-    pub admit_queue: RefCell<VecDeque<Result<PermitAdmission, ApplicationError>>>,
+    pub admissions: Routes<DebitKey, Admission>,
     pub admit_calls: RefCell<Vec<PostDebitRequest>>,
-    pub claim_probe_queue: RefCell<VecDeque<Option<ClaimedProbe>>>,
+    pub probe_replies: Routes<(String, i64), Option<ClaimedProbe>>,
     pub claim_probe_calls: RefCell<Vec<ClaimProbeRequest>>,
-    pub finalize_queue: RefCell<VecDeque<Result<FenceResult<BreakerState>, ApplicationError>>>,
-    pub claim_owner_queue: RefCell<VecDeque<PromptOwnerOutcome>>,
+    pub completions: Routes<(String, u64), FenceResult<BreakerState>>,
+    pub owners: Routes<(SessionRef, String), PromptOwnerOutcome>,
     pub claim_owner_calls: RefCell<Vec<ClaimPromptOwnerRequest>>,
-    pub stage_queue: RefCell<VecDeque<LoadStageOutcome>>,
+    pub stages: Routes<(SessionRef, SkillKey, u64), LoadStageOutcome>,
     pub stage_calls: RefCell<Vec<LoadStageCommit>>,
-    pub breakers: RefCell<BTreeMap<String, BreakerState>>,
+    pub breakers: Routes<String, BreakerState>,
+    pub breaker_calls: RefCell<Vec<String>>,
+    pub revisions: Routes<(String, u64), Vec<IndexedSkillRecord>>,
+    pub publications: Routes<(u64, u64), CatalogPublishOutcome>,
+    pub publish_calls: RefCell<Vec<CatalogPublishRequest>>,
     pub skills: RefCell<Vec<IndexedSkillRecord>>,
     pub roots: RefCell<Vec<ScopedSkillRoot>>,
     pub lexical_hits: RefCell<Vec<LexicalCandidateHit>>,
-    pub debounce: RefCell<BTreeMap<SessionKey, DebounceMark>>,
-    pub anchors: RefCell<BTreeMap<SessionKey, SemanticAnchor>>,
-    pub reset_pending: RefCell<BTreeSet<(SessionKey, u64)>>,
-    pub seen_touches: RefCell<BTreeSet<(SessionKey, u64, String)>>,
-    pub issues: RefCell<BTreeMap<String, Vec<SkillIssueRecord>>>,
+    pub debounce: Routes<SessionRef, Result<Option<DebounceMark>, ApplicationError>>,
+    pub debounce_calls: RefCell<Vec<SessionRef>>,
+    pub snapshots: Routes<SessionRef, Option<SessionSnapshot>>,
+    pub reservations: Routes<(SessionRef, String), PromptReservationOutcome>,
+    pub reserve_calls: RefCell<Vec<ReservePromptRequest>>,
+    pub scores: Routes<(SessionRef, String, u64), FenceResult<CommittedTurnDecision>>,
+    pub skips: Routes<(SessionRef, String, u64), FenceResult<()>>,
+    pub terminals: Routes<(SessionRef, SkillKey, u64), TransitionOutcome>,
+    pub terminal_calls: RefCell<Vec<LoadTerminalCommit>>,
+    pub native_reads: Routes<(SessionRef, SkillKey, i64), TransitionOutcome>,
+    pub native_calls: RefCell<Vec<NativeReadCommit>>,
+    pub touches: Routes<(SessionRef, String), bool>,
+    pub touch_calls: RefCell<Vec<(SessionRef, String, TouchSet, u64)>>,
     pub wal_and_fts_ok: RefCell<bool>,
-    pub committed_lifecycle: RefCell<Vec<LifecycleTransition>>,
-    pub fail_lifecycle: RefCell<Option<ApplicationError>>,
-    pub fail_debounce: RefCell<Option<ApplicationError>>,
-    pub fail_list_skills: RefCell<Option<ApplicationError>>,
+    pub lifecycle: Routes<LifecycleTransition, Result<LifecycleCommitOutcome, ApplicationError>>,
+    pub lifecycle_calls: RefCell<Vec<LifecycleTransition>>,
     pub finalized: RefCell<Vec<BreakerFinalizeRequest>>,
     pub scored_commits: RefCell<Vec<ScoredTurnCommit>>,
+    pub finished: RefCell<Vec<SkippedTurnCommit>>,
     pub skipped_commits: RefCell<Vec<SkippedTurnCommit>>,
     pub lexical_queries: RefCell<Vec<String>>,
-    pub force_stale_commit: RefCell<bool>,
-    pub on_reserve_hook: RefCell<Option<TouchSet>>,
 }
 
 impl MemoryStore {
     pub fn with_catalog(skills: Vec<IndexedSkillRecord>, catalog: ActiveCatalog) -> Self {
-        Self {
+        let revision = catalog.revision;
+        let store = Self {
             registry: RefCell::new(SessionRegistry::new(catalog)),
-            skills: RefCell::new(skills),
+            skills: RefCell::new(skills.clone()),
             roots: RefCell::new(vec![super::global_root()]),
             wal_and_fts_ok: RefCell::new(true),
             ..Self::default()
-        }
+        };
+        store
+            .breakers
+            .set(routes::FIRST.into(), BreakerState::closed());
+        store
+            .revisions
+            .set((super::PROJECT_ROOT.into(), revision), skills);
+        store
     }
 
     pub fn healthy_empty() -> Self {
-        Self {
-            wal_and_fts_ok: RefCell::new(true),
-            roots: RefCell::new(vec![super::global_root()]),
-            ..Self::default()
-        }
+        Self::with_catalog(Vec::new(), ActiveCatalog::default())
+    }
+
+    pub fn publisher() -> Self {
+        let store = Self::default();
+        store
+            .publications
+            .set((0, 1), CatalogPublishOutcome::Published { revision: 1 });
+        store
     }
 
     pub fn permit_count_for(&self, endpoint_key: &str) -> usize {
@@ -91,31 +110,16 @@ impl StateStorePort for MemoryStore {
         req: &PostDebitRequest,
     ) -> Result<PermitAdmission, ApplicationError> {
         self.admit_calls.borrow_mut().push(req.clone());
-        if let Some(scripted) = self.admit_queue.borrow_mut().pop_front() {
-            return scripted;
-        }
-        let id = self.next_permit_id.get() + 1;
-        self.next_permit_id.set(id);
-        if let Some((session, mark)) = &req.debounce {
-            self.debounce
-                .borrow_mut()
-                .insert(session.key.clone(), mark.clone());
-        }
-        Ok(PermitAdmission::Admitted(CommittedPermit {
-            id,
-            scope: req.grant.scope.clone(),
-            charged_ms: req.grant.now_ms,
-            consumed: true,
-        }))
+        self.admissions.answer((
+            req.endpoint_key.clone(),
+            req.grant.scope.clone(),
+            req.required_posts,
+        ))
     }
 
     fn load_breaker(&self, endpoint_key: &str) -> Result<BreakerState, ApplicationError> {
-        Ok(self
-            .breakers
-            .borrow()
-            .get(endpoint_key)
-            .cloned()
-            .unwrap_or_else(BreakerState::closed))
+        self.breaker_calls.borrow_mut().push(endpoint_key.into());
+        Ok(self.breakers.answer(endpoint_key.into()))
     }
 
     fn claim_breaker_probe(
@@ -123,7 +127,9 @@ impl StateStorePort for MemoryStore {
         req: &ClaimProbeRequest,
     ) -> Result<Option<ClaimedProbe>, ApplicationError> {
         self.claim_probe_calls.borrow_mut().push(req.clone());
-        Ok(self.claim_probe_queue.borrow_mut().pop_front().flatten())
+        Ok(self
+            .probe_replies
+            .answer((req.endpoint_key.clone(), req.now_ms)))
     }
 
     fn finalize_breaker_outcome(
@@ -131,10 +137,9 @@ impl StateStorePort for MemoryStore {
         req: &BreakerFinalizeRequest,
     ) -> Result<FenceResult<BreakerState>, ApplicationError> {
         self.finalized.borrow_mut().push(req.clone());
-        self.finalize_queue
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| Ok(FenceResult::Accepted(BreakerState::closed())))
+        Ok(self
+            .completions
+            .answer((req.endpoint_key.clone(), req.fence.epoch)))
     }
 
     fn load_registry(&self) -> Result<SessionRegistry, ApplicationError> {
@@ -144,16 +149,19 @@ impl StateStorePort for MemoryStore {
     fn load_session_snapshot(
         &self,
         session: &SessionRef,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> Result<Option<SessionSnapshot>, ApplicationError> {
-        Ok(self.snapshot_for(session, now_ms))
+        Ok(self.snapshots.answer(session.clone()))
     }
 
     fn reserve_and_claim_prompt(
         &self,
         req: &ReservePromptRequest,
     ) -> Result<PromptReservationOutcome, ApplicationError> {
-        Ok(self.reserve_prompt(req))
+        self.reserve_calls.borrow_mut().push(req.clone());
+        Ok(self
+            .reservations
+            .answer((req.session.clone(), req.prompt_id.clone())))
     }
 
     fn claim_prompt_owner(
@@ -162,14 +170,12 @@ impl StateStorePort for MemoryStore {
     ) -> Result<PromptOwnerOutcome, ApplicationError> {
         self.claim_owner_calls.borrow_mut().push(req.clone());
         Ok(self
-            .claim_owner_queue
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or(PromptOwnerOutcome::Claimed))
+            .owners
+            .answer((req.session.clone(), req.prompt_id.clone())))
     }
 
     fn finish_prompt(&self, commit: &SkippedTurnCommit) -> Result<(), ApplicationError> {
-        self.skipped_commits.borrow_mut().push(commit.clone());
+        self.finished.borrow_mut().push(commit.clone());
         Ok(())
     }
 
@@ -178,7 +184,11 @@ impl StateStorePort for MemoryStore {
         commit: &ScoredTurnCommit,
     ) -> Result<FenceResult<CommittedTurnDecision>, ApplicationError> {
         self.scored_commits.borrow_mut().push(commit.clone());
-        Ok(self.apply_score(commit))
+        Ok(self.scores.answer((
+            commit.session.clone(),
+            commit.prompt_id.clone(),
+            commit.turn_seq,
+        )))
     }
 
     fn commit_skipped_turn(
@@ -186,7 +196,11 @@ impl StateStorePort for MemoryStore {
         commit: &SkippedTurnCommit,
     ) -> Result<FenceResult<()>, ApplicationError> {
         self.skipped_commits.borrow_mut().push(commit.clone());
-        Ok(self.apply_skip(commit))
+        Ok(self.skips.answer((
+            commit.session.clone(),
+            commit.prompt_id.clone(),
+            commit.turn_seq,
+        )))
     }
 
     fn record_workspace_touch(
@@ -196,29 +210,18 @@ impl StateStorePort for MemoryStore {
         touch: TouchSet,
         event_ms: u64,
     ) -> Result<bool, ApplicationError> {
-        let mut reg = self.registry.borrow_mut();
-        let key = (session.key.clone(), session.generation, tool_id.to_string());
-        let inserted = self.seen_touches.borrow_mut().insert(key);
-        if inserted {
-            let event_i64 = i64::try_from(event_ms).unwrap_or(i64::MAX);
-            reg.record_touch(session, touch, event_ms, event_i64);
-        }
-        Ok(inserted)
+        self.touch_calls
+            .borrow_mut()
+            .push((session.clone(), tool_id.into(), touch, event_ms));
+        Ok(self.touches.answer((session.clone(), tool_id.into())))
     }
 
     fn load_debounce_mark(
         &self,
         session: &SessionRef,
     ) -> Result<Option<DebounceMark>, ApplicationError> {
-        if let Some(err) = self.fail_debounce.borrow().clone() {
-            return Err(err);
-        }
-        Ok(self
-            .debounce
-            .borrow()
-            .get(&session.key)
-            .filter(|m| m.generation == session.generation)
-            .cloned())
+        self.debounce_calls.borrow_mut().push(session.clone());
+        self.debounce.answer(session.clone())
     }
 
     fn stage_load_request(
@@ -226,91 +229,49 @@ impl StateStorePort for MemoryStore {
         commit: &LoadStageCommit,
     ) -> Result<LoadStageOutcome, ApplicationError> {
         self.stage_calls.borrow_mut().push(commit.clone());
-        if let Some(scripted) = self.stage_queue.borrow_mut().pop_front() {
-            return Ok(scripted);
-        }
-        let applied = self.registry.borrow_mut().request_load(
-            &commit.session,
-            &commit.key,
-            commit.slot.clone(),
-            commit.event_ts_ms,
-            commit.event_ts_ms,
-        );
-        Ok(if applied == TransitionOutcome::Applied {
-            LoadStageOutcome::Staged
-        } else {
-            LoadStageOutcome::CatalogMismatch
-        })
+        Ok(self.stages.answer((
+            commit.session.clone(),
+            commit.key.clone(),
+            commit.slot.invocation_id,
+        )))
     }
 
     fn apply_load_terminal_report(
         &self,
         commit: &LoadTerminalCommit,
     ) -> Result<TransitionOutcome, ApplicationError> {
-        Ok(self.registry.borrow_mut().apply_load_terminal(
-            TerminalReport {
-                target: &commit.session,
-                key: &commit.key,
-                invocation_id: commit.invocation_id,
-                channel: commit.channel,
-                payload: commit.payload.clone(),
-                native_witness: commit.native_witness.as_ref(),
-            },
-            commit.event_ts_ms,
-            commit.event_ts_ms,
-        ))
+        self.terminal_calls.borrow_mut().push(commit.clone());
+        Ok(self.terminals.answer((
+            commit.session.clone(),
+            commit.key.clone(),
+            commit.invocation_id,
+        )))
     }
 
     fn apply_native_read_event(
         &self,
         commit: &NativeReadCommit,
     ) -> Result<TransitionOutcome, ApplicationError> {
-        Ok(self
-            .registry
-            .borrow_mut()
-            .apply_native_read(NativeReadReport {
-                target: &commit.session,
-                key: &commit.key,
-                witness: &commit.witness,
-                receipt_ts_ms: commit.receipt_ts_ms,
-                event_ts_ms: commit.event_ts_ms,
-                now_ms: commit.event_ts_ms,
-            }))
+        self.native_calls.borrow_mut().push(commit.clone());
+        Ok(self.native_reads.answer((
+            commit.session.clone(),
+            commit.key.clone(),
+            commit.receipt_ts_ms,
+        )))
     }
 
     fn apply_lifecycle(
         &self,
         event: &LifecycleTransition,
     ) -> Result<LifecycleCommitOutcome, ApplicationError> {
-        if let Some(err) = self.fail_lifecycle.borrow().clone() {
-            return Err(err);
-        }
-        let mut committed = self.committed_lifecycle.borrow_mut();
-        if committed.contains(event) {
-            return Ok(LifecycleCommitOutcome::CommittedReplay);
-        }
-        let ts = match event {
-            LifecycleTransition::Start(m)
-            | LifecycleTransition::Compact { meta: m, .. }
-            | LifecycleTransition::Retire(m) => m.event_ts_ms,
-            LifecycleTransition::Fork { event_ts_ms, .. } => *event_ts_ms,
-        };
-        let outcome = event.apply_to(&mut self.registry.borrow_mut(), ts)?;
-        if outcome == TransitionOutcome::Applied {
-            committed.push(event.clone());
-            Ok(LifecycleCommitOutcome::Applied)
-        } else {
-            Ok(LifecycleCommitOutcome::Rejected)
-        }
+        self.lifecycle_calls.borrow_mut().push(event.clone());
+        self.lifecycle.answer(event.clone())
     }
 
     fn list_eligible_skills(
         &self,
         _project_root: &str,
     ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
-        if let Some(err) = self.fail_list_skills.borrow().clone() {
-            return Err(err);
-        }
         Ok(self.skills.borrow().clone())
     }
 
@@ -365,37 +326,25 @@ impl StateStorePort for MemoryStore {
         project: &str,
         revision: u64,
     ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
-        if self.registry.borrow().catalog.revision != revision {
-            return Err(ApplicationError::SessionBindingConflict(
-                "bound catalog revision changed".into(),
-            ));
-        }
-        self.list_eligible_skills(project)
+        Ok(self.revisions.answer((project.into(), revision)))
     }
 
     fn publish_catalog_atomic(
         &self,
         req: &CatalogPublishRequest,
     ) -> Result<CatalogPublishOutcome, ApplicationError> {
-        let published = super::apply_catalog_publish(
-            &mut self.registry.borrow_mut(),
-            req,
-            &self.skills,
-            &self.issues,
-        );
-        if matches!(published, CatalogPublishOutcome::Published { .. }) {
-            self.roots.replace(req.roots.clone());
-        }
-        Ok(published)
+        self.publish_calls.borrow_mut().push(req.clone());
+        Ok(self
+            .publications
+            .answer((req.expected_revision, req.catalog.revision)))
     }
 
     fn health_check(&self) -> Result<StoreHealth, ApplicationError> {
-        let issues: usize = self.issues.borrow().values().map(Vec::len).sum();
         Ok(StoreHealth {
             wal_and_fts_ok: *self.wal_and_fts_ok.borrow(),
             catalog_revision: self.registry.borrow().catalog.revision,
             indexed_skills: self.skills.borrow().len(),
-            issue_count: issues,
+            issue_count: 0,
         })
     }
 }

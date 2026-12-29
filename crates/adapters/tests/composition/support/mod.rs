@@ -113,11 +113,21 @@ impl HttpReply {
     }
 }
 
-type HandlerFn = Arc<dyn Fn(usize, &str) -> HttpReply + Send + Sync>;
+type ScriptedReply = Arc<dyn Fn(usize, &str) -> HttpReply + Send + Sync>;
+type HandlerFn = Arc<dyn Fn(usize, &str) -> TestResult<HttpReply> + Send + Sync>;
+
+fn combine<A, B>(primary: TestResult<A>, cleanup: TestResult<B>) -> TestResult<(A, B)> {
+    match (primary, cleanup) {
+        (Ok(a), Ok(b)) => Ok((a, b)),
+        (Err(a), Err(b)) => Err(format!("{a} / {b}").into()),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    }
+}
 
 struct ServerShared {
     count: AtomicUsize,
-    active_workers: AtomicUsize,
+    active_workers: Arc<AtomicUsize>,
+    gates: Vec<Arc<BoundedBarrier>>,
     stop: AtomicBool,
     errors: Mutex<Vec<String>>,
 }
@@ -138,20 +148,28 @@ pub struct LoopbackServer {
 impl LoopbackServer {
     /// Starts an unbounded loopback HTTP server that keeps accepting requests until `finish()`
     /// or `Drop`, capturing every extra request and propagating transport/worker errors (`R17`/`R18`).
-    pub fn start(handler: HandlerFn) -> TestResult<Self> {
+    pub fn start(handler: ScriptedReply) -> TestResult<Self> {
+        Self::synchronized(vec![], Arc::new(move |seq, body| Ok(handler(seq, body))))
+    }
+
+    pub fn synchronized(gates: Vec<Arc<BoundedBarrier>>, handler: HandlerFn) -> TestResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(ServerShared {
             count: AtomicUsize::new(0),
-            active_workers: AtomicUsize::new(0),
+            active_workers: Arc::new(AtomicUsize::new(1)),
+            gates,
             stop: AtomicBool::new(false),
             errors: Mutex::new(Vec::new()),
         });
         let bg = Arc::clone(&shared);
-        let handle = thread::spawn(move || accept_loop(listener, handler, bg));
         let url = format!("http://{addr}");
         let endpoint = SystemOneEndpointConfig::validate_new(&url, "systemone-2026-10", None)?;
+        let handle = thread::Builder::new().spawn(move || {
+            let _slot = WorkerSlot(&bg.active_workers);
+            accept_loop(listener, handler, &bg);
+        })?;
         Ok(Self {
             endpoint,
             shared,
@@ -159,47 +177,104 @@ impl LoopbackServer {
         })
     }
 
+    pub fn workers(&self) -> Arc<AtomicUsize> {
+        self.shared.active_workers.clone()
+    }
+
+    pub fn concurrent<A, B: Send>(
+        &mut self,
+        client: impl FnOnce() -> TestResult<B> + Send,
+        primary: impl FnOnce() -> TestResult<A>,
+    ) -> TestResult<(A, B)> {
+        let shared = &self.shared;
+        let outcome = thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let _cancel = CancelPeers(shared);
+                let _slot = WorkerSlot::enter(&shared.active_workers);
+                client()
+            });
+            let result = {
+                let _cancel = CancelPeers(shared);
+                primary()
+            };
+            let joined = peer
+                .join()
+                .unwrap_or_else(|_| Err("Client panicked".into()));
+            combine(result, joined)
+        });
+        match outcome {
+            Ok(values) => Ok(values),
+            Err(primary) => combine(Err(primary), self.shutdown()).map(|(value, _)| value),
+        }
+    }
+
     pub fn finish(mut self) -> TestResult<usize> {
+        self.shutdown()
+    }
+
+    fn shutdown(&mut self) -> TestResult<usize> {
         self.shared.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            handle.join().map_err(|_| "Loopback server panicked")?;
+        self.shared.cancel();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            self.shared.record_error("Loopback server panicked".into());
         }
         let remaining = self.shared.active_workers.load(Ordering::SeqCst);
         if remaining != 0 {
-            return Err(format!("Loopback server leaked {remaining} worker thread(s)").into());
+            self.shared
+                .record_error(format!("Leaked {remaining} threads"));
         }
-        let errors = self
-            .shared
-            .errors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let errors = self.shared.errors.lock().unwrap_or_else(|e| e.into_inner());
         if !errors.is_empty() {
-            return Err(format!("Loopback server errors: {}", errors.join("; ")).into());
+            return Err(format!("Loopback server errors: {}", errors.join(", ")).into());
         }
         Ok(self.shared.count.load(Ordering::SeqCst))
     }
 }
 
-impl Drop for LoopbackServer {
+struct CancelPeers<'a>(&'a ServerShared);
+
+impl Drop for CancelPeers<'_> {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            drop(handle.join());
+        self.0.cancel();
+    }
+}
+
+impl ServerShared {
+    fn cancel(&self) {
+        for gate in &self.gates {
+            gate.cancel();
         }
     }
 }
 
-fn accept_loop(listener: TcpListener, handler: HandlerFn, shared: Arc<ServerShared>) {
+impl Drop for LoopbackServer {
+    fn drop(&mut self) {
+        if self.handle.is_some()
+            && let Err(error) = self.shutdown()
+        {
+            eprintln!("Loopback teardown during early return failed: {error}");
+        }
+    }
+}
+
+fn accept_loop(listener: TcpListener, handler: HandlerFn, shared: &Arc<ServerShared>) {
     let mut workers = Vec::new();
     let mut seq = 0_usize;
     while !shared.stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let h = Arc::clone(&handler);
-                let s = Arc::clone(&shared);
-                s.active_workers.fetch_add(1, Ordering::SeqCst);
-                workers.push(thread::spawn(move || serve_one(stream, seq, &h, &s)));
+                let s = Arc::clone(shared);
+                match thread::Builder::new().spawn(move || serve_one(stream, seq, &h, &s)) {
+                    Ok(worker) => workers.push(worker),
+                    Err(error) => {
+                        shared.record_error(format!("Worker spawn failed: {error}"));
+                        shared.cancel();
+                        break;
+                    }
+                }
                 seq += 1;
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -268,6 +343,13 @@ fn read_http_body(stream: &mut TcpStream) -> Result<String, String> {
 
 struct WorkerSlot<'a>(&'a AtomicUsize);
 
+impl<'a> WorkerSlot<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
 impl Drop for WorkerSlot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
@@ -275,7 +357,7 @@ impl Drop for WorkerSlot<'_> {
 }
 
 fn serve_one(mut stream: TcpStream, seq: usize, handler: &HandlerFn, shared: &ServerShared) {
-    let _slot = WorkerSlot(&shared.active_workers);
+    let _slot = WorkerSlot::enter(&shared.active_workers);
     let body = match read_http_body(&mut stream) {
         Ok(body) => body,
         Err(err) => {
@@ -284,7 +366,14 @@ fn serve_one(mut stream: TcpStream, seq: usize, handler: &HandlerFn, shared: &Se
         }
     };
     shared.count.fetch_add(1, Ordering::SeqCst);
-    let reply = handler(seq, &body);
+    let reply = match handler(seq, &body) {
+        Ok(reply) => reply,
+        Err(error) => {
+            shared.record_error(format!("worker {seq} synchronization failed: {error}"));
+            shared.cancel();
+            return;
+        }
+    };
     let mut raw = format!(
         "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         reply.status,

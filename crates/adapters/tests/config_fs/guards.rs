@@ -245,3 +245,49 @@ mod images {
         Ok(())
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn repair_refuses_a_replaced_backup_directory_even_with_copied_images() -> TestResult {
+    // Arrange
+    let lib = library()?;
+    let req = crate::repair_request(&lib)?;
+    let path = Path::new(&lib.root.root_path).join(&req.target.target_rel_path);
+    let original = fs::read(&path)?;
+    let folder = lib.home.path().join("data/backups/repair/global/format");
+    let old = folder.with_file_name("previous");
+    fs::rename(&folder, &old)?;
+    fs::create_dir(&folder)?;
+    let payload = format!("{}.bak", req.backup_id);
+    let manifest = format!("{}.meta.json", req.backup_id);
+    fs::copy(old.join(&payload), folder.join(&payload))?;
+    fs::copy(old.join(&manifest), folder.join(&manifest))?;
+    // Act
+    let result = lib.adapter.apply_guarded_replacement(&req);
+    let after = fs::read(path)?;
+    // Assert
+    assert!(matches!(result, Err(ApplicationError::PreImageMismatch(_))));
+    assert_eq!(after, original);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_identity_lookup_failure_refuses_repair_before_replacement() -> TestResult {
+    // Arrange
+    let lib = library()?;
+    let req = crate::repair_request(&lib)?;
+    let path = Path::new(&lib.root.root_path).join(&req.target.target_rel_path);
+    let original = fs::read(&path)?;
+    fs::write(lib.home.path().join("cache"), "not a directory")?;
+    // Act
+    let result = lib.adapter.apply_guarded_replacement(&req);
+    let after = fs::read(path)?;
+    // Assert
+    assert!(matches!(
+        result,
+        Err(ApplicationError::ContainmentDenied { .. })
+    ));
+    assert_eq!(after, original);
+    Ok(())
+}

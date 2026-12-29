@@ -13,9 +13,7 @@ if ! command -v hookah >/dev/null 2>&1; then
   exit 1
 fi
 
-if hookah slop --help 2>&1 | grep -q -- '--max-score'; then
-  hookah slop --max-score 0
-fi
+hookah slop --max-score 0
 
 report="$(mktemp)"
 trap 'rm -f "$report"' EXIT
@@ -27,29 +25,22 @@ import sys
 from pathlib import Path
 
 data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+index = data.get("index")
 partial = data.get("partial")
 findings = data.get("findings", [])
+dimensions = data.get("dimensions", [])
 files = data.get("files", [])
 
 errors = []
+if index != 0:
+    errors.append(f"expected index 0, got {index!r}")
 if partial is not False:
     errors.append(f"expected partial false, got {partial!r}")
 if not isinstance(findings, list) or findings:
     errors.append(f"expected 0 findings in JSON output, got {len(findings)}: {findings[:5]}")
-
-if data.get("v") == 2:
-    summary = data.get("summary", {})
-    total_findings = summary.get("total_findings", data.get("total_findings"))
-    if total_findings != 0:
-        errors.append(f"expected total_findings 0, got {total_findings!r}")
-else:
-    index = data.get("index")
-    dimensions = data.get("dimensions", [])
-    if index != 0:
-        errors.append(f"expected index 0, got {index!r}")
-    degraded = [d.get("dimension") for d in dimensions if d.get("degraded")]
-    if degraded:
-        errors.append(f"degraded dimensions reported: {', '.join(str(x) for x in degraded)}")
+degraded = [d.get("dimension") for d in dimensions if d.get("degraded")]
+if degraded:
+    errors.append(f"degraded dimensions reported: {', '.join(str(x) for x in degraded)}")
 
 if errors:
     for msg in errors:

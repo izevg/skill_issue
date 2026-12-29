@@ -127,7 +127,13 @@ pub fn ensure_disjoint_from_cache(
 }
 
 fn same_existing_dir(a: &Path, b: &Path) -> Result<bool, ApplicationError> {
-    if !a.exists() || !b.exists() {
+    if !a
+        .try_exists()
+        .map_err(|e| ApplicationError::IoError(e.to_string()))?
+        || !b
+            .try_exists()
+            .map_err(|e| ApplicationError::IoError(e.to_string()))?
+    {
         return Ok(false);
     }
     #[cfg(unix)]

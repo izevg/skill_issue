@@ -190,3 +190,82 @@ fn delayed_write_lock_on_snapshot_samples_post_lock_trusted_clock_for_expiry() -
     ));
     Ok(())
 }
+
+#[test]
+fn lifecycle_replays_and_generation_changes_survive_reopen() -> TestResult {
+    use skill_issue_adapters::sqlite_store::SqliteStore;
+    use skill_issue_application::push::{LifecycleDeps, LifecycleEvent, handle_lifecycle_event};
+    // Arrange
+    let (_dir, store, clock) = database()?;
+    let parent = session()?;
+    let child = SessionRef::try_child(
+        parent.key.harness.clone(),
+        parent.scope.clone(),
+        "fresh-child",
+    )?;
+    let event = LifecycleEvent::SessionStart {
+        session: parent.clone(),
+        source_id: "startup".into(),
+        event_ts_ms: 100,
+    };
+    let deps = LifecycleDeps {
+        store: &store,
+        update: None,
+    };
+    // Act
+    let first = handle_lifecycle_event(&deps, event.clone())?;
+    let reopened = SqliteStore::open_with_clock(store.path(), clock.clone())?;
+    let deps = LifecycleDeps {
+        store: &reopened,
+        update: None,
+    };
+    let replay = handle_lifecycle_event(&deps, event)?;
+    let fork = handle_lifecycle_event(
+        &deps,
+        LifecycleEvent::ForkSession {
+            parent: parent.clone(),
+            child: child.clone(),
+            event_ts_ms: 200,
+        },
+    )?;
+    let compact = handle_lifecycle_event(
+        &deps,
+        LifecycleEvent::CompactGeneration {
+            session: parent.clone(),
+            expected_gen: 1,
+            source_id: "compact".into(),
+            event_ts_ms: 300,
+        },
+    )?;
+    let next = SessionRef {
+        generation: 2,
+        ..parent
+    };
+    let current = store
+        .load_session_snapshot(&next, 10_000)?
+        .map(|s| s.session);
+    let isolated = store
+        .load_session_snapshot(&child, 10_000)?
+        .map(|s| s.session);
+    let at = 10_000 + skill_issue_domain::session::SESSION_RETIRE_TTL_MS;
+    clock.set(u64::try_from(at)?);
+    let retired = handle_lifecycle_event(
+        &deps,
+        LifecycleEvent::RetireSession {
+            session: next.clone(),
+            source_id: "retire".into(),
+            event_ts_ms: at,
+        },
+    )?;
+    let tombstones = store.load_registry()?.tombstones;
+    // Assert
+    assert_eq!(first.transition, LifecycleCommitOutcome::Applied);
+    assert_eq!(replay.transition, LifecycleCommitOutcome::CommittedReplay);
+    assert_eq!(fork.transition, LifecycleCommitOutcome::Applied);
+    assert_eq!(compact.transition, LifecycleCommitOutcome::Applied);
+    assert_eq!(current, Some(next.clone()));
+    assert_eq!(isolated, Some(child));
+    assert_eq!(retired.transition, LifecycleCommitOutcome::Applied);
+    assert!(tombstones.contains(&next.key));
+    Ok(())
+}

@@ -5,7 +5,7 @@ use skill_issue_application::{
 };
 use skill_issue_domain::governor::SkipReason;
 
-use super::{apply_skip, pk, rows, sql_error, state, topic, verdict};
+use super::{apply_skip, pk, rows, sql_error, state};
 
 pub(super) fn insert_reservation(
     db: &Connection,
@@ -72,7 +72,6 @@ struct ExpiredOwnerRow {
     generation: u64,
     turn_seq: u64,
     prompt_id: String,
-    event_ts_ms: i64,
     finalized: bool,
     substantive: bool,
     reset_pending: bool,
@@ -81,14 +80,12 @@ struct ExpiredOwnerRow {
 fn expired_owner_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExpiredOwnerRow> {
     let (session_pk, generation, turn_seq, prompt_id) =
         (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
-    let (event_ts_ms, finalized, substantive, reset_pending) =
-        (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
+    let (finalized, substantive, reset_pending) = (row.get(4)?, row.get(5)?, row.get(6)?);
     Ok(ExpiredOwnerRow {
         session_pk,
         generation,
         turn_seq,
         prompt_id,
-        event_ts_ms,
         finalized,
         substantive,
         reset_pending,
@@ -102,7 +99,7 @@ pub(in crate::sqlite_store::session) fn reap_expired_owners(
 ) -> Result<(), ApplicationError> {
     let expired = rows(
         db,
-        "SELECT session_pk, context_generation, turn_seq, prompt_event_id, event_ts_ms,
+        "SELECT session_pk, context_generation, turn_seq, prompt_event_id,
                 finalized, substantive, reset_pending
          FROM turn_reservations
          WHERE scorer_owner IS NOT NULL
@@ -123,7 +120,7 @@ pub(in crate::sqlite_store) fn fence_legacy_owners_v4(
 ) -> Result<(), ApplicationError> {
     let legacy = rows(
         db,
-        "SELECT session_pk, context_generation, turn_seq, prompt_event_id, event_ts_ms,
+        "SELECT session_pk, context_generation, turn_seq, prompt_event_id,
                 finalized, substantive, reset_pending
          FROM turn_reservations
          WHERE scorer_owner IS NOT NULL AND owner_expires_ms IS NULL",
@@ -160,24 +157,6 @@ fn clear_owner(db: &Connection, row: &ExpiredOwnerRow) -> Result<(), Application
     Ok(())
 }
 
-fn fallback_skip(
-    db: &Connection,
-    row: &ExpiredOwnerRow,
-    commit: &SkippedTurnCommit,
-) -> Result<(), ApplicationError> {
-    mark_finalized(db, row)?;
-    topic::update(
-        db,
-        &row.session_pk,
-        topic::Change {
-            invalidate: commit.invalidate_anchor,
-            reset: commit.reset_pending,
-            ..Default::default()
-        },
-    )?;
-    verdict::skipped(db, commit)
-}
-
 fn reap_one(db: &Connection, row: ExpiredOwnerRow, now_ms: i64) -> Result<(), ApplicationError> {
     clear_owner(db, &row)?;
     if row.finalized {
@@ -192,13 +171,17 @@ fn reap_one(db: &Connection, row: ExpiredOwnerRow, now_ms: i64) -> Result<(), Ap
         prompt_id: row.prompt_id.clone(),
         turn_seq: row.turn_seq,
         owner_token: None,
-        event_ts_ms: row.event_ts_ms,
+        // Lease expiry is a new internal event. Only this stored reservation can
+        // authorize it. Host callbacks still have to match the original timestamp.
+        event_ts_ms: now_ms,
         reason: SkipReason::DeadlineExpired,
         invalidate_anchor: row.substantive,
         reset_pending: row.substantive && row.reset_pending,
     };
     if apply_skip(db, &mut reg, &commit, now_ms)? == FenceResult::StaleFence {
-        fallback_skip(db, &row, &commit)?;
+        // The domain sequence fence rejected superseded work. Its reservation
+        // alone can change, never the newer topic, verdict or bindings.
+        return mark_finalized(db, &row);
     }
     Ok(())
 }

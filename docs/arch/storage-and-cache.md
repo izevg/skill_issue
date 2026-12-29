@@ -65,7 +65,7 @@ PRAGMA wal_autocheckpoint = 1000;
 
 ## Relational & FTS5 Schema
 
-**Canonical schema source:** `crates/adapters/src/sqlite_store/schema.sql` (currently `PRAGMA user_version = 3`) and the sequential migrations in `crates/adapters/src/sqlite_store/mod.rs` are the single authoritative definition. The SQL listing below mirrors `schema.sql` verbatim and is verified against both clean database creation and sequential `v1 -> v2 -> v3` migrations in the adapter test suite.
+The canonical schema lives in `crates/adapters/src/sqlite_store/schema.sql` at `PRAGMA user_version = 4`. The migrations in `crates/adapters/src/sqlite_store/migrate.rs` follow `v1 -> v2 -> v3 -> v4`. Adapter tests compare the canonical SQLite catalog from a clean database with the SQL listing below and with independent upgrades from populated v1 and v2 databases. The comparisons require exact agreement on tables, constraints, foreign key actions, virtual tables, indexes including partial-index predicates, and triggers.
 
 Key design rules:
 - **Scoped catalog identity:** Global `~/.agents` and project `.agents` skills with the same `skill_id` coexist safely without colliding on `UNIQUE(skill_id)`. Every skill row is keyed by `(scope_root_id, skill_id)`.

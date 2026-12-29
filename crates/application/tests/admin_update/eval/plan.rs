@@ -13,8 +13,16 @@ struct EvalFixture {
 
 impl EvalFixture {
     fn new(records: usize) -> Result<Self, String> {
+        let store = started_store(make_many_records(records), &root_session("eval-plan")?)?;
+        let scope = skill_issue_domain::governor::OperationScope::OnlineEval {
+            run_id: "eval-1".into(),
+            case_id: "c1".into(),
+        };
+        let endpoint = crate::fixtures::memory_store::routes::FIRST;
+        store.permit(endpoint, scope.clone(), 1, 1, 1_000);
+        store.permit(endpoint, scope, 2, 2, 1_000);
         Ok(Self {
-            store: started_store(make_many_records(records), &root_session("eval-plan")?)?,
+            store,
             cfg: StaticConfig::valid()?,
             cache: MemoryCache::default(),
             scorer: MockScorer::default(),
@@ -103,12 +111,14 @@ fn online_case_runs_after_matching_catalog_revision_preflight() -> Result<(), St
 
     let result = run_online_eval(&f.deps(), &req).map_err(|e| e.to_string())?;
 
+    let cached = f
+        .cache
+        .writes
+        .borrow()
+        .first()
+        .map(|batch| batch.key.catalog_fingerprint.clone());
     assert_eq!(result.total_posts_sent, 1);
     assert_eq!(result.results[0].ranked_skill_ids, ["skill-000"]);
-    let cached = match f.cache.entries.borrow().values().next() {
-        Some(Ok(batch)) => Some(batch.key.catalog_fingerprint.clone()),
-        _ => None,
-    };
     assert_eq!(cached.as_deref(), Some("rev:1"));
     Ok(())
 }

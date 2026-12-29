@@ -1,3 +1,4 @@
+use crate::fixtures::memory_store::routes::{FIRST, bound, search};
 use skill_issue_application::ApplicationError;
 use skill_issue_application::ports::PermitAdmission;
 use skill_issue_application::pull::{SearchDeps, SearchRequest, search_skills};
@@ -30,10 +31,10 @@ fn budget_refusal_returns_invocation_budget_error() -> Result<(), String> {
     let sref = root_session("pull-1")?;
     let store = started_store(vec![make_skill_record("rust-io", "Rust IO")], &sref)?;
     let cfg = StaticConfig::valid()?;
-    store
-        .admit_queue
-        .borrow_mut()
-        .push_back(Ok(PermitAdmission::Denied(SkipReason::Budget)));
+    store.admissions.set(
+        (FIRST.into(), search("op-2"), 1),
+        Ok(PermitAdmission::Denied(SkipReason::Budget)),
+    );
     let (cache, scorer, clock) = (
         MemoryCache::default(),
         MockScorer::default(),
@@ -90,6 +91,7 @@ fn bound_search_rejects_stale_generation() -> Result<(), String> {
     let store = started_store(vec![make_skill_record("rust-io", "Rust IO")], &sref)?;
     let mut stale = sref;
     stale.generation = 99;
+    store.snapshots.set(stale.clone(), None);
     let (cache, scorer, clock) = (
         MemoryCache::default(),
         MockScorer::default(),
@@ -118,6 +120,7 @@ fn bound_search_rejects_stale_generation() -> Result<(), String> {
 fn bound_search_never_mutates_session_delivery_or_ema() -> Result<(), String> {
     let sref = root_session("pull-2")?;
     let store = started_store(vec![make_skill_record("rust-io", "Rust IO")], &sref)?;
+    store.permit(FIRST, bound(&sref, "op-s"), 1, 1, 2_000);
     let (cache, scorer, clock) = (
         MemoryCache::default(),
         MockScorer::default(),
@@ -141,8 +144,8 @@ fn bound_search_never_mutates_session_delivery_or_ema() -> Result<(), String> {
 
     assert_eq!(res.ranker, "systemone");
     assert_eq!(res.results.len(), 1);
-    let session = store.registry.borrow().sessions.get(&sref.key).cloned();
-    assert!(session.is_some_and(|s| s.bindings.is_empty()));
+    assert!(store.scored_commits.borrow().is_empty());
+    assert!(store.stage_calls.borrow().is_empty());
     Ok(())
 }
 
@@ -153,6 +156,7 @@ fn run_single_rust_search(
 ) -> Result<Result<skill_issue_application::pull::SearchResponse, ApplicationError>, String> {
     let sref = root_session(session_id)?;
     let store = started_store(vec![make_skill_record("rust-io", "Rust IO")], &sref)?;
+    store.permit(FIRST, search(op_id), 1, 1, 2_000);
     let (cache, scorer, clock) = (
         MemoryCache::default(),
         MockScorer::default(),
@@ -189,6 +193,8 @@ fn auth_failure_does_not_fall_back_to_lexical() -> Result<(), String> {
 fn partial_batch_search_surfaces_degraded_reason() -> Result<(), String> {
     let sref = root_session("pull-part")?;
     let store = started_store(make_many_records(31), &sref)?;
+    store.permit(FIRST, search("op-part"), 1, 1, 2_000);
+    store.permit(FIRST, search("op-part"), 3, 2, 2_000);
     let (cache, scorer, clock) = (
         MemoryCache::default(),
         MockScorer::default(),

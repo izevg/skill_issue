@@ -44,9 +44,10 @@ fn auth_origin_opening_at_admission_prevents_lexical_fallback() -> Result<(), St
         FixedClock::at(2_000),
     );
     let cfg = StaticConfig::valid()?;
-    store.admit_queue.borrow_mut().push_back(Ok(
-        skill_issue_application::ports::PermitAdmission::AuthOrigin,
-    ));
+    store.admissions.set(
+        (FIRST.into(), bound(&session, "auth-race"), 1),
+        Ok(skill_issue_application::ports::PermitAdmission::AuthOrigin),
+    );
     let deps = SearchDeps {
         store: &store,
         cache: &cache,
@@ -79,6 +80,8 @@ fn choice_pull_ranks_on_the_margin_above_each_group_sentinel() -> Result<(), Str
         FixedClock::at(2_000),
     );
     let cfg = StaticConfig::valid()?;
+    store.permit(FIRST, bound(&session, "sentinel-rank"), 1, 1, 2_000);
+    store.permit(FIRST, bound(&session, "sentinel-rank"), 2, 2, 2_000);
     scorer.set_noul(
         (0..16).collect(),
         ScorerWireOutcome::Unsupported {

@@ -64,6 +64,7 @@ pub(in crate::sqlite_store) fn reserve(
 ) -> Result<PromptReservationOutcome, ApplicationError> {
     let id = pk(&req.session.key);
     reap_expired_owners(db, Some(&id), now_ms)?;
+    super::expire_overdue_loads(db, Some(&req.session), now_ms)?;
     let Some(host_key) = resolve_host_key(req) else {
         return Ok(PromptReservationOutcome::Duplicate);
     };

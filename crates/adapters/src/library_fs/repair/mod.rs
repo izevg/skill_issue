@@ -121,8 +121,8 @@ fn replace_locked(
     if bytes.len() as u64 > SKILL_LIMIT || proposed != req.expected_post {
         return Ok(PatchOutcome::PostImageMismatch);
     }
-    backups::verify(directory, cache_dir, &file.path, req, &hash)?;
-    let recheck = || verify_preimage(root, path, &req.expected_pre);
+    let backup = backups::verify(directory, cache_dir, &file.path, req, &hash)?;
+    let recheck = || verify_before_rename(root, req, &backup, cache_dir);
     let Some(staged) = walk::replace(parent, "SKILL.md", &file, bytes, recheck)? else {
         return Ok(PatchOutcome::PreImageMismatch);
     };
@@ -133,6 +133,17 @@ fn replace_locked(
             sha256: hash,
         },
     )
+}
+
+fn verify_before_rename(
+    root: Node,
+    req: &GuardedReplaceRequest,
+    backup: &backups::Destination,
+    cache_dir: &Path,
+) -> Result<bool, ApplicationError> {
+    let unchanged = verify_preimage(root, &req.target.target_rel_path, &req.expected_pre)?;
+    backup.revalidate(cache_dir)?;
+    Ok(unchanged)
 }
 
 fn verify_preimage(

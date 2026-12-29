@@ -84,7 +84,10 @@ fn anchor(
     config: &CentralConfig,
     target: &SessionRef,
     candidate: ScoredCandidateInput,
-) -> TestResult {
+) -> TestResult<(
+    PromptOwnerOutcome,
+    FenceResult<skill_issue_domain::session::CommittedTurnDecision>,
+)> {
     let initial = prompt(target, "initial", 2);
     store.reserve_and_claim_prompt(&initial)?;
     let claimed = store.claim_prompt_owner(&ClaimPromptOwnerRequest {
@@ -98,9 +101,6 @@ fn anchor(
         reset_pending: true,
         event_ts_ms: 2,
     })?;
-    if claimed != PromptOwnerOutcome::Claimed {
-        return Err(format!("expected claimed prompt owner, got {claimed:?}").into());
-    }
     let endpoint = "endpoint-v1";
     let controls = SemanticControls::from(&config.load_global_config()?);
     let anchor = SemanticAnchor {
@@ -134,10 +134,7 @@ fn anchor(
         invalidate_anchor: false,
         reset_pending: false,
     })?;
-    if !matches!(committed, FenceResult::Accepted(_)) {
-        return Err("expected anchor commit to succeed".into());
-    }
-    Ok(())
+    Ok((claimed, committed))
 }
 
 #[test]
@@ -149,7 +146,8 @@ fn fresh_in_flight_prompt_marks_a_substantive_reset_and_invalidates_the_anchor()
     let settings = CentralConfig::new(directory.path().join("config.toml"));
     let candidate = seed_skill(&store, directory.path())?;
     start(&store, &target)?;
-    anchor(&store, &settings, &target, candidate)?;
+    // Act
+    let (initial_owner, initial_score) = anchor(&store, &settings, &target, candidate)?;
     let active = prompt(&target, "active", 3);
     store.reserve_and_claim_prompt(&active)?;
     let owned = store.claim_prompt_owner(&ClaimPromptOwnerRequest {
@@ -165,7 +163,6 @@ fn fresh_in_flight_prompt_marks_a_substantive_reset_and_invalidates_the_anchor()
     })?;
     let next = prompt(&target, "fresh", 4);
     store.reserve_and_claim_prompt(&next)?;
-    // Act
     let busy = store.claim_prompt_owner(&ClaimPromptOwnerRequest {
         session: target.clone(),
         prompt_id: next.prompt_id,
@@ -181,6 +178,8 @@ fn fresh_in_flight_prompt_marks_a_substantive_reset_and_invalidates_the_anchor()
         .load_session_snapshot(&target, 5)?
         .ok_or("Missing session")?;
     // Assert
+    assert_eq!(initial_owner, PromptOwnerOutcome::Claimed);
+    assert!(matches!(initial_score, FenceResult::Accepted(_)));
     assert_eq!(owned, PromptOwnerOutcome::Claimed);
     assert_eq!(busy, PromptOwnerOutcome::InFlight);
     assert_eq!(live.last_applied_turn_seq, 3);

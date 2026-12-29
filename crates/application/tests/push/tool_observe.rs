@@ -1,15 +1,14 @@
 use skill_issue_application::ApplicationError;
 use skill_issue_application::ports::ArtifactStat;
 use skill_issue_application::push::{
-    HostReceiptEvidence, PushDeps, PushOutcome, ToolInput, ToolObserveDeps, ToolObserveOutcome,
-    ToolObserveRequest, handle_tool_observed, handle_user_prompt,
+    HostReceiptEvidence, ToolInput, ToolObserveDeps, ToolObserveOutcome, ToolObserveRequest,
+    handle_tool_observed,
 };
 use skill_issue_domain::governor::{NativeOrigin, Visibility};
-use skill_issue_domain::session::{BindingStatus, DeliveryChannel, SessionRef, SkillKey};
+use skill_issue_domain::session::{SessionRef, SkillKey, TransitionOutcome};
 
-use crate::fixtures::mock_scorer::{MemoryCache, MockScorer};
-use crate::fixtures::system_fakes::{FixedClock, MemoryFs, StaticConfig};
-use crate::fixtures::{ROOT_ID, make_skill_record, prompt_req, root_session, started_store};
+use crate::fixtures::system_fakes::{FixedClock, MemoryFs};
+use crate::fixtures::{ROOT_ID, make_skill_record, root_session, started_store};
 
 const SKILL_PATH: &str = "/home/dev/.agents/skills/sql-opt/SKILL.md";
 
@@ -62,35 +61,18 @@ fn artifact_read(
 }
 
 #[test]
-fn workspace_sql_read_records_touch_and_prevents_stable_ack() -> Result<(), String> {
+fn workspace_sql_read_records_the_classified_touch() -> Result<(), String> {
+    // Arrange
     let sref = root_session("t1")?;
     let store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &sref)?;
-    let (fs, cache, scorer, clock) = (
-        MemoryFs::default(),
-        MemoryCache::default(),
-        MockScorer::default(),
-        FixedClock::at(1_000),
-    );
-    scorer.set_noul(vec![0], MockScorer::score_single(0, 1_000));
-    let cfg = StaticConfig::valid()?;
-    let push_deps = PushDeps {
-        store: &store,
-        cache: &cache,
-        scorer: &scorer,
-        config: &cfg,
-        clock: &clock,
-    };
+    let (fs, clock) = (MemoryFs::default(), FixedClock::at(2_000));
     let obs_deps = ToolObserveDeps {
         store: &store,
         fs: &fs,
         clock: &clock,
     };
-    let _first = handle_user_prompt(
-        &push_deps,
-        &prompt_req(sref.clone(), "p1", "initial", 1_000),
-    );
-    scorer.set_noul(vec![0], MockScorer::score_single(0, 7_500));
-
+    store.touches.set((sref.clone(), "call-sql".into()), true);
+    // Act
     let touched = handle_tool_observed(
         &obs_deps,
         &ToolObserveRequest {
@@ -108,9 +90,7 @@ fn workspace_sql_read_records_touch_and_prevents_stable_ack() -> Result<(), Stri
             event_ts_ms: 2_000,
         },
     );
-    clock.set(5_000);
-    let after = handle_user_prompt(&push_deps, &prompt_req(sref, "p2", "ok", 5_000));
-
+    // Assert
     assert_eq!(
         touched,
         ToolObserveOutcome::TouchRecorded {
@@ -118,11 +98,15 @@ fn workspace_sql_read_records_touch_and_prevents_stable_ack() -> Result<(), Stri
             weak: 0,
         }
     );
-    assert!(matches!(
-        after,
-        PushOutcome::Recommended(ref rec) if rec.required_ids == vec!["sql-opt"] && rec.optional_ids.is_empty()
-    ));
-    assert_eq!(scorer.total_posts(), 2);
+    assert_eq!(
+        *store.touch_calls.borrow(),
+        [(
+            sref,
+            "call-sql".into(),
+            skill_issue_domain::governor::TouchSet { strong: 4, weak: 0 },
+            2_000
+        )]
+    );
     Ok(())
 }
 
@@ -198,6 +182,11 @@ fn full_cat_with_authenticated_receipt_promotes_native_delivery() -> Result<(), 
     };
     let key = SkillKey::new(ROOT_ID, "sql-opt", "sha256:fp-sql-opt");
 
+    store.native_reads.set(
+        (sref.clone(), key.clone(), 2_000),
+        TransitionOutcome::Applied,
+    );
+    // Act
     let out = handle_tool_observed(
         &deps,
         &artifact_read(
@@ -207,22 +196,15 @@ fn full_cat_with_authenticated_receipt_promotes_native_delivery() -> Result<(), 
         ),
     );
 
+    // Assert
+    let calls = store.native_calls.borrow();
     assert_eq!(out, ToolObserveOutcome::DeliveredUnsolicited);
-    let binding = store
-        .registry
-        .borrow()
-        .sessions
-        .get(&sref.key)
-        .and_then(|s| s.bindings.get(&key.slot_id()))
-        .cloned();
-    assert_eq!(
-        binding.as_ref().map(|b| &b.status),
-        Some(&BindingStatus::Delivered)
-    );
-    assert_eq!(
-        binding.and_then(|b| b.delivered_via),
-        Some(DeliveryChannel::Native)
-    );
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].session, sref);
+    assert_eq!(calls[0].key, key);
+    assert_eq!(calls[0].event_ts_ms, 2_000);
+    assert_eq!(calls[0].receipt_ts_ms, 2_000);
+    assert!(store.terminal_calls.borrow().is_empty());
     Ok(())
 }
 
@@ -290,16 +272,8 @@ fn unavailable_or_stale_key_short_circuits_before_stat_error() -> Result<(), Str
 
     assert_eq!(unavail_out, ToolObserveOutcome::NoOp);
     assert_eq!(stale_out, ToolObserveOutcome::NoOp);
-    assert!(
-        store.registry.borrow().sessions[&sref.key]
-            .bindings
-            .is_empty()
-    );
-    assert!(
-        live_store.registry.borrow().sessions[&live_sref.key]
-            .bindings
-            .is_empty()
-    );
+    assert!(store.native_calls.borrow().is_empty());
+    assert!(live_store.native_calls.borrow().is_empty());
     Ok(())
 }
 
@@ -350,11 +324,7 @@ fn native_promotion_requires_both_live_stat_bytes_and_digest_to_match_catalog() 
 
     assert_eq!(same_len_diff_digest, ToolObserveOutcome::NoOp);
     assert_eq!(diff_len_same_digest, ToolObserveOutcome::NoOp);
-    assert!(
-        store.registry.borrow().sessions[&sref.key]
-            .bindings
-            .is_empty()
-    );
+    assert!(store.native_calls.borrow().is_empty());
     Ok(())
 }
 

@@ -1,5 +1,7 @@
 //! Keyed deterministic `SystemOneScorerPort` and `ScorerCachePort` fakes.
 
+mod vectors;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -83,7 +85,7 @@ impl MockScorer {
 
     fn lookup(&self, key: WireKey) -> ScorerWireOutcome {
         self.routes.borrow().get(&key).cloned().unwrap_or_else(|| {
-            ScorerWireOutcome::Transport(format!("unregistered scorer fixture route {key:?}"))
+            panic!("Missing scorer route {key:?}"); // test-panic: unknown requests must fail the fixture
         })
     }
 }
@@ -109,28 +111,25 @@ impl SystemOneScorerPort for MockScorer {
 
 #[derive(Default)]
 pub struct MemoryCache {
-    pub entries: RefCell<BTreeMap<String, Result<CacheBatch, CacheLookupError>>>,
+    pub entries: RefCell<Vec<CacheBatch>>,
+    pub writes: RefCell<Vec<CacheBatch>>,
+    pub digest_calls: RefCell<Vec<AbstractCacheKey>>,
+    pub topic_calls: RefCell<Vec<(String, String)>>,
     pub get_calls: RefCell<usize>,
     pub put_calls: RefCell<usize>,
 }
 
 impl ScorerCachePort for MemoryCache {
     fn batch_key_digest(&self, key: &AbstractCacheKey) -> String {
-        format!(
-            "v2:{}:{}:{}:{}:{}:{}:{}:{:?}",
-            key.endpoint_key,
-            key.model_pin,
-            key.policy_revision,
-            key.scope_digest,
-            key.catalog_fingerprint,
-            key.mode,
-            key.rendered_state,
-            key.authorized_request_bodies
-        )
+        self.digest_calls.borrow_mut().push(key.clone());
+        vectors::batch(key)
     }
 
     fn hash_topic_token(&self, scope_key: &str, token: &str) -> String {
-        format!("t1:{scope_key}#{token}")
+        self.topic_calls
+            .borrow_mut()
+            .push((scope_key.to_owned(), token.to_owned()));
+        vectors::topic(scope_key, token)
     }
 
     fn get_cached_batch(
@@ -138,14 +137,17 @@ impl ScorerCachePort for MemoryCache {
         key: &AbstractCacheKey,
     ) -> Result<Option<CacheBatch>, CacheLookupError> {
         *self.get_calls.borrow_mut() += 1;
-        let digest = self.batch_key_digest(key);
-        self.entries.borrow().get(&digest).cloned().transpose()
+        Ok(self
+            .entries
+            .borrow()
+            .iter()
+            .find(|batch| batch.key == *key)
+            .cloned())
     }
 
     fn put_cached_batch(&self, batch: &CacheBatch) -> Result<(), CacheLookupError> {
         *self.put_calls.borrow_mut() += 1;
-        let digest = self.batch_key_digest(&batch.key);
-        self.entries.borrow_mut().insert(digest, Ok(batch.clone()));
+        self.writes.borrow_mut().push(batch.clone());
         Ok(())
     }
 }

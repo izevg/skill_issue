@@ -3,36 +3,29 @@ use skill_issue_domain::breaker::CompletionOutcome;
 
 #[test]
 fn inflight_owner_skips_without_overwriting_active_turn() -> Result<(), String> {
-    let h = PushHarness::new("s-inf", 1_000)?;
-    h.store
-        .claim_owner_queue
-        .borrow_mut()
-        .push_back(skill_issue_application::ports::PromptOwnerOutcome::InFlight);
+    let h = PushHarness::new(1_000)?;
+    h.store.allow_turn(&h.sref, "p2", 2, 1_000);
+    h.store.owners.set(
+        (h.sref.clone(), "p2".into()),
+        skill_issue_application::ports::PromptOwnerOutcome::InFlight,
+    );
 
     let out = h.send("p2", "optimize query", 1_000);
 
     assert_eq!(out, PushOutcome::Skipped(SkipReason::InFlight));
-    assert_eq!(
-        h.store.registry.borrow().sessions[&h.sref.key].last_applied_turn_seq,
-        0
-    );
+    assert!(h.store.scored_commits.borrow().is_empty());
+    assert_eq!(h.store.claim_owner_calls.borrow()[0].turn_seq, 2);
     assert_eq!(h.scorer.total_posts(), 0);
     Ok(())
 }
 
 #[test]
 fn partial_batch_preserves_focus_and_does_not_set_anchor() -> Result<(), String> {
-    let h = PushHarness::with_records("s-part", 1_000, make_many_records(31))?;
-    h.store.registry.borrow_mut().record_touch(
-        &h.sref,
-        TouchSet {
-            strong: 0b1000,
-            weak: 0,
-        },
-        900,
-        900,
-    );
-    let original_focus = h.store.registry.borrow().snapshot_focus(&h.sref, 1_000);
+    let h = PushHarness::with_records(1_000, make_many_records(31))?;
+    let mut current = snapshot(&h.sref);
+    current.focus = turns::focus(&h, 0b1000, 900);
+    h.store.reserve("p1", 1, current);
+    h.store.permit(FIRST, prompt(&h.sref, 1), 3, 2, 1_000);
     h.scorer.set_noul(
         (0..31).collect(),
         ScorerWireOutcome::Unsupported {
@@ -62,57 +55,21 @@ fn partial_batch_preserves_focus_and_does_not_set_anchor() -> Result<(), String>
         out,
         PushOutcome::Recommended(ref rec) if rec.partial_batch && rec.mode == "choice"
     ));
-    assert!(h.store.anchors.borrow().get(&h.sref.key).is_none());
-    assert_eq!(
-        h.store.registry.borrow().snapshot_focus(&h.sref, 1_000),
-        original_focus
-    );
-    Ok(())
-}
-
-#[test]
-fn concurrent_touch_during_scoring_is_preserved_at_commit() -> Result<(), String> {
-    let h = PushHarness::new("s-conc", 1_000)?;
-    *h.store.on_reserve_hook.borrow_mut() = Some(TouchSet {
-        strong: 0b1000,
-        weak: 0,
-    });
-    let first = h.seed_scored_first_turn();
-    h.clock.set(5_000);
-
-    let follow_up = h.send("p2", "ok", 5_000);
-
-    assert_eq!(
-        (
-            matches!(first, PushOutcome::Recommended(_)),
-            matches!(follow_up, PushOutcome::Recommended(_)),
-            h.scorer.total_posts(),
-        ),
-        (true, true, 2)
-    );
+    let commit = &h.store.scored_commits.borrow()[0];
+    assert_eq!(commit.new_anchor, None);
+    assert!(!commit.consume_focus);
+    assert_eq!(commit.focus.as_ref().map(|f| f.strong()), Some(0b1000));
     Ok(())
 }
 
 #[test]
 fn audit_does_not_start_choice_phase_that_cannot_fit_cap() -> Result<(), String> {
     use skill_issue_application::ports::PermitAdmission;
-    use skill_issue_domain::governor::{CommittedPermit, OperationScope};
-
-    let mut h = PushHarness::with_records("phase-cap", 1_000, make_many_records(31))?;
-    h.cfg.global.invocation.max_posts_per_turn =
-        skill_issue_domain::governor::PostLimit::AtMost(crate::fixtures::nonzero(2));
-    h.store.admit_queue.borrow_mut().extend([
-        Ok(PermitAdmission::Admitted(CommittedPermit {
-            id: 1,
-            scope: OperationScope::PromptTurn {
-                session_id: h.sref.key.canonical_session_id(),
-                turn_seq: 1,
-            },
-            charged_ms: 1_000,
-            consumed: true,
-        })),
+    let h = PushHarness::with_records(1_000, make_many_records(31))?;
+    h.store.admissions.set(
+        (FIRST.into(), prompt(&h.sref, 1), 3),
         Ok(PermitAdmission::Denied(SkipReason::Budget)),
-    ]);
+    );
     h.scorer.set_noul(
         (0..31).collect(),
         ScorerWireOutcome::Unsupported {
@@ -130,7 +87,7 @@ fn audit_does_not_start_choice_phase_that_cannot_fit_cap() -> Result<(), String>
 
 #[test]
 fn choice_push_uses_each_groups_own_sentinel_margin() -> Result<(), String> {
-    let h = PushHarness::with_records("choice-two-groups", 1_000, make_many_records(16))?;
+    let h = PushHarness::with_records(1_000, make_many_records(16))?;
     h.scorer.set_noul(
         (0..16).collect(),
         ScorerWireOutcome::Unsupported {
@@ -156,8 +113,23 @@ fn choice_push_uses_each_groups_own_sentinel_margin() -> Result<(), String> {
         }),
     );
 
+    h.store.allow_turn(&h.sref, "p-choice", 1, 1_000);
+    h.store.permit(FIRST, prompt(&h.sref, 1), 2, 2, 1_000);
+    h.store.turn_result(
+        &h.sref,
+        "p-choice",
+        1,
+        vec![make_skill_record("skill-015", "Skill 15 description").key],
+        "skill-015",
+    );
     let outcome = h.send("p-choice", "skill description", 1_000);
 
+    let rows = &h.store.scored_commits.borrow()[0].candidates;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].key.skill_id, "skill-000");
+    assert_eq!(rows[0].observation.score_bps, 500);
+    assert_eq!(rows[1].key.skill_id, "skill-015");
+    assert_eq!(rows[1].observation.score_bps, 7300);
     assert!(matches!(
         outcome,
         PushOutcome::Recommended(ref rec)
@@ -170,7 +142,7 @@ fn choice_push_uses_each_groups_own_sentinel_margin() -> Result<(), String> {
 
 #[test]
 fn rate_limited_half_open_probe_finalizes_only_the_embargo() -> Result<(), String> {
-    let h = PushHarness::new("rate-limited-probe", 62_000)?;
+    let h = PushHarness::new(62_000)?;
     let endpoint = h.endpoint()?;
     let breaker = BreakerState {
         mode: BreakerMode::Open,
@@ -183,10 +155,14 @@ fn rate_limited_half_open_probe_finalizes_only_the_embargo() -> Result<(), Strin
     };
     h.store
         .breakers
-        .borrow_mut()
-        .insert(endpoint.canonical_identity().into(), breaker.clone());
-    h.store.claim_probe_queue.borrow_mut().push_back(Some(
-        skill_issue_application::ports::ClaimedProbe {
+        .set(endpoint.canonical_identity().into(), breaker.clone());
+    h.store.completions.set(
+        (FIRST.into(), 2),
+        skill_issue_application::ports::FenceResult::Accepted(BreakerState::closed()),
+    );
+    h.store.probe_replies.set(
+        (FIRST.into(), 62_000),
+        Some(skill_issue_application::ports::ClaimedProbe {
             epoch: 2,
             breaker: BreakerState {
                 mode: BreakerMode::HalfOpen(skill_issue_domain::breaker::ProbeLease {
@@ -198,8 +174,8 @@ fn rate_limited_half_open_probe_finalizes_only_the_embargo() -> Result<(), Strin
                 ..breaker
             },
             owner: "probe-owner".into(),
-        },
-    ));
+        }),
+    );
     h.scorer.set_noul(
         vec![0],
         ScorerWireOutcome::Http429 {

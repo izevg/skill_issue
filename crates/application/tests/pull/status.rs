@@ -65,6 +65,7 @@ fn status_rejects_stale_session_generation() -> Result<(), String> {
     let store = started_store(vec![make_skill_record("sql-opt", "SQL tuning")], &sref)?;
     let mut stale = sref;
     stale.generation = 77;
+    store.snapshots.set(stale.clone(), None);
     let cfg = StaticConfig::valid()?;
     let clock = FixedClock::at(1_000);
     let deps = StatusDeps {

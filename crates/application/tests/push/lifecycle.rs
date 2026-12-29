@@ -1,15 +1,17 @@
 use std::cell::RefCell;
 
 use skill_issue_application::ApplicationError;
+use skill_issue_application::ports::{
+    LifecycleCommitOutcome, LifecycleTransition, SessionEventMeta,
+};
 use skill_issue_application::push::{LifecycleDeps, LifecycleEvent, handle_lifecycle_event};
-use skill_issue_domain::session::{SessionRef, SessionRegistry};
 use skill_issue_domain::update::{Event as UpdateEvent, Target, UpdateState, Version};
 
 use crate::fixtures::memory_store::MemoryStore;
+use crate::fixtures::root_session;
 use crate::fixtures::system_fakes::MockUpdate;
-use crate::fixtures::{child_session, root_session};
 
-fn mock_update_with_notice() -> Result<MockUpdate, String> {
+fn mock_update_with_notice(key: &str) -> Result<MockUpdate, String> {
     let mut state = UpdateState::default();
     let from = Version::parse("0.1.0").map_err(|e| e.to_string())?;
     let to = Version::parse("0.2.0").map_err(|e| e.to_string())?;
@@ -33,223 +35,105 @@ fn mock_update_with_notice() -> Result<MockUpdate, String> {
         smoke_calls: RefCell::new(0),
         install_calls: RefCell::new(Vec::new()),
         claimed_keys: RefCell::new(Vec::new()),
-        notice_queue: RefCell::new(std::collections::VecDeque::from([Ok(Some(notice))])),
+        notices: RefCell::new(std::collections::BTreeMap::from([(
+            key.into(),
+            Ok(Some(notice)),
+        )])),
     })
 }
 
-fn start_ok(deps: &LifecycleDeps<'_>, session: &SessionRef, src: &str) -> Result<(), String> {
-    let out = handle_lifecycle_event(
-        deps,
-        LifecycleEvent::SessionStart {
+struct Start {
+    store: MemoryStore,
+    updater: MockUpdate,
+    key: String,
+    command: LifecycleTransition,
+    request: LifecycleEvent,
+}
+
+impl Start {
+    fn new(outcome: Result<LifecycleCommitOutcome, ApplicationError>) -> Result<Self, String> {
+        let session = root_session("notice")?;
+        let key = format!("{}|7:start-1", session.canonical_bound_scope_key());
+        let updater = mock_update_with_notice(&key)?;
+        let store = MemoryStore::default();
+        let command = LifecycleTransition::Start(SessionEventMeta {
             session: session.clone(),
-            source_id: src.into(),
+            source_id: "start-1".into(),
             event_ts_ms: 100,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    (out.transition == skill_issue_application::ports::LifecycleCommitOutcome::Applied)
-        .then_some(())
-        .ok_or_else(|| format!("start returned {:?}", out.transition))
+        });
+        let request = LifecycleEvent::SessionStart {
+            session,
+            source_id: "start-1".into(),
+            event_ts_ms: 100,
+        };
+        store.lifecycle.set(command.clone(), outcome);
+        Ok(Self {
+            store,
+            updater,
+            key,
+            command,
+            request,
+        })
+    }
+    fn deps(&self) -> LifecycleDeps<'_> {
+        LifecycleDeps {
+            store: &self.store,
+            update: Some(&self.updater),
+        }
+    }
 }
 
 #[test]
-fn committed_start_replay_retries_a_failed_notice_claim() -> Result<(), String> {
-    use skill_issue_application::ports::LifecycleCommitOutcome;
-
-    let store = MemoryStore::default();
-    let updater = mock_update_with_notice()?;
-    let error = ApplicationError::UpdateFailed("notice claim unavailable".into());
-    updater
-        .notice_queue
-        .borrow_mut()
-        .push_front(Err(error.clone()));
-    let deps = LifecycleDeps {
-        store: &store,
-        update: Some(&updater),
-    };
-    let request = LifecycleEvent::SessionStart {
-        session: root_session("notice-replay")?,
-        source_id: "start-1".into(),
-        event_ts_ms: 100,
-    };
-    let first = handle_lifecycle_event(&deps, request.clone()).map_err(|err| err.to_string())?;
-
-    let replay = handle_lifecycle_event(&deps, request).map_err(|err| err.to_string())?;
-
-    assert_eq!(first.transition, LifecycleCommitOutcome::Applied);
-    assert_eq!(first.update_notice_error, Some(error));
+fn committed_start_replay_retries_the_same_notice_key() -> Result<(), String> {
+    // Arrange
+    let h = Start::new(Ok(LifecycleCommitOutcome::CommittedReplay))?;
+    // Act
+    let replay = handle_lifecycle_event(&h.deps(), h.request.clone()).map_err(|e| e.to_string())?;
+    // Assert
+    assert_eq!(*h.store.lifecycle_calls.borrow(), [h.command]);
+    assert_eq!(*h.updater.claimed_keys.borrow(), [h.key]);
     assert_eq!(replay.transition, LifecycleCommitOutcome::CommittedReplay);
     assert_eq!(
         replay.update_notice,
         Some(UpdateEvent::Updated {
             from: "0.1.0".into(),
-            to: "0.2.0".into(),
+            to: "0.2.0".into()
         })
     );
-    assert_eq!(updater.claimed_keys.borrow().len(), 2);
     Ok(())
 }
 
 #[test]
-fn session_start_pops_pending_update_notice_once() -> Result<(), String> {
-    let store = MemoryStore::default();
-    let updater = mock_update_with_notice()?;
-    let deps = LifecycleDeps {
-        store: &store,
-        update: Some(&updater),
-    };
-    let s1 = root_session("life-1")?;
-    let s2 = root_session("life-2")?;
-
-    let first = handle_lifecycle_event(
-        &deps,
-        LifecycleEvent::SessionStart {
-            session: s1,
-            source_id: "src-1".into(),
-            event_ts_ms: 100,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    let second = handle_lifecycle_event(
-        &deps,
-        LifecycleEvent::SessionStart {
-            session: s2,
-            source_id: "src-2".into(),
-            event_ts_ms: 200,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-
-    assert_eq!(
-        first.transition,
-        skill_issue_application::ports::LifecycleCommitOutcome::Applied
-    );
-    assert_eq!(
-        first.update_notice,
-        Some(UpdateEvent::Updated {
-            from: "0.1.0".into(),
-            to: "0.2.0".into()
-        })
-    );
-    assert_eq!(second.update_notice, None);
+fn committed_start_surfaces_claim_failure_and_preserves_the_notice() -> Result<(), String> {
+    // Arrange
+    let h = Start::new(Ok(LifecycleCommitOutcome::Applied))?;
+    let err = ApplicationError::UpdateFailed("claim unavailable".into());
+    h.updater
+        .notices
+        .borrow_mut()
+        .insert(h.key.clone(), Err(err.clone()));
+    // Act
+    let outcome =
+        handle_lifecycle_event(&h.deps(), h.request.clone()).map_err(|e| e.to_string())?;
+    // Assert
+    assert_eq!(*h.store.lifecycle_calls.borrow(), [h.command]);
+    assert_eq!(*h.updater.claimed_keys.borrow(), [h.key]);
+    assert_eq!(outcome.transition, LifecycleCommitOutcome::Applied);
+    assert_eq!(outcome.update_notice_error, Some(err));
+    assert_eq!(outcome.update_notice, None);
     Ok(())
 }
 
 #[test]
 fn failed_session_start_preserves_pending_update_notice() -> Result<(), String> {
-    let store = MemoryStore::default();
-    *store.fail_lifecycle.borrow_mut() = Some(ApplicationError::StoreUnavailable("busy".into()));
-    let updater = mock_update_with_notice()?;
-    let deps = LifecycleDeps {
-        store: &store,
-        update: Some(&updater),
-    };
-    let s1 = root_session("life-fail")?;
-
-    let res = handle_lifecycle_event(
-        &deps,
-        LifecycleEvent::SessionStart {
-            session: s1,
-            source_id: "src-1".into(),
-            event_ts_ms: 100,
-        },
-    );
-
-    assert!(matches!(res, Err(ApplicationError::StoreUnavailable(_))));
-    assert!(updater.state.borrow().pending.is_some());
-    assert!(updater.claimed_keys.borrow().is_empty());
-    Ok(())
-}
-
-#[test]
-fn compact_generation_increments_generation() -> Result<(), String> {
-    let store = MemoryStore::default();
-    let deps = LifecycleDeps {
-        store: &store,
-        update: None,
-    };
-    let s1 = root_session("life-compact")?;
-    start_ok(&deps, &s1, "st")?;
-
-    let out = handle_lifecycle_event(
-        &deps,
-        LifecycleEvent::CompactGeneration {
-            session: s1.clone(),
-            expected_gen: 1,
-            source_id: "cmp-1".into(),
-            event_ts_ms: 200,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-
-    assert_eq!(
-        out.transition,
-        skill_issue_application::ports::LifecycleCommitOutcome::Applied
-    );
-    let generation = store
-        .registry
-        .borrow()
-        .sessions
-        .get(&s1.key)
-        .map(|s| s.session_ref().generation);
-    assert_eq!(generation, Some(2));
-    Ok(())
-}
-
-#[test]
-fn fork_creates_fresh_child_session() -> Result<(), String> {
-    let store = MemoryStore::default();
-    let deps = LifecycleDeps {
-        store: &store,
-        update: None,
-    };
-    let parent = root_session("parent-1")?;
-    let child = child_session("child-1")?;
-    start_ok(&deps, &parent, "st")?;
-
-    let out = handle_lifecycle_event(
-        &deps,
-        LifecycleEvent::ForkSession {
-            parent: parent.clone(),
-            child: child.clone(),
-            event_ts_ms: 200,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-
-    assert_eq!(
-        out.transition,
-        skill_issue_application::ports::LifecycleCommitOutcome::Applied
-    );
-    assert!(store.registry.borrow().sessions.contains_key(&child.key));
-    Ok(())
-}
-
-#[test]
-fn retire_tombstones_session_without_touching_debits() -> Result<(), String> {
-    let store = MemoryStore::default();
-    let deps = LifecycleDeps {
-        store: &store,
-        update: None,
-    };
-    let s1 = root_session("ret-1")?;
-    start_ok(&deps, &s1, "st")?;
-
-    let out = handle_lifecycle_event(
-        &deps,
-        LifecycleEvent::RetireSession {
-            session: s1.clone(),
-            source_id: "bye".into(),
-            event_ts_ms: 100 + skill_issue_domain::session::SESSION_RETIRE_TTL_MS,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-
-    assert_eq!(
-        out.transition,
-        skill_issue_application::ports::LifecycleCommitOutcome::Applied
-    );
-    let reg: SessionRegistry = store.registry.borrow().clone();
-    assert!(reg.tombstones.contains(&s1.key));
+    // Arrange
+    let err = ApplicationError::StoreUnavailable("busy".into());
+    let h = Start::new(Err(err.clone()))?;
+    // Act
+    let res = handle_lifecycle_event(&h.deps(), h.request.clone());
+    // Assert
+    assert_eq!(res, Err(err));
+    assert_eq!(*h.store.lifecycle_calls.borrow(), [h.command]);
+    assert!(h.updater.claimed_keys.borrow().is_empty());
     Ok(())
 }

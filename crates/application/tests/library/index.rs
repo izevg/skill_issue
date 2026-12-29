@@ -7,7 +7,7 @@ use crate::fixtures::{global_root, make_raw_skill, make_raw_skill_at};
 
 #[test]
 fn project_override_retains_the_global_fallback_for_other_projects() -> Result<(), String> {
-    let store = MemoryStore::default();
+    let store = MemoryStore::publisher();
     let fs = MemoryFs::default();
     let project = ScopedSkillRoot {
         scope_root_id: "project:one".into(),
@@ -29,9 +29,8 @@ fn project_override_retains_the_global_fallback_for_other_projects() -> Result<(
     };
 
     let summary = index_library(&deps, &[project, global_root()]).map_err(|err| err.to_string())?;
-    let published: Vec<(String, String)> = store
-        .skills
-        .borrow()
+    let published: Vec<(String, String)> = store.publish_calls.borrow()[0]
+        .records
         .iter()
         .map(|row| (row.key.scope_root_id.clone(), row.rel_path.clone()))
         .collect();
@@ -51,7 +50,7 @@ fn project_override_retains_the_global_fallback_for_other_projects() -> Result<(
 fn index_and_validate_report_the_same_final_same_root_winner() -> Result<(), String> {
     use skill_issue_domain::safety::SkillIssueCode;
 
-    let store = MemoryStore::default();
+    let store = MemoryStore::publisher();
     let fs = MemoryFs::default();
     let body = "---\nname: duplicate\ndescription: valid\n---\nBody\n";
     fs.scanned.borrow_mut().extend([
@@ -70,11 +69,10 @@ fn index_and_validate_report_the_same_final_same_root_winner() -> Result<(), Str
     let validation =
         validate_library(&ValidateDeps { fs: &fs }, &roots).map_err(|err| err.to_string())?;
 
-    let stored: Vec<_> = store
-        .issues
-        .borrow()
-        .values()
-        .flatten()
+    let stored: Vec<_> = store.publish_calls.borrow()[0]
+        .issues_by_root
+        .iter()
+        .flat_map(|(_, issues)| issues)
         .filter(|issue| issue.code == SkillIssueCode::DuplicateKey)
         .map(|issue| issue.message.clone())
         .collect();
@@ -95,7 +93,7 @@ fn index_and_validate_report_the_same_final_same_root_winner() -> Result<(), Str
 
 #[test]
 fn index_library_commits_valid_skills_and_advances_revision() -> Result<(), String> {
-    let store = MemoryStore::default();
+    let store = MemoryStore::publisher();
     let fs = MemoryFs::default();
     fs.scanned.borrow_mut().push(make_raw_skill(
         "rust-core",
@@ -117,7 +115,7 @@ fn index_library_commits_valid_skills_and_advances_revision() -> Result<(), Stri
 
 #[test]
 fn index_resolves_duplicate_skill_ids_deterministically_with_diagnostic() -> Result<(), String> {
-    let store = MemoryStore::default();
+    let store = MemoryStore::publisher();
     let fs = MemoryFs::default();
     let first = make_raw_skill_at(
         "b-dup",
@@ -142,12 +140,13 @@ fn index_resolves_duplicate_skill_ids_deterministically_with_diagnostic() -> Res
 
     assert_eq!(summary.indexed_skills, 1);
     assert!(summary.issue_count >= 1);
-    let has_dup = store.issues.borrow().values().any(|list| {
+    let calls = store.publish_calls.borrow();
+    let has_dup = calls[0].issues_by_root.iter().any(|(_, list)| {
         list.iter()
             .any(|i| i.code == skill_issue_domain::safety::SkillIssueCode::DuplicateKey)
     });
     assert!(has_dup);
-    let winner = store.skills.borrow();
+    let winner = &calls[0].records;
     assert_eq!(winner.len(), 1);
     assert_eq!(winner[0].rel_path, "skills/a-dup/SKILL.md");
     Ok(())

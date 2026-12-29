@@ -7,7 +7,10 @@ use skill_issue_application::ports::{
 };
 use skill_issue_domain::breaker::{BreakerMode, BreakerState, TripOrigin};
 
-use crate::fixtures::memory_store::MemoryStore;
+use crate::fixtures::memory_store::{
+    MemoryStore,
+    routes::{FIRST, SECOND, doctor},
+};
 use crate::fixtures::mock_scorer::MockScorer;
 use crate::fixtures::system_fakes::{FixedClock, StaticConfig};
 use crate::fixtures::{PROJECT_ROOT, SYNTHETIC_SECRET};
@@ -174,6 +177,7 @@ fn doctor_noul_404_sends_strictly_one_post_and_warns_non_strict() -> Result<(), 
         },
     )?;
 
+    h.store.permit(FIRST, doctor("doc-1"), 1, 1, 1_000);
     let report = h.run("doc-1", false, None).map_err(|e| e.to_string())?;
 
     assert_eq!(report.posts_sent, 1);
@@ -195,6 +199,7 @@ fn doctor_choice_unsupported_returns_distinct_reason() -> Result<(), String> {
         },
     )?;
 
+    h.store.permit(FIRST, doctor("doc-choice-404"), 1, 1, 1_000);
     let report = h
         .run("doc-choice-404", false, Some(ProbeMode::Choice))
         .map_err(|e| e.to_string())?;
@@ -221,6 +226,7 @@ fn doctor_strict_fails_on_noul_unsupported() -> Result<(), String> {
         },
     )?;
 
+    h.store.permit(FIRST, doctor("doc-strict"), 1, 1, 1_000);
     let res = h.run("doc-strict", true, None);
 
     assert!(matches!(
@@ -228,42 +234,6 @@ fn doctor_strict_fails_on_noul_unsupported() -> Result<(), String> {
         Err(ApplicationError::ScorerUnavailable { reason, .. }) if reason == "noul_unsupported"
     ));
     assert_eq!(h.scorer.total_posts(), 1);
-    Ok(())
-}
-
-#[test]
-fn doctor_repeated_operation_id_hits_fixed_one_post_ceiling() -> Result<(), String> {
-    use skill_issue_application::ports::PermitAdmission;
-    use skill_issue_domain::governor::SkipReason;
-
-    let h = DoctorHarness::new(ProbeMode::Noul, MockScorer::score_single(0, 5_000))?;
-    h.store.admit_queue.borrow_mut().extend([
-        Ok(PermitAdmission::Admitted(
-            skill_issue_domain::governor::CommittedPermit {
-                id: 1,
-                scope: skill_issue_domain::governor::OperationScope::DoctorProbe {
-                    operation_id: "doc-same".into(),
-                },
-                charged_ms: 1_000,
-                consumed: true,
-            },
-        )),
-        Ok(PermitAdmission::Denied(SkipReason::Budget)),
-    ]);
-    let first = h.run("doc-same", false, None).map_err(|e| e.to_string())?;
-
-    let second = h.run("doc-same", false, None).map_err(|e| e.to_string())?;
-
-    assert_eq!(first.posts_sent, 1);
-    assert_eq!(second.posts_sent, 0);
-    assert_eq!(h.scorer.total_posts(), 1);
-    assert!(matches!(
-        second.probe_status,
-        ProbeStatus::Degraded {
-            reason: "invocation_budget",
-            ..
-        }
-    ));
     Ok(())
 }
 
@@ -286,7 +256,7 @@ fn doctor_unhealthy_store_skips_probe_with_zero_posts() -> Result<(), String> {
 fn doctor_transport_open_breaker_warns_non_strict_fails_strict() -> Result<(), String> {
     let h = DoctorHarness::new(ProbeMode::Noul, MockScorer::score_single(0, 5_000))?;
     let ep = h.cfg.endpoint.clone().map_err(|e| e.to_string())?;
-    h.store.breakers.borrow_mut().insert(
+    h.store.breakers.set(
         ep.canonical_identity().to_string(),
         BreakerState {
             mode: BreakerMode::Open,
@@ -299,6 +269,7 @@ fn doctor_transport_open_breaker_warns_non_strict_fails_strict() -> Result<(), S
         },
     );
 
+    h.store.probe_replies.set((FIRST.into(), 1_000), None);
     let warn = h.run("doc-br-1", false, None).map_err(|e| e.to_string())?;
     let fail = h.run("doc-br-2", true, None);
 
@@ -324,6 +295,7 @@ fn doctor_explicit_choice_probe_sends_single_choice_post() -> Result<(), String>
         MockScorer::choice_single(0, 5_000, 1_000),
     )?;
 
+    h.store.permit(FIRST, doctor("doc-ch"), 1, 1, 1_000);
     let report = h
         .run("doc-ch", true, Some(ProbeMode::Choice))
         .map_err(|e| e.to_string())?;
@@ -360,6 +332,7 @@ fn doctor_429_overflow_surfaces_bounded_code_without_raw_header() -> Result<(), 
         },
     )?;
 
+    h.store.permit(FIRST, doctor("doc-429-ovf"), 1, 1, 1_000);
     let report = h
         .run("doc-429-ovf", false, None)
         .map_err(|e| e.to_string())?;
@@ -383,6 +356,8 @@ fn doctor_429_malformed_retry_after_date_does_not_report_overflow() -> Result<()
         },
     )?;
 
+    h.store
+        .permit(FIRST, doctor("doc-429-bad-date"), 1, 1, 1_000);
     let report = h
         .run("doc-429-bad-date", false, None)
         .map_err(|e| e.to_string())?;

@@ -46,18 +46,15 @@ impl LoadFixture {
 #[test]
 fn concurrent_pending_load_refuses_to_return_skill_bytes() -> Result<(), String> {
     let fixture = LoadFixture::new("pending-conflict")?;
-    fixture
-        .store
-        .stage_queue
-        .borrow_mut()
-        .extend([LoadStageOutcome::Staged, LoadStageOutcome::PendingConflict]);
+    fixture.store.stages.set(
+        (fixture.session.clone(), canonical_record().key, 11),
+        LoadStageOutcome::PendingConflict,
+    );
     let deps = fixture.deps();
-    let first = stage_sql_opt(&deps, &fixture.session, DeliveryChannel::Cli, 10)?;
     let request = load_request(&fixture.session, DeliveryChannel::Cli, 11);
 
     let outcome = stage_skill_load(&deps, &request);
 
-    assert_eq!(first.stage_outcome, Some(LoadStageOutcome::Staged));
     assert_eq!(
         outcome,
         Err(ApplicationError::SessionBindingConflict(
@@ -70,18 +67,15 @@ fn concurrent_pending_load_refuses_to_return_skill_bytes() -> Result<(), String>
 #[test]
 fn bound_load_returns_distinct_duplicate_receipt_outcome() -> Result<(), String> {
     let fixture = LoadFixture::new("stage-replay")?;
-    fixture
-        .store
-        .stage_queue
-        .borrow_mut()
-        .extend([LoadStageOutcome::Staged, LoadStageOutcome::DuplicateReceipt]);
+    fixture.store.stages.set(
+        (fixture.session.clone(), canonical_record().key, 10),
+        LoadStageOutcome::DuplicateReceipt,
+    );
     let deps = fixture.deps();
     let request = load_request(&fixture.session, DeliveryChannel::Mcp, 10);
-    let first = stage_skill_load(&deps, &request).map_err(|err| err.to_string())?;
 
     let replay = stage_skill_load(&deps, &request);
 
-    assert_eq!(first.stage_outcome, Some(LoadStageOutcome::Staged));
     assert_eq!(
         replay,
         Err(ApplicationError::SessionBindingConflict(

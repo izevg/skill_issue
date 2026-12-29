@@ -76,9 +76,12 @@ impl SqliteStore {
             busy_timeout,
             clock,
         };
-        store.write(|db| migrate::run(db, store.now_i64()))?;
+        store.write(|db| {
+            let now_ms = store.now_i64();
+            migrate::run(db, now_ms)?;
+            session::recover(db, now_ms)
+        })?;
         migrate::try_finish_cleanup(&store)?;
-        store.write(|db| session::recover(db, store.now_i64()))?;
         Ok(store)
     }
 

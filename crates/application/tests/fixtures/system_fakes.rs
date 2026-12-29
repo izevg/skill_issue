@@ -1,7 +1,7 @@
 //! Deterministic fakes for `ClockPort`, `ConfigPort`, `LibraryFsPort`, and lock-scoped `UpdatePort`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use skill_issue_application::ApplicationError;
 use skill_issue_application::ports::{
@@ -248,7 +248,7 @@ pub struct MockUpdate {
     pub smoke_calls: RefCell<usize>,
     pub install_calls: RefCell<Vec<UpdateInstallRequest>>,
     pub claimed_keys: RefCell<Vec<String>>,
-    pub notice_queue: RefCell<VecDeque<Result<Option<UpdateEvent>, ApplicationError>>>,
+    pub notices: RefCell<BTreeMap<String, Result<Option<UpdateEvent>, ApplicationError>>>,
 }
 
 struct MockLockedHandle<'a>(&'a MockUpdate);
@@ -328,48 +328,6 @@ impl UpdatePort for MockUpdate {
         claim_key: &str,
     ) -> Result<Option<UpdateEvent>, ApplicationError> {
         self.claimed_keys.borrow_mut().push(claim_key.to_string());
-        self.notice_queue
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or(Ok(None))
+        self.notices.borrow()[claim_key].clone()
     }
-}
-
-pub fn build_snapshot(
-    reg: &skill_issue_domain::session::SessionRegistry,
-    session: &skill_issue_domain::session::SessionRef,
-    now_ms: u64,
-    anchor: Option<skill_issue_application::ports::SemanticAnchor>,
-) -> Option<skill_issue_application::ports::SessionSnapshot> {
-    let state = reg.sessions.get(&session.key)?;
-    if state.session_ref() != session {
-        return None;
-    }
-    let touch_focus = state.touch_focus();
-    let live = !touch_focus.is_expired_at(now_ms);
-    let focus = reg.snapshot_focus(session, now_ms);
-    let bindings = state
-        .bindings
-        .values()
-        .filter(|b| b.generation == session.generation)
-        .map(|b| skill_issue_application::ports::BindingSnapshot {
-            key: b.key.clone(),
-            status: b.status.clone(),
-            delivered_via: b.delivered_via,
-            score: b.score,
-            last_recommended_turn: b.last_recommended_turn,
-            reentry_armed: b.reentry_armed,
-        })
-        .collect();
-    Some(skill_issue_application::ports::SessionSnapshot {
-        session: session.clone(),
-        catalog_revision: reg.catalog.revision,
-        last_applied_turn_seq: state.last_applied_turn_seq,
-        focus,
-        has_material_delta: live && touch_focus.has_material_delta(),
-        weak_touch_mask: if live { touch_focus.pending.weak } else { 0 },
-        reset_pending: false,
-        anchor,
-        bindings,
-    })
 }

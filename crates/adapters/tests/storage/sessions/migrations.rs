@@ -153,6 +153,29 @@ fn genuine_populated_v1_migrates_to_v4_with_exact_canonical_schema_parity() -> T
 }
 
 #[test]
+fn populated_v2_upgrade_matches_the_complete_clean_v4_catalog() -> TestResult {
+    // Arrange
+    let (dir, clean, clock) = database()?;
+    let path = dir.path().join("populated-v2.db");
+    let parent = session()?;
+    let child = SessionRef::try_child(HarnessNamespace::Codex, parent.scope.clone(), "child-1")?;
+    let retired = SessionRef::try_root(HarnessNamespace::Codex, parent.scope.clone(), "retired-1")?;
+    let old = create_v2_db(&path)?;
+    seed_v2_sessions_and_receipts(&old, &parent, &child, &retired, "old-topic")?;
+    drop(old);
+    // Act
+    let upgraded = SqliteStore::open_with_clock(&path, clock)?;
+    let db = Connection::open(upgraded.path())?;
+    let version: u64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let actual = inspect_canonical_schema(&db)?;
+    let expected = inspect_canonical_schema(&Connection::open(clean.path())?)?;
+    // Assert
+    assert_eq!(version, 4);
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
 fn v2_lifecycle_receipts_rekey_so_start_fork_compact_and_retire_replays_stay_valid() -> TestResult {
     // Arrange
     let dir = tempfile::tempdir()?;
