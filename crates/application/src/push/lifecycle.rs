@@ -1,16 +1,16 @@
-//! Session lifecycle use cases: start, compact generation, fork, and retire.
+//! Session lifecycle use cases committing session transitions before claiming update notices.
 
-use skill_issue_domain::session::{EventReceipt, SessionRef, TransitionOutcome};
+use skill_issue_domain::session::{SessionRef, TransitionOutcome};
 use skill_issue_domain::update::Event as UpdateEvent;
 
 use crate::ApplicationError;
-use crate::ports::{StateStorePort, UpdatePort};
+use crate::ports::{LifecycleTransition, SessionEventMeta, StateStorePort, UpdatePort};
 
 /// Injected ports required to process session lifecycle events.
 pub struct LifecycleDeps<'a> {
     /// Durable state store.
     pub store: &'a dyn StateStorePort,
-    /// Optional updater state port used to surface one-time session-start notices.
+    /// Optional updater port used for idempotent one-time session-start notices.
     pub update: Option<&'a dyn UpdatePort>,
 }
 
@@ -62,85 +62,89 @@ pub enum LifecycleEvent {
 pub struct LifecycleOutcome {
     /// Whether the event mutated the session registry.
     pub transition: TransitionOutcome,
-    /// Optional one-time pending self-update notice popped on `SessionStart`.
+    /// Optional one-time pending self-update notice claimed AFTER `SessionStart` commits.
     pub update_notice: Option<UpdateEvent>,
 }
 
-fn pop_pending_update_notice(update_port: Option<&dyn UpdatePort>) -> Option<UpdateEvent> {
+fn claim_notice_best_effort(
+    update_port: Option<&dyn UpdatePort>,
+    claim_key: &str,
+) -> Option<UpdateEvent> {
     let port = update_port?;
-    let mut state = match port.load_update_state() {
-        Ok(s) => s,
-        Err(_err) => return None,
-    };
-    let notice = state.take_pending()?;
-    match port.save_update_state(&state) {
-        Ok(()) => Some(notice),
-        Err(_err) => None,
-    }
+    port.claim_pending_notice(claim_key).unwrap_or_default()
 }
 
-/// Applies one normalized session lifecycle event atomically to the durable store.
+/// Applies one normalized lifecycle event atomically; claims update notice only AFTER commit.
 pub fn handle_lifecycle_event(
     deps: &LifecycleDeps<'_>,
     event: LifecycleEvent,
 ) -> Result<LifecycleOutcome, ApplicationError> {
-    let mut registry = deps.store.load_registry()?;
-    let (transition, update_notice) = match event {
+    let (cmd, claim_key) = match event {
         LifecycleEvent::SessionStart {
             session,
             source_id,
             event_ts_ms,
         } => {
-            let receipt = EventReceipt::Start { source_id };
-            let out = registry.start_session(session, receipt, event_ts_ms)?;
-            let notice = if out == TransitionOutcome::Applied {
-                pop_pending_update_notice(deps.update)
-            } else {
-                None
-            };
-            (out, notice)
+            let key = format!(
+                "{:?}:{:?}:{}",
+                session.key.harness, session.key.host, source_id
+            );
+            (
+                LifecycleTransition::Start(SessionEventMeta {
+                    session,
+                    source_id,
+                    event_ts_ms,
+                }),
+                Some(key),
+            )
         }
         LifecycleEvent::CompactGeneration {
             session,
             expected_gen,
             source_id,
             event_ts_ms,
-        } => {
-            let receipt = EventReceipt::Invalidate {
-                generation: expected_gen,
-                source_id,
-            };
-            let out = registry.compact_generation(&session, expected_gen, receipt, event_ts_ms)?;
-            (out, None)
-        }
+        } => (
+            LifecycleTransition::Compact {
+                meta: SessionEventMeta {
+                    session,
+                    source_id,
+                    event_ts_ms,
+                },
+                expected_gen,
+            },
+            None,
+        ),
         LifecycleEvent::ForkSession {
             parent,
             child,
             event_ts_ms,
-        } => {
-            let receipt = EventReceipt::Fork {
-                generation: parent.generation,
-                child: child.key.clone(),
-            };
-            let out = registry.fork_session(&parent, child, receipt, event_ts_ms);
-            (out, None)
-        }
+        } => (
+            LifecycleTransition::Fork {
+                parent,
+                child,
+                event_ts_ms,
+            },
+            None,
+        ),
         LifecycleEvent::RetireSession {
             session,
             source_id,
             event_ts_ms,
-        } => {
-            let receipt = EventReceipt::Retire {
-                generation: session.generation,
+        } => (
+            LifecycleTransition::Retire(SessionEventMeta {
+                session,
                 source_id,
-            };
-            let out = registry.retire_session(&session, receipt, event_ts_ms);
-            (out, None)
-        }
+                event_ts_ms,
+            }),
+            None,
+        ),
     };
-    if transition == TransitionOutcome::Applied {
-        deps.store.save_registry(&registry)?;
-    }
+    let transition = deps.store.apply_lifecycle(&cmd)?;
+    let update_notice = if transition == TransitionOutcome::Applied {
+        claim_key.and_then(|k| claim_notice_best_effort(deps.update, &k))
+    } else {
+        None
+    };
     Ok(LifecycleOutcome {
         transition,
         update_notice,

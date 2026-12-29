@@ -1,4 +1,4 @@
-//! Opt-in backup-first surgical `SKILL.md` repair (dry-run by default).
+//! Opt-in backup-first surgical `SKILL.md` repair with immutable plan ID and exact image hashes.
 
 use skill_issue_domain::safety::{
     FileImage, GuardedTargetSnapshot, PatchOutcome, PatchPlan, SkillIssueCode, WalkOutcome,
@@ -6,11 +6,14 @@ use skill_issue_domain::safety::{
 };
 
 use crate::ApplicationError;
-use crate::ports::{LibraryFsPort, ReadFileResult, RepairApplyRequest, ScopedSkillRoot};
+use crate::ports::{
+    BackupCreateRequest, GuardedReplaceRequest, LibraryFsPort, ReadFileResult, ScopedSkillRoot,
+    SkillFileTarget,
+};
 
 /// Injected ports required for skill repair planning and opt-in apply.
 pub struct RepairDeps<'a> {
-    /// Library filesystem port with guarded backup-first apply.
+    /// Library filesystem port with separate backup and guarded replace steps.
     pub fs: &'a dyn LibraryFsPort,
 }
 
@@ -34,7 +37,9 @@ pub struct RepairRequest {
     pub rel_path: String,
     /// Directory slug used for fallback `name` proposal.
     pub dir_slug: String,
-    /// Optional expected pre-image SHA-256 required for `--apply`.
+    /// Immutable operator-approved plan ID (MANDATORY on `RepairMode::Apply`).
+    pub plan_id: Option<String>,
+    /// Operator-confirmed pre-image SHA-256 hash (MANDATORY on `RepairMode::Apply`).
     pub expected_sha256: Option<String>,
     /// Dry-run vs opt-in `--apply`.
     pub mode: RepairMode,
@@ -47,17 +52,25 @@ pub enum RepairOutcome {
     NoRepairNeeded,
     /// Dry-run proposal generated without writing any file.
     Planned {
+        /// Deterministic plan identifier derived from pre- and post-image hashes.
+        plan_id: String,
         /// Pre-image SHA-256 digest.
         pre_image_sha256: String,
+        /// Computed SHA-256 digest of the proposed post-image bytes.
+        post_image_sha256: String,
         /// Proposed surgical replacement bytes.
         proposed_content: String,
     },
-    /// Backup persisted outside cache and guarded repair applied.
+    /// Durable backup persisted outside cache and guarded replacement verified.
     Applied {
+        /// Immutable plan ID executed.
+        plan_id: String,
         /// Durable backup ID created before modification.
         backup_id: String,
         /// Pre-image SHA-256 digest.
         pre_image_sha256: String,
+        /// Verified post-image SHA-256 digest of the proposed bytes.
+        post_image_sha256: String,
     },
 }
 
@@ -98,11 +111,50 @@ fn map_patch_outcome(outcome: PatchOutcome, rel_path: &str) -> Result<(), Applic
     }
 }
 
+fn check_apply_pre_image(
+    req: &RepairRequest,
+    read: &ReadFileResult,
+    pre_snap: &GuardedTargetSnapshot,
+) -> Result<String, ApplicationError> {
+    let plan_id = req
+        .plan_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            ApplicationError::InvalidArgs("plan_id is required for repair --apply".into())
+        })?;
+    let expected_sha = req
+        .expected_sha256
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            ApplicationError::PreImageMismatch(
+                "expected_sha256 is required for repair --apply".into(),
+            )
+        })?;
+    if expected_sha != read.sha256 {
+        return Err(ApplicationError::PreImageMismatch(req.rel_path.clone()));
+    }
+    let matches_live = match &pre_snap.image {
+        FileImage::Present { identity, sha256 } => {
+            *identity == read.file_obj_id && *sha256 == read.sha256
+        }
+        FileImage::Absent => false,
+    };
+    if !matches_live {
+        return Err(ApplicationError::PreImageMismatch(
+            "staged read no longer matches live target identity or digest".into(),
+        ));
+    }
+    Ok(plan_id.to_string())
+}
+
 fn apply_verified_repair(
     deps: &RepairDeps<'_>,
     req: &RepairRequest,
     read: ReadFileResult,
     proposed: String,
+    post_sha256: String,
 ) -> Result<RepairOutcome, ApplicationError> {
     let post_report = parse_and_validate_skill_md(&proposed, &req.dir_slug);
     let post_parse_failed = post_report.diagnostics.iter().any(|d| {
@@ -116,48 +168,57 @@ fn apply_verified_repair(
     let (pre_snap, capability) =
         deps.fs
             .probe_target(&req.root.scope_root_id, &req.skill_id, &req.rel_path)?;
-    if let Some(expected) = req.expected_sha256.as_deref()
-        && expected != read.sha256
-    {
-        return Err(ApplicationError::PreImageMismatch(req.rel_path.clone()));
-    }
-    let plan = PatchPlan {
-        expected_parent_dir: pre_snap.parent_dir_identity,
-        expected_pre: pre_snap.image.clone(),
-        expected_post: pre_snap.image.clone(),
-        parse_ok: true,
-    };
-    map_patch_outcome(
-        verify_guarded_replace(&plan, capability, &pre_snap, &pre_snap, &pre_snap),
-        &req.rel_path,
-    )?;
+    let plan_id = check_apply_pre_image(req, &read, &pre_snap)?;
     let expected_post = GuardedTargetSnapshot {
         parent_dir_identity: pre_snap.parent_dir_identity,
         image: match &pre_snap.image {
             FileImage::Present { identity, .. } => FileImage::Present {
                 identity: *identity,
-                sha256: read.sha256.clone(),
+                sha256: post_sha256.clone(),
             },
             FileImage::Absent => FileImage::Absent,
         },
     };
-    let applied = deps.fs.apply_guarded_repair(&RepairApplyRequest {
+    let plan = PatchPlan {
+        expected_parent_dir: pre_snap.parent_dir_identity,
+        expected_pre: pre_snap.image.clone(),
+        expected_post: expected_post.image.clone(),
+        parse_ok: true,
+    };
+    map_patch_outcome(
+        verify_guarded_replace(&plan, capability, &pre_snap, &pre_snap, &expected_post),
+        &req.rel_path,
+    )?;
+    let target = SkillFileTarget {
         scope_root_id: req.root.scope_root_id.clone(),
         skill_id: req.skill_id.clone(),
         target_rel_path: req.rel_path.clone(),
+    };
+    let backup_id = deps.fs.create_durable_backup(&BackupCreateRequest {
+        target: target.clone(),
+        original_content: read.content,
+        pre_image_sha256: read.sha256.clone(),
+        post_image_sha256: post_sha256.clone(),
+        backup_dir_label: "repair".into(),
+    })?;
+    let outcome = deps.fs.apply_guarded_replacement(&GuardedReplaceRequest {
+        plan_id: plan_id.clone(),
+        backup_id: backup_id.clone(),
+        target,
         expected_pre: pre_snap,
         expected_post,
         proposed_content: proposed,
-        backup_dir_label: "repair".into(),
     })?;
-    map_patch_outcome(applied.outcome, &req.rel_path)?;
+    map_patch_outcome(outcome, &req.rel_path)?;
     Ok(RepairOutcome::Applied {
-        backup_id: applied.backup_id,
+        plan_id,
+        backup_id,
         pre_image_sha256: read.sha256,
+        post_image_sha256: post_sha256,
     })
 }
 
-/// Plans or applies a surgical frontmatter repair using backup-first guarded replacement.
+/// Plans or applies a surgical frontmatter repair using separate backup and guarded replace steps.
 pub fn repair_skill(
     deps: &RepairDeps<'_>,
     req: &RepairRequest,
@@ -172,11 +233,15 @@ pub fn repair_skill(
     let Some(proposed) = report.proposed_repair else {
         return Ok(RepairOutcome::NoRepairNeeded);
     };
+    let post_sha256 = deps.fs.sha256_hex(proposed.as_bytes());
+    let computed_plan_id = format!("plan:{}:{}", read.sha256, post_sha256);
     if req.mode == RepairMode::DryRun {
         return Ok(RepairOutcome::Planned {
+            plan_id: computed_plan_id,
             pre_image_sha256: read.sha256,
+            post_image_sha256: post_sha256,
             proposed_content: proposed,
         });
     }
-    apply_verified_repair(deps, req, read, proposed)
+    apply_verified_repair(deps, req, read, proposed, post_sha256)
 }

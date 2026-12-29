@@ -1,17 +1,18 @@
-//! Pure builders for `AbstractCacheKey`, opaque handles, and authorized request bodies.
+//! Pure builders for `AbstractCacheKey`, redacted opaque handles, and canonical wire bodies.
 
 use std::collections::BTreeMap;
 
 use skill_issue_domain::governor::{AbstractCacheKey, ChoiceGroup, OrderedCandidateKey};
 use skill_issue_domain::retrieval::{
     ApprovedContext, JudgeContextInput, JudgeStateError, ShortlistCandidate,
-    normalize_lexical_scores, pack_judge_state,
+    normalize_lexical_scores, pack_judge_state, redact_secrets,
 };
 use skill_issue_domain::session::SessionRef;
 
 use crate::ApplicationError;
 use crate::ports::{
-    ConfigPort, GlobalConfig, IndexedSkillRecord, ScoredCandidateItem, StateStorePort,
+    ConfigPort, EndpointPrivacyPolicy, GlobalConfig, IndexedSkillRecord, ScoredCandidateItem,
+    StateStorePort,
 };
 
 /// Cache schema version stored in `AbstractCacheKey`.
@@ -39,20 +40,18 @@ pub struct KeyBuildParams<'a> {
     pub mode: &'a str,
     /// Exact rendered judge state bytes.
     pub rendered_state: &'a str,
-    /// Ordered opaque-handle candidates.
+    /// Ordered redacted opaque-handle candidates.
     pub candidates: &'a [ScoredCandidateItem],
 }
 
 /// Computes the isolated scope digest for a verified bound session/generation.
 pub fn scope_digest_for_bound(session: &SessionRef) -> String {
-    let host_label = format!("{:?}", session.key.host);
-    let harness_label = format!("{:?}", session.key.harness);
     format!(
-        "bound:{}:{}:{}:{}:{}",
+        "bound:{}:{}:{:?}:{:?}:{}",
         session.scope.project_root,
         session.scope.worktree_id,
-        harness_label,
-        host_label,
+        session.key.harness,
+        session.key.host,
         session.generation
     )
 }
@@ -62,51 +61,144 @@ pub fn scope_digest_unbound() -> &'static str {
     "unbound"
 }
 
-/// Assigns opaque `s<handle>` identifiers to ordered candidate records.
-pub fn build_scored_candidates(records: &[IndexedSkillRecord]) -> Vec<ScoredCandidateItem> {
-    records
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Encodes one `noul` chunk request into exact deterministic wire JSON bytes.
+pub fn encode_noul_wire_body(
+    model_pin: &str,
+    rendered_state: &str,
+    chunk: &[ScoredCandidateItem],
+) -> String {
+    let entries: Vec<String> = chunk
         .iter()
-        .enumerate()
-        .map(|(idx, rec)| ScoredCandidateItem {
+        .map(|cand| {
+            let prompt = format!(
+                "Does fulfilling CURRENT REQUEST require loading skill `{}`? Scope: {}. Return false for casual conversation, brief acknowledgments, or tasks outside this scope.",
+                cand.name, cand.description
+            );
+            format!(
+                "{}:{{\"type\":\"noul\",\"instructions\":{}}}",
+                json_escape(&format!("s{}", cand.handle)),
+                json_escape(&prompt)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"model\":{},\"state\":{},\"questions\":{{{}}}}}",
+        json_escape(model_pin),
+        json_escape(rendered_state),
+        entries.join(",")
+    )
+}
+
+/// Encodes one `choice` + `__none__` group into exact deterministic wire JSON bytes.
+pub fn encode_choice_wire_body(
+    model_pin: &str,
+    rendered_state: &str,
+    group: &[ScoredCandidateItem],
+) -> String {
+    let mut entries: Vec<String> = group
+        .iter()
+        .map(|cand| {
+            let text = if cand.description.is_empty() {
+                cand.name.clone()
+            } else {
+                format!("{}. {}", cand.name, cand.description)
+            };
+            format!(
+                "{}:{}",
+                json_escape(&format!("s{}", cand.handle)),
+                json_escape(&text)
+            )
+        })
+        .collect();
+    entries.push(
+        "\"__none__\":\"No skill is required: casual conversation, brief acknowledgment, or general task.\""
+            .to_string(),
+    );
+    format!(
+        "{{\"model\":{},\"state\":{},\"questions\":{{\"skills\":{{\"type\":\"choice\",\"instructions\":\"Select the skill required to fulfill CURRENT REQUEST, or __none__ if no skill applies.\",\"criteria\":{{{}}}}}}}}}",
+        json_escape(model_pin),
+        json_escape(rendered_state),
+        entries.join(",")
+    )
+}
+
+/// Redacts catalog metadata under policy and drops candidates whose name or description empties.
+pub fn redact_and_build_candidates(
+    records: &[IndexedSkillRecord],
+    privacy: &EndpointPrivacyPolicy,
+) -> Result<Vec<ScoredCandidateItem>, ApplicationError> {
+    if !privacy.allow_catalog_metadata {
+        return Err(ApplicationError::PrivacyPolicyBlocked(
+            "catalog metadata denied by endpoint privacy policy".into(),
+        ));
+    }
+    let extra_refs: Vec<&str> = privacy.extra_secrets.iter().map(String::as_str).collect();
+    let mut out = Vec::with_capacity(records.len());
+    for (idx, rec) in records.iter().enumerate() {
+        let name = redact_secrets(&rec.name, &extra_refs).trim().to_string();
+        let description = redact_secrets(&rec.description, &extra_refs)
+            .trim()
+            .chars()
+            .take(600)
+            .collect::<String>();
+        if name.is_empty() || description.is_empty() {
+            continue;
+        }
+        out.push(ScoredCandidateItem {
             handle: u32::try_from(idx).unwrap_or(u32::MAX),
             scope_root_id: rec.key.scope_root_id.clone(),
             skill_id: rec.key.skill_id.clone(),
-            name: rec.name.clone(),
-            description: rec.description.clone(),
+            name,
+            description,
             fingerprint: rec.key.version_hash.clone(),
-        })
-        .collect()
+        });
+    }
+    Ok(out)
 }
 
-fn format_candidate_prompt(cand: &ScoredCandidateItem) -> String {
-    format!("s{}:{}|{}", cand.handle, cand.name, cand.description)
-}
-
-/// Builds deterministic chunk body descriptors for `noul` mode (64 items/chunk).
-pub fn noul_request_bodies(candidates: &[ScoredCandidateItem]) -> Vec<String> {
+/// Returns exact wire JSON bodies for `noul` chunks (64 items/chunk).
+pub fn noul_wire_bodies(
+    model_pin: &str,
+    rendered_state: &str,
+    candidates: &[ScoredCandidateItem],
+) -> Vec<String> {
     candidates
         .chunks(NOUL_CHUNK_SIZE)
-        .enumerate()
-        .map(|(idx, chunk)| {
-            let items: Vec<String> = chunk.iter().map(format_candidate_prompt).collect();
-            format!("noul:{idx}:{}", items.join(";"))
-        })
+        .map(|chunk| encode_noul_wire_body(model_pin, rendered_state, chunk))
         .collect()
 }
 
-/// Builds deterministic group body descriptors for `choice` + `__none__` mode (15 items/group).
-pub fn choice_request_bodies(candidates: &[ScoredCandidateItem]) -> Vec<String> {
+/// Returns exact wire JSON bodies for `choice` + `__none__` groups (15 items/group).
+pub fn choice_wire_bodies(
+    model_pin: &str,
+    rendered_state: &str,
+    candidates: &[ScoredCandidateItem],
+) -> Vec<String> {
     candidates
         .chunks(CHOICE_GROUP_SIZE)
-        .enumerate()
-        .map(|(idx, group)| {
-            let items: Vec<String> = group.iter().map(format_candidate_prompt).collect();
-            format!("choice:{idx}:{};__none__", items.join(";"))
-        })
+        .map(|group| encode_choice_wire_body(model_pin, rendered_state, group))
         .collect()
 }
 
-/// Builds explicit choice group handle boundaries aligned with `choice_request_bodies`.
+/// Builds explicit choice group handle boundaries aligned with `choice_wire_bodies`.
 pub fn build_choice_groups(candidates: &[ScoredCandidateItem]) -> Vec<ChoiceGroup> {
     candidates
         .chunks(CHOICE_GROUP_SIZE)
@@ -118,8 +210,8 @@ pub fn build_choice_groups(candidates: &[ScoredCandidateItem]) -> Vec<ChoiceGrou
         .collect()
 }
 
-/// Constructs an `AbstractCacheKey` for either `"noul"` or `"choice"` mode.
-pub fn build_noul_key(params: &KeyBuildParams<'_>) -> AbstractCacheKey {
+/// Constructs an `AbstractCacheKey` embedding exact canonical wire JSON bodies.
+pub fn build_mode_key(params: &KeyBuildParams<'_>) -> AbstractCacheKey {
     let is_choice = params.mode == "choice";
     let ordered_candidates = params
         .candidates
@@ -129,13 +221,13 @@ pub fn build_noul_key(params: &KeyBuildParams<'_>) -> AbstractCacheKey {
             scope_root_id: c.scope_root_id.clone(),
             skill_id: c.skill_id.clone(),
             fingerprint: c.fingerprint.clone(),
-            approved_prompt: format_candidate_prompt(c),
+            approved_prompt: format!("s{}:{}|{}", c.handle, c.name, c.description),
         })
         .collect();
     let authorized_request_bodies = if is_choice {
-        choice_request_bodies(params.candidates)
+        choice_wire_bodies(params.model_pin, params.rendered_state, params.candidates)
     } else {
-        noul_request_bodies(params.candidates)
+        noul_wire_bodies(params.model_pin, params.rendered_state, params.candidates)
     };
     let choice_groups = if is_choice {
         build_choice_groups(params.candidates)
@@ -205,23 +297,37 @@ pub fn score_lexical_candidates(
     Ok(normalize_lexical_scores(query, &pairs, false)?)
 }
 
-/// Redacts and packs policy-approved context fields into a bounded judge state string.
+/// Redacts and packs policy-approved context fields strictly honoring per-section allow flags.
 pub fn pack_approved_state(
     query: &str,
     project_instructions: Option<&str>,
     dialogue_turns: &[&str],
-    read_signals: (bool, u64),
-    extra_secrets: &[String],
+    read_mask: u64,
+    privacy: &EndpointPrivacyPolicy,
     max_chars: usize,
 ) -> Result<String, JudgeStateError> {
-    let extra_refs: Vec<&str> = extra_secrets.iter().map(String::as_str).collect();
+    let extra_refs: Vec<&str> = privacy.extra_secrets.iter().map(String::as_str).collect();
+    let req_field = privacy.allow_current_request.then_some(query);
+    let instr_field = privacy
+        .allow_project_instructions
+        .then_some(project_instructions)
+        .flatten();
+    let turns: &[&str] = if privacy.allow_dialogue_history {
+        dialogue_turns
+    } else {
+        &[]
+    };
     pack_judge_state(&JudgeContextInput {
         approved: ApprovedContext {
-            current_request: Some(query),
-            project_instructions,
-            dialogue_turns,
-            read_domain_mask: read_signals.1,
-            allow_read_signals: read_signals.0,
+            current_request: req_field,
+            project_instructions: instr_field,
+            dialogue_turns: turns,
+            read_domain_mask: if privacy.allow_read_signals {
+                read_mask
+            } else {
+                0
+            },
+            allow_read_signals: privacy.allow_read_signals,
             extra_secrets: &extra_refs,
         },
         state_max_chars: max_chars,

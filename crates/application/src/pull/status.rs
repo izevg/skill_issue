@@ -5,7 +5,8 @@ use skill_issue_domain::governor::InvocationConfig;
 use skill_issue_domain::session::{BindingStatus, DeliveryChannel, SessionRef};
 
 use crate::ApplicationError;
-use crate::ports::{ConfigPort, IndexedSkillRecord, StateStorePort};
+use crate::ports::{ClockPort, ConfigPort, IndexedSkillRecord, StateStorePort};
+use crate::scoring::load_scoped_config;
 
 /// Injected ports for status and catalog inspection.
 pub struct StatusDeps<'a> {
@@ -13,6 +14,8 @@ pub struct StatusDeps<'a> {
     pub store: &'a dyn StateStorePort,
     /// Centralized config provider.
     pub config: &'a dyn ConfigPort,
+    /// Clock source.
+    pub clock: &'a dyn ClockPort,
 }
 
 /// Request for `get_skill_status`.
@@ -24,7 +27,7 @@ pub struct SkillStatusRequest {
     pub session: Option<SessionRef>,
 }
 
-/// Compact summary of one active binding inside a bound session.
+/// Compact summary of one active binding inside a verified current generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindingStatusEntry {
     /// Scope root ID.
@@ -56,7 +59,7 @@ pub struct SkillStatusOutput {
     pub trip_origin: Option<TripOrigin>,
     /// Active HTTP 429 embargo timestamp in milliseconds.
     pub retry_until_ms: i64,
-    /// Active bindings (empty and omitted when unbound).
+    /// Active bindings for the verified current generation (empty when unbound).
     pub bindings: Vec<BindingStatusEntry>,
 }
 
@@ -75,43 +78,41 @@ fn binding_label(status: &BindingStatus) -> &'static str {
 fn load_binding_entries(
     store: &dyn StateStorePort,
     session: Option<&SessionRef>,
+    now_ms: u64,
 ) -> Result<Vec<BindingStatusEntry>, ApplicationError> {
     let Some(sref) = session else {
         return Ok(Vec::new());
     };
-    let registry = store.load_registry()?;
-    Ok(registry
-        .sessions
-        .get(&sref.key)
-        .map_or_else(Vec::new, |state| {
-            state
-                .bindings
-                .values()
-                .map(|b| BindingStatusEntry {
-                    scope_root_id: b.key.scope_root_id.clone(),
-                    skill_id: b.key.skill_id.clone(),
-                    state: binding_label(&b.status),
-                    delivered_via: b.delivered_via,
-                })
-                .collect()
-        }))
+    let snapshot = store.load_session_snapshot(sref, now_ms)?.ok_or_else(|| {
+        ApplicationError::SessionBindingConflict("session scope or generation mismatch".into())
+    })?;
+    Ok(snapshot
+        .bindings
+        .into_iter()
+        .map(|b| BindingStatusEntry {
+            scope_root_id: b.key.scope_root_id,
+            skill_id: b.key.skill_id,
+            state: binding_label(&b.status),
+            delivered_via: b.delivered_via,
+        })
+        .collect())
 }
 
-/// Inspects store health, effective invocation limits, breaker state, and bound session bindings.
+/// Inspects store health, effective limits, breaker state, and verified current-generation bindings.
 pub fn get_skill_status(
     deps: &StatusDeps<'_>,
     req: &SkillStatusRequest,
 ) -> Result<SkillStatusOutput, ApplicationError> {
-    let cfg = crate::scoring::load_scoped_config(deps.config, &req.project_root)?;
+    let cfg = load_scoped_config(deps.config, &req.project_root)?;
     let health = deps.store.health_check()?;
     let endpoint = deps.config.load_endpoint_config()?;
-    let breaker = deps.store.load_breaker(&endpoint.canonical_identity())?;
+    let breaker = deps.store.load_breaker(endpoint.canonical_identity())?;
     let breaker_state = match breaker.mode {
         BreakerMode::Closed => "closed",
         BreakerMode::Open => "open",
         BreakerMode::HalfOpen(_) => "half_open",
     };
-    let bindings = load_binding_entries(deps.store, req.session.as_ref())?;
+    let bindings = load_binding_entries(deps.store, req.session.as_ref(), deps.clock.now_ms())?;
     Ok(SkillStatusOutput {
         store_healthy: health.wal_and_fts_ok,
         catalog_revision: health.catalog_revision,

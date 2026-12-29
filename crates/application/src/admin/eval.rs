@@ -1,4 +1,4 @@
-//! Parity and online evaluation DTOs and budget-gated single-turn runner.
+//! Parity and online evaluation DTOs, run-level preflight, and budget-gated runner.
 
 use skill_issue_domain::governor::{OperationScope, PostLimit, SkipReason, worst_case_posts};
 use skill_issue_domain::retrieval::baseline_keyword_rank;
@@ -6,8 +6,8 @@ use skill_issue_domain::retrieval::baseline_keyword_rank;
 use crate::ApplicationError;
 use crate::ports::IndexedSkillRecord;
 use crate::scoring::{
-    BatchRequest, BatchRunError, ScoringDeps, build_scored_candidates, load_scoped_config,
-    pack_approved_state, record_to_shortlist, run_scored_batch, scope_digest_unbound,
+    BatchRequest, BatchRunError, ScoringDeps, load_scoped_config, pack_approved_state,
+    record_to_shortlist, redact_and_build_candidates, run_scored_batch, scope_digest_unbound,
 };
 
 pub use crate::scoring::ScorerRuntimeDeps as EvalDeps;
@@ -38,6 +38,17 @@ pub struct ParityCaseRequest {
     pub expected_skill_ids: Vec<String>,
 }
 
+/// Locked run-level online evaluation request checked before case 0 runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlineEvalRequest {
+    /// Run identifier.
+    pub run_id: String,
+    /// Canonical project root for tightening-only cap resolution.
+    pub project_root: String,
+    /// Locked ordered evaluation cases.
+    pub cases: Vec<ParityCaseRequest>,
+}
+
 /// Result produced for a single parity case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParityCaseResult {
@@ -62,6 +73,8 @@ pub struct ParityComparisonSummary {
     pub total_posts_sent: u32,
     /// Count of cases where budget refused admission.
     pub budget_refusals: usize,
+    /// Per-case evaluation results.
+    pub results: Vec<ParityCaseResult>,
 }
 
 /// Preflight check ensuring `max_posts_per_session` covers a locked online eval run.
@@ -123,12 +136,37 @@ fn map_eval_err(err: BatchRunError) -> ApplicationError {
                 detail,
             }
         }
+        BatchRunError::StaleFence => ApplicationError::ScorerUnavailable {
+            reason: "stale_fence".into(),
+            detail: "breaker fence invalidated during eval".into(),
+        },
         BatchRunError::Skipped(reason) => ApplicationError::ScorerUnavailable {
             reason: format!("{reason:?}"),
             detail: "online eval skipped by governor".into(),
         },
         BatchRunError::StoreError(e) => e,
     }
+}
+
+fn check_online_eval_enabled(
+    deps: &EvalDeps<'_>,
+    req: &ParityCaseRequest,
+) -> Result<
+    (
+        crate::ports::GlobalConfig,
+        crate::ports::SystemOneEndpointConfig,
+    ),
+    ApplicationError,
+> {
+    let cfg = load_scoped_config(deps.config, &req.project_root)?;
+    if !cfg.scorer_enabled {
+        return Err(ApplicationError::ScorerUnavailable {
+            reason: "scorer_disabled".into(),
+            detail: "online eval requires scorer_enabled = true".into(),
+        });
+    }
+    let endpoint = deps.config.load_endpoint_config()?;
+    Ok((cfg, endpoint))
 }
 
 /// Evaluates one parity case through either offline `BaselineE1` or budget-gated `FullE5`.
@@ -140,28 +178,21 @@ pub fn run_parity_case(
     if req.arm == EvalArmMode::BaselineE1 {
         return Ok(run_baseline_case(req, &eligible));
     }
-    let endpoint = deps.config.load_endpoint_config()?;
-    let cfg = load_scoped_config(deps.config, &req.project_root)?;
+    let (cfg, endpoint) = check_online_eval_enabled(deps, req)?;
     let privacy = deps
         .config
-        .load_endpoint_privacy(&endpoint.canonical_identity())?;
-    let state = pack_approved_state(
-        &req.query,
-        None,
-        &[],
-        (false, 0),
-        &privacy.extra_secrets,
-        cfg.state_max_chars,
-    )
-    .map_err(|_| ApplicationError::PrivacyPolicyBlocked("privacy_policy_blocked".into()))?;
-    let candidates = build_scored_candidates(&eligible);
+        .load_endpoint_privacy(endpoint.canonical_identity())?;
+    let candidates = redact_and_build_candidates(&eligible, &privacy)?;
+    let state = pack_approved_state(&req.query, None, &[], 0, &privacy, cfg.state_max_chars)
+        .map_err(|_| ApplicationError::PrivacyPolicyBlocked("privacy_policy_blocked".into()))?;
     let sdeps = ScoringDeps {
         store: deps.store,
         cache: deps.cache,
         scorer: deps.scorer,
+        config: deps.config,
         clock: deps.clock,
     };
-    let catalog_fp = format!("rev:{}", deps.store.load_registry()?.catalog.revision);
+    let catalog_fp = format!("rev:{}", deps.store.health_check()?.catalog_revision);
     let out = run_scored_batch(
         &sdeps,
         &BatchRequest {
@@ -197,5 +228,71 @@ pub fn run_parity_case(
         arm: EvalArmMode::FullE5,
         ranked_skill_ids: ranked.into_iter().map(|(_, id)| id).collect(),
         posts_sent: out.posts_sent,
+    })
+}
+
+fn preflight_online_eval(
+    deps: &EvalDeps<'_>,
+    req: &OnlineEvalRequest,
+) -> Result<(), ApplicationError> {
+    let cfg = load_scoped_config(deps.config, &req.project_root)?;
+    let online_count = req
+        .cases
+        .iter()
+        .filter(|c| c.arm == EvalArmMode::FullE5)
+        .count();
+    if online_count == 0 {
+        return Ok(());
+    }
+    if !cfg.scorer_enabled {
+        return Err(ApplicationError::ScorerUnavailable {
+            reason: "scorer_disabled".into(),
+            detail: "online eval blocked because scorer_enabled = false".into(),
+        });
+    }
+    let max_cands = deps
+        .store
+        .list_eligible_skills(&req.project_root)?
+        .len()
+        .min(cfg.shortlist_max);
+    let _required = check_eval_budget_preflight(
+        cfg.invocation.max_posts_per_session,
+        online_count,
+        max_cands,
+    )?;
+    Ok(())
+}
+
+/// Run-level entry point checking `scorer_enabled` and aggregate run cap BEFORE case 0 executes.
+pub fn run_online_eval(
+    deps: &EvalDeps<'_>,
+    req: &OnlineEvalRequest,
+) -> Result<ParityComparisonSummary, ApplicationError> {
+    preflight_online_eval(deps, req)?;
+    let mut results = Vec::with_capacity(req.cases.len());
+    let mut total_posts_sent = 0_u32;
+    for case in &req.cases {
+        match run_parity_case(deps, case) {
+            Ok(res) => {
+                total_posts_sent = total_posts_sent.saturating_add(res.posts_sent);
+                results.push(res);
+            }
+            Err(ApplicationError::ScorerUnavailable { ref reason, .. })
+                if reason == "invocation_budget" =>
+            {
+                return Err(ApplicationError::ScorerUnavailable {
+                    reason: "invocation_budget".into(),
+                    detail: format!("online eval aborted at case {}", case.case_id),
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(ParityComparisonSummary {
+        run_id: req.run_id.clone(),
+        total_cases: results.len(),
+        total_posts_sent,
+        budget_refusals: 0,
+        results,
     })
 }

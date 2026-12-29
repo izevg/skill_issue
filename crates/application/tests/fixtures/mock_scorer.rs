@@ -1,25 +1,58 @@
-//! Deterministic in-memory `SystemOneScorerPort` fake recording calls and payloads.
+//! Keyed deterministic `SystemOneScorerPort` fake (fails explicitly on unkeyed calls).
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 
 use skill_issue_application::ports::{
-    ChoiceGroupRequest, DoctorProbeRequest, NoulChunkRequest, ProbeMode, ScorerChunkResult,
-    ScorerWireOutcome, SystemOneScorerPort,
+    CacheLookupError, ChoiceGroupRequest, DoctorProbeRequest, NoulChunkRequest, ProbeMode,
+    ScorerCachePort, ScorerChunkResult, ScorerWireOutcome, SystemOneScorerPort,
 };
-use skill_issue_domain::governor::CachedObservation;
+use skill_issue_domain::governor::{AbstractCacheKey, CacheBatch, CachedObservation};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WireKey {
+    Noul(Vec<u32>),
+    Choice(u32, Vec<u32>),
+    Probe(u8),
+}
+
+impl WireKey {
+    pub fn probe(mode: ProbeMode) -> Self {
+        match mode {
+            ProbeMode::Noul => Self::Probe(0),
+            ProbeMode::Choice => Self::Probe(1),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct MockScorer {
-    pub noul_queue: RefCell<VecDeque<ScorerWireOutcome>>,
-    pub choice_queue: RefCell<VecDeque<ScorerWireOutcome>>,
-    pub probe_queue: RefCell<VecDeque<ScorerWireOutcome>>,
+    pub routes: RefCell<BTreeMap<WireKey, ScorerWireOutcome>>,
     pub noul_calls: RefCell<Vec<NoulChunkRequest>>,
     pub choice_calls: RefCell<Vec<ChoiceGroupRequest>>,
     pub probe_calls: RefCell<Vec<DoctorProbeRequest>>,
+    pub unexpected_keys: RefCell<Vec<WireKey>>,
 }
 
 impl MockScorer {
+    pub fn set_noul(&self, handles: Vec<u32>, outcome: ScorerWireOutcome) {
+        self.routes
+            .borrow_mut()
+            .insert(WireKey::Noul(handles), outcome);
+    }
+
+    pub fn set_choice(&self, group_id: u32, handles: Vec<u32>, outcome: ScorerWireOutcome) {
+        self.routes
+            .borrow_mut()
+            .insert(WireKey::Choice(group_id, handles), outcome);
+    }
+
+    pub fn set_probe(&self, mode: ProbeMode, outcome: ScorerWireOutcome) {
+        self.routes
+            .borrow_mut()
+            .insert(WireKey::probe(mode), outcome);
+    }
+
     pub fn total_posts(&self) -> usize {
         self.noul_calls.borrow().len()
             + self.choice_calls.borrow().len()
@@ -51,30 +84,67 @@ impl MockScorer {
             }],
         })
     }
+
+    fn lookup(&self, key: WireKey) -> ScorerWireOutcome {
+        match self.routes.borrow().get(&key).cloned() {
+            Some(outcome) => outcome,
+            None => {
+                self.unexpected_keys.borrow_mut().push(key.clone());
+                ScorerWireOutcome::ParseError(format!("unregistered mock route: {key:?}"))
+            }
+        }
+    }
 }
 
 impl SystemOneScorerPort for MockScorer {
     fn score_noul_chunk(&self, req: &NoulChunkRequest) -> ScorerWireOutcome {
         self.noul_calls.borrow_mut().push(req.clone());
-        self.noul_queue
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| ScorerWireOutcome::Transport("no queued noul response".into()))
+        let handles: Vec<u32> = req.candidates.iter().map(|c| c.handle).collect();
+        self.lookup(WireKey::Noul(handles))
     }
 
     fn score_choice_group(&self, req: &ChoiceGroupRequest) -> ScorerWireOutcome {
         self.choice_calls.borrow_mut().push(req.clone());
-        self.choice_queue
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| ScorerWireOutcome::Transport("no queued choice response".into()))
+        let handles: Vec<u32> = req.candidates.iter().map(|c| c.handle).collect();
+        self.lookup(WireKey::Choice(req.group_id, handles))
     }
 
     fn probe_endpoint(&self, req: &DoctorProbeRequest) -> ScorerWireOutcome {
         self.probe_calls.borrow_mut().push(req.clone());
-        self.probe_queue
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| ScorerWireOutcome::Transport("no queued probe response".into()))
+        self.lookup(WireKey::probe(req.mode))
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryCache {
+    pub entries: RefCell<Vec<CacheBatch>>,
+    pub get_calls: RefCell<usize>,
+    pub put_calls: RefCell<usize>,
+    pub fail_reads: RefCell<bool>,
+}
+
+impl ScorerCachePort for MemoryCache {
+    fn get_cached_batch(
+        &self,
+        key: &AbstractCacheKey,
+    ) -> Result<Option<CacheBatch>, CacheLookupError> {
+        *self.get_calls.borrow_mut() += 1;
+        if *self.fail_reads.borrow() {
+            return Err(CacheLookupError {
+                detail: "corrupt cache".into(),
+            });
+        }
+        Ok(self
+            .entries
+            .borrow()
+            .iter()
+            .find(|b| b.key == *key)
+            .cloned())
+    }
+
+    fn put_cached_batch(&self, batch: &CacheBatch) -> Result<(), CacheLookupError> {
+        *self.put_calls.borrow_mut() += 1;
+        self.entries.borrow_mut().push(batch.clone());
+        Ok(())
     }
 }

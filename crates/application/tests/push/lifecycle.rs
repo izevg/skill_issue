@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 
+use skill_issue_application::ApplicationError;
 use skill_issue_application::push::{LifecycleDeps, LifecycleEvent, handle_lifecycle_event};
-use skill_issue_domain::governor::{CommittedPermit, OperationScope};
+use skill_issue_domain::governor::{CommittedPermit, DebitLedger, OperationScope};
 use skill_issue_domain::session::{SessionRef, SessionRegistry, TransitionOutcome};
 use skill_issue_domain::update::{Event as UpdateEvent, Target, UpdateState, Version};
 
@@ -23,8 +24,12 @@ fn mock_update_with_notice() -> Result<MockUpdate, String> {
         checksums: String::new(),
         archive: Vec::new(),
         computed_sha256: String::new(),
+        smoke_version: Ok(to),
+        lock_entries: RefCell::new(0),
         fetch_calls: RefCell::new(0),
+        smoke_calls: RefCell::new(0),
         install_calls: RefCell::new(Vec::new()),
+        claimed_keys: RefCell::new(Vec::new()),
     })
 }
 
@@ -38,7 +43,9 @@ fn start_ok(deps: &LifecycleDeps<'_>, session: &SessionRef, src: &str) -> Result
         },
     )
     .map_err(|e| e.to_string())?;
-    assert_eq!(out.transition, TransitionOutcome::Applied);
+    if out.transition != TransitionOutcome::Applied {
+        return Err(format!("expected Applied, got {:?}", out.transition));
+    }
     Ok(())
 }
 
@@ -81,6 +88,32 @@ fn session_start_pops_pending_update_notice_once() -> Result<(), String> {
         })
     );
     assert_eq!(second.update_notice, None);
+    Ok(())
+}
+
+#[test]
+fn failed_session_start_preserves_pending_update_notice() -> Result<(), String> {
+    let store = MemoryStore::default();
+    *store.fail_lifecycle.borrow_mut() = Some(ApplicationError::StoreUnavailable("busy".into()));
+    let updater = mock_update_with_notice()?;
+    let deps = LifecycleDeps {
+        store: &store,
+        update: Some(&updater),
+    };
+    let s1 = root_session("life-fail")?;
+
+    let res = handle_lifecycle_event(
+        &deps,
+        LifecycleEvent::SessionStart {
+            session: s1,
+            source_id: "src-1".into(),
+            event_ts_ms: 100,
+        },
+    );
+
+    assert!(matches!(res, Err(ApplicationError::StoreUnavailable(_))));
+    assert!(updater.state.borrow().pending.is_some());
+    assert!(updater.claimed_keys.borrow().is_empty());
     Ok(())
 }
 
@@ -145,7 +178,8 @@ fn fork_creates_fresh_child_session() -> Result<(), String> {
 #[test]
 fn retire_tombstones_session_and_preserves_rolling_debits() -> Result<(), String> {
     let store = MemoryStore::default();
-    store.ledger.borrow_mut().permits.push(CommittedPermit {
+    let mut ledger = DebitLedger::empty();
+    ledger.permits.push(CommittedPermit {
         id: 1,
         scope: OperationScope::PromptTurn {
             session_id: "ret-1".into(),
@@ -154,6 +188,10 @@ fn retire_tombstones_session_and_preserves_rolling_debits() -> Result<(), String
         charged_ms: 5_000,
         consumed: true,
     });
+    store
+        .ledgers_by_endpoint
+        .borrow_mut()
+        .insert("ep-1".into(), ledger);
     let deps = LifecycleDeps {
         store: &store,
         update: None,
@@ -174,6 +212,6 @@ fn retire_tombstones_session_and_preserves_rolling_debits() -> Result<(), String
     assert_eq!(out.transition, TransitionOutcome::Applied);
     let reg: SessionRegistry = store.registry.borrow().clone();
     assert!(reg.tombstones.contains(&s1.key));
-    assert_eq!(store.ledger.borrow().permits.len(), 1);
+    assert_eq!(store.permit_count_for("ep-1"), 1);
     Ok(())
 }

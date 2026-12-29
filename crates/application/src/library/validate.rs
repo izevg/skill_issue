@@ -1,8 +1,14 @@
-//! Read-only `SKILL.md` validation emitting diagnostics and proposed surgical patches.
+//! Read-only `SKILL.md` validation emitting diagnostics, duplicates, and proposed surgical patches.
 
-use skill_issue_domain::safety::parse_and_validate_skill_md;
-use skill_issue_domain::safety::{SkillDiagnostic, WalkOutcome, walk_observations};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
+use skill_issue_domain::safety::{
+    SkillDiagnostic, SkillIssueCode, SkillIssueSeverity, WalkOutcome, parse_and_validate_skill_md,
+    walk_observations,
+};
+
+use super::compare_shadowing;
 use crate::ApplicationError;
 use crate::ports::{LibraryFsPort, ScopedSkillRoot};
 
@@ -21,7 +27,9 @@ pub struct ValidatedSkillEntry {
     pub rel_path: String,
     /// Resolved stable skill ID.
     pub skill_id: String,
-    /// Emitted validation diagnostics.
+    /// Shadowing priority used for duplicate resolution.
+    pub scope_priority: u16,
+    /// Emitted validation diagnostics (including duplicate shadowing warnings).
     pub diagnostics: Vec<SkillDiagnostic>,
     /// Optional proposed surgical repair patch (never written by `validate_library`).
     pub proposed_repair: Option<String>,
@@ -44,7 +52,41 @@ pub struct ValidateSummary {
     pub total_diagnostics: usize,
 }
 
-/// Validates all `SKILL.md` files across `roots` strictly read-only.
+fn mark_duplicates(entries: &mut [ValidatedSkillEntry]) -> usize {
+    let mut winner_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut added = 0_usize;
+    for idx in 0..entries.len() {
+        let skill_id = entries[idx].skill_id.clone();
+        let Some(&prev_idx) = winner_idx.get(&skill_id) else {
+            winner_idx.insert(skill_id, idx);
+            continue;
+        };
+        let cmp = compare_shadowing(
+            entries[idx].scope_priority,
+            &entries[idx].scope_root_id,
+            &entries[idx].rel_path,
+            entries[prev_idx].scope_priority,
+            &entries[prev_idx].scope_root_id,
+            &entries[prev_idx].rel_path,
+        );
+        let (win_i, lose_i) = if cmp == Ordering::Less {
+            winner_idx.insert(skill_id.clone(), idx);
+            (idx, prev_idx)
+        } else {
+            (prev_idx, idx)
+        };
+        let win_path = entries[win_i].rel_path.clone();
+        entries[lose_i].diagnostics.push(SkillDiagnostic {
+            code: SkillIssueCode::DuplicateKey,
+            severity: SkillIssueSeverity::Warning,
+            message: format!("duplicate skill_id '{skill_id}' shadowed by {win_path}"),
+        });
+        added += 1;
+    }
+    added
+}
+
+/// Validates all `SKILL.md` files across `roots` strictly read-only, including duplicate detection.
 pub fn validate_library(
     deps: &ValidateDeps<'_>,
     roots: &[ScopedSkillRoot],
@@ -70,6 +112,7 @@ pub fn validate_library(
                 scope_root_id: root.scope_root_id.clone(),
                 rel_path: raw.rel_path,
                 skill_id: report.resolved_id,
+                scope_priority: root.priority,
                 diagnostics: report.diagnostics,
                 proposed_repair: report.proposed_repair,
                 manual_resolution_required: report.manual_resolution_required,
@@ -78,6 +121,7 @@ pub fn validate_library(
             });
         }
     }
+    total_diagnostics += mark_duplicates(&mut entries);
     Ok(ValidateSummary {
         entries,
         rejected_paths,

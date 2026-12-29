@@ -5,10 +5,12 @@ pub mod search;
 pub mod status;
 
 pub use load::{
-    LoadDeps, LoadSkillOutput, LoadSkillRequest, ReadResourceOutput, ReadResourceRequest,
-    load_skill, read_skill_resource,
+    ConfirmLoadOutcome, ConfirmLoadRequest, LoadDeps, LoadSkillOutput, LoadSkillRequest,
+    ReadResourceOutput, ReadResourceRequest, confirm_skill_load_terminal, read_skill_resource,
+    stage_skill_load,
 };
 pub use search::{SearchDeps, SearchHit, SearchRequest, SearchResponse, search_skills};
 pub use status::{
-    SkillStatusOutput, SkillStatusRequest, StatusDeps, get_skill_status, list_skills,
+    BindingStatusEntry, SkillStatusOutput, SkillStatusRequest, StatusDeps, get_skill_status,
+    list_skills,
 };

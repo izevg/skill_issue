@@ -1,4 +1,6 @@
-//! Single `/v1/systemone` endpoint validation, privacy policy, and scorer transport port.
+//! Single `/v1/systemone` endpoint validation, redacted secrets, and scorer transport port.
+
+use std::fmt;
 
 use skill_issue_domain::governor::CachedObservation;
 
@@ -6,15 +8,46 @@ use crate::ApplicationError;
 
 const FLOATING_PINS: &[&str] = &["latest", "default", "auto"];
 
+/// Credential wrapper that always redacts its value in `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretApiKey(String);
+
+impl SecretApiKey {
+    /// Wraps a validated non-empty API credential.
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    /// Exposes the raw credential exclusively to the outbound HTTP transport edge.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 /// Validated mandatory `/v1/systemone` endpoint configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SystemOneEndpointConfig {
-    /// Canonical base URL without trailing slash or `/v1/systemone` suffix.
-    pub base_url: String,
-    /// Exact trimmed non-floating model pin.
-    pub model_pin: String,
-    /// Optional operator-supplied API credential (never logged or persisted).
-    pub api_key: Option<String>,
+    base_url: String,
+    model_pin: String,
+    api_key: Option<SecretApiKey>,
+    canonical_id: String,
+}
+
+impl fmt::Debug for SystemOneEndpointConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SystemOneEndpointConfig")
+            .field("base_url", &self.base_url)
+            .field("model_pin", &self.model_pin)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("canonical_id", &self.canonical_id)
+            .finish()
+    }
 }
 
 impl SystemOneEndpointConfig {
@@ -27,11 +60,34 @@ impl SystemOneEndpointConfig {
         let base_url = validate_base_url(raw_url)?;
         let model_pin = validate_model_pin(raw_pin)?;
         let api_key = validate_api_key(raw_api_key)?;
+        let req_url = format!("{base_url}/v1/systemone");
+        let canonical_id = format!(
+            "{}:{req_url}|{}:{}",
+            req_url.len(),
+            model_pin.len(),
+            model_pin
+        );
         Ok(Self {
             base_url,
             model_pin,
             api_key,
+            canonical_id,
         })
+    }
+
+    /// Canonical base URL without trailing slash or `/v1/systemone` suffix.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Exact trimmed non-floating model pin.
+    pub fn model_pin(&self) -> &str {
+        &self.model_pin
+    }
+
+    /// Optional validated API key wrapper (redacted in `Debug`).
+    pub fn api_key(&self) -> Option<&SecretApiKey> {
+        self.api_key.as_ref()
     }
 
     /// Full scoring request URL (`{base_url}/v1/systemone`).
@@ -40,14 +96,8 @@ impl SystemOneEndpointConfig {
     }
 
     /// Length-prefixed canonical identity tuple used for breaker/cache scoping.
-    pub fn canonical_identity(&self) -> String {
-        let req = self.request_url();
-        format!(
-            "{}:{req}|{}:{}",
-            req.len(),
-            self.model_pin.len(),
-            self.model_pin
-        )
+    pub fn canonical_identity(&self) -> &str {
+        &self.canonical_id
     }
 }
 
@@ -68,11 +118,12 @@ fn validate_url_chars(trimmed: &str) -> Result<(), ApplicationError> {
     Ok(())
 }
 
-fn split_scheme_and_rest(trimmed: &str) -> Result<(&str, &str), ApplicationError> {
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        Ok(("https", rest))
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        Ok(("http", rest))
+fn split_scheme_and_rest(trimmed: &str) -> Result<(&'static str, &str), ApplicationError> {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        Ok(("https", &trimmed[8..]))
+    } else if lower.starts_with("http://") {
+        Ok(("http", &trimmed[7..]))
     } else {
         Err(ApplicationError::ScorerConfigInvalid(
             "SYSTEMONE_MODEL_URL must use http:// or https://".into(),
@@ -80,21 +131,86 @@ fn split_scheme_and_rest(trimmed: &str) -> Result<(&str, &str), ApplicationError
     }
 }
 
-fn validate_authority_and_path(rest: &str) -> Result<(), ApplicationError> {
-    let (authority, path) = match rest.split_once('/') {
-        Some((auth, p)) => (auth, p),
-        None => (rest, ""),
+fn parse_port(port_str: &str) -> Result<u16, ApplicationError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApplicationError::ScorerConfigInvalid(
+            "SYSTEMONE_MODEL_URL has an invalid port".into(),
+        ));
+    }
+    let port = port_str.parse::<u16>().map_err(|_| {
+        ApplicationError::ScorerConfigInvalid("SYSTEMONE_MODEL_URL port out of range".into())
+    })?;
+    if port == 0 {
+        return Err(ApplicationError::ScorerConfigInvalid(
+            "SYSTEMONE_MODEL_URL port must be in 1..=65535".into(),
+        ));
+    }
+    Ok(port)
+}
+
+fn validate_host_bytes(host: &str) -> Result<(), ApplicationError> {
+    let valid = !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'));
+    if !valid {
+        return Err(ApplicationError::ScorerConfigInvalid(
+            "SYSTEMONE_MODEL_URL must include a valid host".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_ipv6_authority(after_open: &str) -> Result<(String, Option<u16>), ApplicationError> {
+    let Some((ipv6, rest)) = after_open.split_once(']') else {
+        return Err(ApplicationError::ScorerConfigInvalid(
+            "SYSTEMONE_MODEL_URL has an unclosed IPv6 host".into(),
+        ));
     };
-    if authority.is_empty() {
+    let port = match rest.strip_prefix(':') {
+        Some(p) => Some(parse_port(p)?),
+        None if rest.is_empty() => None,
+        None => {
+            return Err(ApplicationError::ScorerConfigInvalid(
+                "SYSTEMONE_MODEL_URL has invalid characters after IPv6 host".into(),
+            ));
+        }
+    };
+    Ok((format!("[{}]", ipv6.to_ascii_lowercase()), port))
+}
+
+fn split_host_and_port(authority: &str) -> Result<(String, Option<u16>), ApplicationError> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        parse_ipv6_authority(after_open)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        Ok((h.to_ascii_lowercase(), Some(parse_port(p)?)))
+    } else {
+        Ok((authority.to_ascii_lowercase(), None))
+    }
+}
+
+fn parse_authority(authority: &str, scheme: &str) -> Result<String, ApplicationError> {
+    if authority.is_empty() || authority.contains('@') {
         return Err(ApplicationError::ScorerConfigInvalid(
-            "SYSTEMONE_MODEL_URL must include a non-empty host".into(),
+            "SYSTEMONE_MODEL_URL must include a host without embedded credentials".into(),
         ));
     }
-    if authority.contains('@') {
-        return Err(ApplicationError::ScorerConfigInvalid(
-            "SYSTEMONE_MODEL_URL must not embed credentials".into(),
-        ));
+    let (host, port_opt) = split_host_and_port(authority)?;
+    let check_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host);
+    validate_host_bytes(check_host)?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    match port_opt {
+        Some(p) if p != default_port => Ok(format!("{host}:{p}")),
+        Some(_) | None => Ok(host),
     }
+}
+
+fn validate_path(path: &str) -> Result<String, ApplicationError> {
     let clean_path = path.trim_end_matches('/');
     if clean_path.split('/').any(|seg| seg == "..") {
         return Err(ApplicationError::ScorerConfigInvalid(
@@ -106,16 +222,21 @@ fn validate_authority_and_path(rest: &str) -> Result<(), ApplicationError> {
             "SYSTEMONE_MODEL_URL must not include /v1/systemone suffix".into(),
         ));
     }
-    Ok(())
+    if clean_path.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("/{clean_path}"))
+    }
 }
 
 fn validate_base_url(raw_url: &str) -> Result<String, ApplicationError> {
     let trimmed = raw_url.trim();
     validate_url_chars(trimmed)?;
     let (scheme, rest) = split_scheme_and_rest(trimmed)?;
-    validate_authority_and_path(rest)?;
-    let normalized_rest = rest.trim_end_matches('/');
-    Ok(format!("{scheme}://{normalized_rest}"))
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let canonical_auth = parse_authority(authority, scheme)?;
+    let canonical_path = validate_path(path)?;
+    Ok(format!("{scheme}://{canonical_auth}{canonical_path}"))
 }
 
 fn validate_model_pin(raw_pin: &str) -> Result<String, ApplicationError> {
@@ -139,7 +260,7 @@ fn validate_model_pin(raw_pin: &str) -> Result<String, ApplicationError> {
     Ok(trimmed.to_string())
 }
 
-fn validate_api_key(raw_key: Option<&str>) -> Result<Option<String>, ApplicationError> {
+fn validate_api_key(raw_key: Option<&str>) -> Result<Option<SecretApiKey>, ApplicationError> {
     let Some(key) = raw_key else {
         return Ok(None);
     };
@@ -152,7 +273,7 @@ fn validate_api_key(raw_key: Option<&str>) -> Result<Option<String>, Application
             "SYSTEMONE_API_KEY contains control characters".into(),
         ));
     }
-    Ok(Some(trimmed.to_string()))
+    Ok(Some(SecretApiKey::new(trimmed.to_string())))
 }
 
 /// Per-endpoint outbound context-sharing privacy policy.
@@ -217,12 +338,14 @@ pub struct ScoredCandidateItem {
 /// Request payload for a single `noul` scoring chunk (at most 64 candidates).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoulChunkRequest {
-    /// Validated endpoint config.
+    /// Validated endpoint config (credentials redacted in `Debug`).
     pub endpoint: SystemOneEndpointConfig,
     /// Pre-redacted and budgeted judge state.
     pub state: String,
     /// Ordered opaque-handle candidates.
     pub candidates: Vec<ScoredCandidateItem>,
+    /// Exact authorized canonical wire body matching the cache key.
+    pub wire_body: String,
     /// Inclusive operation deadline in milliseconds.
     pub deadline_ms: u64,
     /// Whether auth header is authorized for this endpoint.
@@ -232,7 +355,7 @@ pub struct NoulChunkRequest {
 /// Request payload for a single `choice` + `__none__` group (at most 15 candidates).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChoiceGroupRequest {
-    /// Validated endpoint config.
+    /// Validated endpoint config (credentials redacted in `Debug`).
     pub endpoint: SystemOneEndpointConfig,
     /// Pre-redacted and budgeted judge state.
     pub state: String,
@@ -240,6 +363,8 @@ pub struct ChoiceGroupRequest {
     pub group_id: u32,
     /// Ordered opaque-handle candidates.
     pub candidates: Vec<ScoredCandidateItem>,
+    /// Exact authorized canonical wire body matching the cache key.
+    pub wire_body: String,
     /// Inclusive operation deadline in milliseconds.
     pub deadline_ms: u64,
     /// Whether auth header is authorized for this endpoint.
@@ -258,7 +383,7 @@ pub enum ProbeMode {
 /// Request payload for a single synthetic `doctor` preflight probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorProbeRequest {
-    /// Validated endpoint config.
+    /// Validated endpoint config (credentials redacted in `Debug`).
     pub endpoint: SystemOneEndpointConfig,
     /// Selected probe primitive.
     pub mode: ProbeMode,

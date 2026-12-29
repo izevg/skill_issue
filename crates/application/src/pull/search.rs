@@ -5,20 +5,20 @@ use std::collections::BTreeMap;
 use skill_issue_domain::activation::Tier;
 use skill_issue_domain::governor::{OperationScope, SkipReason};
 use skill_issue_domain::retrieval::{ShortlistOutcome, Stage1Mode, select_shortlist};
-use skill_issue_domain::session::{
-    BindingStatus, SessionRef, SessionRegistry, SuppressionDecision, SuppressionReason,
-    should_suppress_reentry,
-};
+use skill_issue_domain::session::{BindingStatus, SessionRef};
 
 use crate::ApplicationError;
-use crate::ports::{GlobalConfig, IndexedSkillRecord};
+use crate::ports::{GlobalConfig, IndexedSkillRecord, SessionSnapshot};
 use crate::scoring::{
-    BatchRequest, BatchRunError, BatchRunOutput, ScoringDeps, build_scored_candidates,
-    load_scoped_config, pack_approved_state, run_scored_batch, scope_digest_for_bound,
+    BatchRequest, BatchRunError, BatchRunOutput, ScoringDeps, load_scoped_config,
+    pack_approved_state, redact_and_build_candidates, run_scored_batch, scope_digest_for_bound,
     scope_digest_unbound, score_lexical_candidates,
 };
 
 pub use crate::scoring::ScorerRuntimeDeps as SearchDeps;
+
+/// Maximum allowed pull search limit matching the MCP schema contract.
+pub const MAX_SEARCH_LIMIT: usize = 25;
 
 /// Pull search request shared by MCP and CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +71,7 @@ pub struct SearchResponse {
     pub ranker: &'static str,
     /// Scoring method (`"noul"`, `"choice"`, `"fts5"`, or `"none"`).
     pub method: &'static str,
-    /// Optional degradation reason (`"scorer_disabled"`, `"transport"`, `"breaker_open"`, etc.).
+    /// Optional degradation reason (`"scorer_disabled"`, `"transport"`, `"breaker_open"`, `"partial_batch"`).
     pub degraded_reason: Option<&'static str>,
     /// True when bound to a verified session.
     pub bound: bool,
@@ -92,15 +92,12 @@ fn delivery_label(status: &BindingStatus) -> &'static str {
 }
 
 fn binding_state_for(
-    registry: &SessionRegistry,
-    session: Option<&SessionRef>,
+    snapshot: Option<&SessionSnapshot>,
     rec: &IndexedSkillRecord,
 ) -> Option<String> {
-    let sref = session?;
-    let state = registry.sessions.get(&sref.key)?;
-    let binding = state.bindings.get(&rec.key.slot_id())?;
-    (binding.generation == sref.generation && binding.key == rec.key)
-        .then(|| delivery_label(&binding.status).to_string())
+    let snap = snapshot?;
+    let binding = snap.bindings.iter().find(|b| b.key == rec.key)?;
+    Some(delivery_label(&binding.status).to_string())
 }
 
 fn tier_for_bps(cfg: &GlobalConfig, score_bps: u16, none_bps: Option<u16>) -> Tier {
@@ -131,7 +128,7 @@ fn build_operation_scope(req: &SearchRequest) -> OperationScope {
 
 fn lexical_fallback(
     deps: &SearchDeps<'_>,
-    registry: &SessionRegistry,
+    snapshot: Option<&SessionSnapshot>,
     req: &SearchRequest,
     eligible: &[IndexedSkillRecord],
     reason: &'static str,
@@ -161,7 +158,7 @@ fn lexical_fallback(
                 score_bps: item.lex_score_bps,
                 tier: Tier::None,
                 content_fingerprint: rec.key.version_hash.clone(),
-                delivery_state: binding_state_for(registry, req.session.as_ref(), rec),
+                delivery_state: binding_state_for(snapshot, rec),
             })
         })
         .collect();
@@ -170,46 +167,75 @@ fn lexical_fallback(
         ranker: "fts5",
         method: "fts5",
         degraded_reason: Some(reason),
-        bound: req.session.is_some(),
+        bound: snapshot.is_some(),
         results,
     })
 }
 
+fn select_semantic_records(
+    deps: &SearchDeps<'_>,
+    cfg: &GlobalConfig,
+    req: &SearchRequest,
+    eligible: Vec<IndexedSkillRecord>,
+) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+    if eligible.len() <= 64 {
+        return Ok(eligible);
+    }
+    let mut by_slot: BTreeMap<_, _> = eligible
+        .iter()
+        .map(|rec| (rec.key.slot_id(), rec.clone()))
+        .collect();
+    let scored = score_lexical_candidates(deps.store, &req.project_root, &req.query, &eligible)?;
+    let chosen = match select_shortlist(
+        &req.query,
+        &scored,
+        cfg.shortlist_max,
+        Stage1Mode::OnlineSemantic,
+    ) {
+        ShortlistOutcome::FullPassThrough(v)
+        | ShortlistOutcome::Shortlisted(v)
+        | ShortlistOutcome::LexicalHits(v) => v,
+        ShortlistOutcome::EmptyLexical => Vec::new(),
+    };
+    Ok(chosen
+        .into_iter()
+        .filter_map(|item| by_slot.remove(&(item.scope_root_id, item.skill_id)))
+        .collect())
+}
+
 fn filter_eligible(
-    registry: &SessionRegistry,
+    snapshot: Option<&SessionSnapshot>,
     req: &SearchRequest,
     raw: Vec<IndexedSkillRecord>,
 ) -> Vec<IndexedSkillRecord> {
     if req.include_delivered {
         return raw;
     }
-    let Some(session) = req
-        .session
-        .as_ref()
-        .and_then(|s| registry.sessions.get(&s.key))
-    else {
+    let Some(snap) = snapshot else {
         return raw;
     };
     raw.into_iter()
         .filter(|rec| {
-            should_suppress_reentry(session, &rec.key, 0, false)
-                != SuppressionDecision::Suppress(SuppressionReason::AlreadyDelivered)
+            !snap
+                .bindings
+                .iter()
+                .any(|b| b.key == rec.key && b.status == BindingStatus::Delivered)
         })
         .collect()
 }
 
 fn build_search_results(
     cfg: &GlobalConfig,
-    registry: &SessionRegistry,
+    snapshot: Option<&SessionSnapshot>,
     req: &SearchRequest,
-    eligible: &[IndexedSkillRecord],
+    selected: &[IndexedSkillRecord],
     out: BatchRunOutput,
 ) -> SearchResponse {
     let mut results: Vec<SearchHit> = out
         .observations
         .into_iter()
         .filter_map(|obs| {
-            let rec = eligible.get(usize::try_from(obs.handle).unwrap_or(usize::MAX))?;
+            let rec = selected.get(usize::try_from(obs.handle).unwrap_or(usize::MAX))?;
             Some(SearchHit {
                 scope_root_id: rec.key.scope_root_id.clone(),
                 skill_id: rec.key.skill_id.clone(),
@@ -218,7 +244,7 @@ fn build_search_results(
                 score_bps: obs.score_bps,
                 tier: tier_for_bps(cfg, obs.score_bps, obs.none_bps),
                 content_fingerprint: rec.key.version_hash.clone(),
-                delivery_state: binding_state_for(registry, req.session.as_ref(), rec),
+                delivery_state: binding_state_for(snapshot, rec),
             })
         })
         .collect();
@@ -233,40 +259,65 @@ fn build_search_results(
         query: req.query.clone(),
         ranker: "systemone",
         method: out.mode,
-        degraded_reason: None,
-        bound: req.session.is_some(),
+        degraded_reason: out.partial_batch.then_some("partial_batch"),
+        bound: snapshot.is_some(),
         results,
+    }
+}
+
+fn map_skipped_search_error(
+    deps: &SearchDeps<'_>,
+    snapshot: Option<&SessionSnapshot>,
+    req: &SearchRequest,
+    eligible: &[IndexedSkillRecord],
+    reason: SkipReason,
+) -> Result<SearchResponse, ApplicationError> {
+    match reason {
+        SkipReason::Budget => Err(ApplicationError::ScorerUnavailable {
+            reason: "invocation_budget".into(),
+            detail: "invocation governor budget denied search".into(),
+        }),
+        SkipReason::BreakerDenied | SkipReason::RetryAfter => {
+            lexical_fallback(deps, snapshot, req, eligible, "breaker_open")
+        }
+        SkipReason::PreflightDenied => Err(ApplicationError::PrivacyPolicyBlocked(
+            "privacy_policy_blocked".into(),
+        )),
+        SkipReason::DeadlineExpired => Err(ApplicationError::ScorerUnavailable {
+            reason: "deadline_expired".into(),
+            detail: "search deadline expired".into(),
+        }),
+        other => Err(ApplicationError::ScorerUnavailable {
+            reason: format!("{other:?}"),
+            detail: "search skipped by governor".into(),
+        }),
     }
 }
 
 fn map_search_error(
     deps: &SearchDeps<'_>,
-    registry: &SessionRegistry,
+    snapshot: Option<&SessionSnapshot>,
     req: &SearchRequest,
     eligible: &[IndexedSkillRecord],
     err: BatchRunError,
 ) -> Result<SearchResponse, ApplicationError> {
     match err {
-        BatchRunError::Skipped(SkipReason::Budget) => Err(ApplicationError::ScorerUnavailable {
-            reason: "invocation_budget".into(),
-            detail: "invocation governor budget denied search".into(),
-        }),
-        BatchRunError::Skipped(SkipReason::BreakerDenied | SkipReason::RetryAfter) => {
-            lexical_fallback(deps, registry, req, eligible, "breaker_open")
+        BatchRunError::Skipped(reason) => {
+            map_skipped_search_error(deps, snapshot, req, eligible, reason)
         }
-        BatchRunError::Skipped(SkipReason::PreflightDenied) => Err(
-            ApplicationError::PrivacyPolicyBlocked("privacy_policy_blocked".into()),
-        ),
+        BatchRunError::Transport(_) => lexical_fallback(deps, snapshot, req, eligible, "transport"),
         BatchRunError::AuthFailed(detail) => Err(ApplicationError::ScorerAuthFailed(detail)),
         BatchRunError::TransportPolicyDenied(detail) => {
             Err(ApplicationError::ScorerTransportPolicyDenied(detail))
         }
-        BatchRunError::Transport(_) => lexical_fallback(deps, registry, req, eligible, "transport"),
         BatchRunError::BadResponse(detail) => Err(ApplicationError::ScorerUnavailable {
             reason: "bad_response".into(),
             detail,
         }),
-        BatchRunError::Skipped(_) => lexical_fallback(deps, registry, req, eligible, "unavailable"),
+        BatchRunError::StaleFence => Err(ApplicationError::ScorerUnavailable {
+            reason: "stale_fence".into(),
+            detail: "breaker fence invalidated during search".into(),
+        }),
         BatchRunError::StoreError(e) => Err(e),
     }
 }
@@ -274,33 +325,42 @@ fn map_search_error(
 fn execute_semantic_search(
     deps: &SearchDeps<'_>,
     cfg: &GlobalConfig,
-    registry: &SessionRegistry,
+    snapshot: Option<&SessionSnapshot>,
     req: &SearchRequest,
-    eligible: &[IndexedSkillRecord],
+    eligible: Vec<IndexedSkillRecord>,
 ) -> Result<SearchResponse, ApplicationError> {
     let endpoint = deps.config.load_endpoint_config()?;
     let privacy = deps
         .config
-        .load_endpoint_privacy(&endpoint.canonical_identity())?;
-    let state = pack_approved_state(
-        &req.query,
-        None,
-        &[],
-        (false, 0),
-        &privacy.extra_secrets,
-        cfg.state_max_chars,
-    )
-    .map_err(|_| ApplicationError::PrivacyPolicyBlocked("privacy_policy_blocked".into()))?;
-    let candidates = build_scored_candidates(eligible);
-    let scope_digest = req.session.as_ref().map_or_else(
+        .load_endpoint_privacy(endpoint.canonical_identity())?;
+    let selected = select_semantic_records(deps, cfg, req, eligible.clone())?;
+    if selected.is_empty() {
+        return Ok(SearchResponse {
+            query: req.query.clone(),
+            ranker: "systemone",
+            method: "none",
+            degraded_reason: None,
+            bound: snapshot.is_some(),
+            results: Vec::new(),
+        });
+    }
+    let candidates = redact_and_build_candidates(&selected, &privacy)?;
+    let state = pack_approved_state(&req.query, None, &[], 0, &privacy, cfg.state_max_chars)
+        .map_err(|_| ApplicationError::PrivacyPolicyBlocked("privacy_policy_blocked".into()))?;
+    let scope_digest = snapshot.map_or_else(
         || scope_digest_unbound().to_string(),
-        scope_digest_for_bound,
+        |s| scope_digest_for_bound(&s.session),
     );
-    let catalog_fp = format!("rev:{}", registry.catalog.revision);
+    let rev = snapshot.map_or_else(
+        || deps.store.health_check().map_or(0, |h| h.catalog_revision),
+        |s| s.catalog_revision,
+    );
+    let catalog_fp = format!("rev:{rev}");
     let sdeps = ScoringDeps {
         store: deps.store,
         cache: deps.cache,
         scorer: deps.scorer,
+        config: deps.config,
         clock: deps.clock,
     };
     let outcome = run_scored_batch(
@@ -321,9 +381,23 @@ fn execute_semantic_search(
         },
     );
     match outcome {
-        Ok(out) => Ok(build_search_results(cfg, registry, req, eligible, out)),
-        Err(err) => map_search_error(deps, registry, req, eligible, err),
+        Ok(out) => Ok(build_search_results(cfg, snapshot, req, &selected, out)),
+        Err(err) => map_search_error(deps, snapshot, req, &eligible, err),
     }
+}
+
+fn validate_search_req(req: &SearchRequest) -> Result<(), ApplicationError> {
+    if req.query.trim().is_empty() {
+        return Err(ApplicationError::InvalidArgs(
+            "query must not be empty".into(),
+        ));
+    }
+    if req.limit == 0 || req.limit > MAX_SEARCH_LIMIT {
+        return Err(ApplicationError::InvalidArgs(format!(
+            "limit must be in 1..={MAX_SEARCH_LIMIT}"
+        )));
+    }
+    Ok(())
 }
 
 /// Runs unified semantic pull search (never mutates session EMA, topic, or delivery state).
@@ -331,30 +405,27 @@ pub fn search_skills(
     deps: &SearchDeps<'_>,
     req: &SearchRequest,
 ) -> Result<SearchResponse, ApplicationError> {
-    if req.query.trim().is_empty() {
-        return Err(ApplicationError::InvalidArgs(
-            "query must not be empty".into(),
-        ));
-    }
+    validate_search_req(req)?;
     let cfg = load_scoped_config(deps.config, &req.project_root)?;
-    let registry = deps.store.load_registry()?;
+    let snapshot = match req.session.as_ref() {
+        Some(sref) => Some(
+            deps.store
+                .load_session_snapshot(sref, deps.clock.now_ms())?
+                .ok_or_else(|| {
+                    ApplicationError::SessionBindingConflict(
+                        "session scope or generation mismatch".into(),
+                    )
+                })?,
+        ),
+        None => None,
+    };
     let eligible = filter_eligible(
-        &registry,
+        snapshot.as_ref(),
         req,
         deps.store.list_eligible_skills(&req.project_root)?,
     );
     if req.offline || !cfg.scorer_enabled {
-        return lexical_fallback(deps, &registry, req, &eligible, "scorer_disabled");
+        return lexical_fallback(deps, snapshot.as_ref(), req, &eligible, "scorer_disabled");
     }
-    if eligible.is_empty() {
-        return Ok(SearchResponse {
-            query: req.query.clone(),
-            ranker: "systemone",
-            method: "none",
-            degraded_reason: None,
-            bound: req.session.is_some(),
-            results: Vec::new(),
-        });
-    }
-    execute_semantic_search(deps, &cfg, &registry, req, &eligible)
+    execute_semantic_search(deps, &cfg, snapshot.as_ref(), req, eligible)
 }

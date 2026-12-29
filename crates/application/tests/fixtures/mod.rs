@@ -15,7 +15,8 @@ use skill_issue_domain::breaker::BreakerParams;
 use skill_issue_domain::governor::{InvocationConfig, InvocationProfile, PostLimit};
 use skill_issue_domain::safety::{ObjId, PinnedFileIdentity, WalkEntry, WalkStepObservation};
 use skill_issue_domain::session::{
-    ActiveCatalog, CatalogEntry, HarnessNamespace, ScopeKey, SessionRef, SkillKey,
+    ActiveCatalog, CatalogEntry, EventReceipt, HarnessNamespace, ScopeKey, SessionRef,
+    SessionRegistry, SkillKey, TransitionOutcome,
 };
 
 pub const PROJECT_ROOT: &str = "/repo";
@@ -23,6 +24,7 @@ pub const WORKTREE_ID: &str = "wt-main";
 pub const ROOT_ID: &str = "global";
 pub const ENDPOINT_URL: &str = "https://scorer.example.com";
 pub const MODEL_PIN: &str = "systemone-2026-10";
+pub const SYNTHETIC_SECRET: &str = "sk-synthetic-secret-marker-999";
 
 pub fn nonzero(val: u32) -> NonZeroU32 {
     match NonZeroU32::new(val) {
@@ -32,7 +34,7 @@ pub fn nonzero(val: u32) -> NonZeroU32 {
 }
 
 pub fn test_endpoint() -> Result<SystemOneEndpointConfig, String> {
-    SystemOneEndpointConfig::validate_new(ENDPOINT_URL, MODEL_PIN, Some("secret-key"))
+    SystemOneEndpointConfig::validate_new(ENDPOINT_URL, MODEL_PIN, Some(SYNTHETIC_SECRET))
         .map_err(|e| e.to_string())
 }
 
@@ -92,10 +94,8 @@ pub fn global_root() -> ScopedSkillRoot {
 }
 
 pub fn make_skill_record(id: &str, desc: &str) -> IndexedSkillRecord {
-    let key = SkillKey::new(ROOT_ID, id, format!("sha256:fp-{id}"));
-    let content_bytes = 64_u64;
     IndexedSkillRecord {
-        key,
+        key: SkillKey::new(ROOT_ID, id, format!("sha256:fp-{id}")),
         rel_path: format!("skills/{id}/SKILL.md"),
         scope_priority: 10,
         name: id.to_string(),
@@ -109,11 +109,17 @@ pub fn make_skill_record(id: &str, desc: &str) -> IndexedSkillRecord {
         pinned: false,
         muted: false,
         digest: format!("sha256:file-{id}"),
-        bytes: content_bytes,
+        bytes: 64,
         available: true,
         token_estimate: 16,
         resource_count: 1,
     }
+}
+
+pub fn make_many_records(count: usize) -> Vec<IndexedSkillRecord> {
+    (0..count)
+        .map(|i| make_skill_record(&format!("skill-{i:03}"), &format!("Skill {i} description")))
+        .collect()
 }
 
 pub fn catalog_for(records: &[IndexedSkillRecord], revision: u64) -> ActiveCatalog {
@@ -172,7 +178,7 @@ pub fn contained_walk(
     ]
 }
 
-pub fn make_raw_skill(id: &str, content: &str, file_ino: u64) -> RawSkillFile {
+pub fn make_raw_skill_at(dir_name: &str, id: &str, content: &str, file_ino: u64) -> RawSkillFile {
     let root_obj_id = ObjId { dev: 1, ino: 1 };
     let dir_id = ObjId {
         dev: 1,
@@ -185,11 +191,11 @@ pub fn make_raw_skill(id: &str, content: &str, file_ino: u64) -> RawSkillFile {
     RawSkillFile {
         root_id: ROOT_ID.into(),
         dir_slug: id.into(),
-        rel_path: format!("skills/{id}/SKILL.md"),
+        rel_path: format!("skills/{dir_name}/SKILL.md"),
         root_obj_id,
         root_name: "agents".into(),
         file_obj_id,
-        observations: contained_walk(root_obj_id, dir_id, file_obj_id, id),
+        observations: contained_walk(root_obj_id, dir_id, file_obj_id, dir_name),
         bytes: u64::try_from(content.len()).unwrap_or(0),
         content: content.into(),
         file_sha256: format!("sha256:file-{id}"),
@@ -198,27 +204,109 @@ pub fn make_raw_skill(id: &str, content: &str, file_ino: u64) -> RawSkillFile {
     }
 }
 
+pub fn make_raw_skill(id: &str, content: &str, file_ino: u64) -> RawSkillFile {
+    make_raw_skill_at(id, id, content, file_ino)
+}
+
 pub fn started_store(
     records: Vec<IndexedSkillRecord>,
     sref: &SessionRef,
 ) -> Result<memory_store::MemoryStore, String> {
-    let mut reg = skill_issue_domain::session::SessionRegistry::new(catalog_for(&records, 1));
+    let mut reg = SessionRegistry::new(catalog_for(&records, 1));
     let started = reg
         .start_session(
             sref.clone(),
-            skill_issue_domain::session::EventReceipt::Start {
+            EventReceipt::Start {
                 source_id: "start-1".into(),
             },
             100,
         )
         .map_err(|e| e.to_string())?;
-    assert_eq!(
-        started,
-        skill_issue_domain::session::TransitionOutcome::Applied
-    );
+    if started != TransitionOutcome::Applied {
+        return Err(format!("expected Applied start_session, got {started:?}"));
+    }
     let store = memory_store::MemoryStore::with_catalog(records, reg.catalog.clone());
     *store.registry.borrow_mut() = reg;
     Ok(store)
+}
+
+pub fn apply_lifecycle_to_reg(
+    reg: &mut SessionRegistry,
+    event: &skill_issue_application::ports::LifecycleTransition,
+) -> Result<TransitionOutcome, skill_issue_application::ApplicationError> {
+    use skill_issue_application::ApplicationError;
+    use skill_issue_application::ports::LifecycleTransition;
+    match event {
+        LifecycleTransition::Start(m) => reg
+            .start_session(
+                m.session.clone(),
+                EventReceipt::Start {
+                    source_id: m.source_id.clone(),
+                },
+                m.event_ts_ms,
+            )
+            .map_err(ApplicationError::Domain),
+        LifecycleTransition::Compact { meta, expected_gen } => reg
+            .compact_generation(
+                &meta.session,
+                *expected_gen,
+                EventReceipt::Invalidate {
+                    generation: *expected_gen,
+                    source_id: meta.source_id.clone(),
+                },
+                meta.event_ts_ms,
+            )
+            .map_err(ApplicationError::Domain),
+        LifecycleTransition::Fork {
+            parent,
+            child,
+            event_ts_ms,
+        } => Ok(reg.fork_session(
+            parent,
+            child.clone(),
+            EventReceipt::Fork {
+                generation: parent.generation,
+                child: child.key.clone(),
+            },
+            *event_ts_ms,
+        )),
+        LifecycleTransition::Retire(m) => Ok(reg.retire_session(
+            &m.session,
+            EventReceipt::Retire {
+                generation: m.session.generation,
+                source_id: m.source_id.clone(),
+            },
+            m.event_ts_ms,
+        )),
+    }
+}
+
+pub fn apply_catalog_publish(
+    reg: &mut SessionRegistry,
+    req: &skill_issue_application::ports::CatalogPublishRequest,
+    skills: &std::cell::RefCell<Vec<IndexedSkillRecord>>,
+    issues: &std::cell::RefCell<
+        std::collections::BTreeMap<String, Vec<skill_issue_application::ports::SkillIssueRecord>>,
+    >,
+) -> skill_issue_application::ports::CatalogPublishOutcome {
+    use skill_issue_application::ports::CatalogPublishOutcome;
+    if reg.catalog.revision != req.expected_revision {
+        return CatalogPublishOutcome::RevisionConflict;
+    }
+    let pre = reg.catalog.clone();
+    if reg.apply_catalog_updated(req.expected_revision, &pre, req.catalog.clone())
+        != TransitionOutcome::Applied
+    {
+        return CatalogPublishOutcome::RevisionConflict;
+    }
+    *skills.borrow_mut() = req.records.clone();
+    let mut map = issues.borrow_mut();
+    for (root, list) in &req.issues_by_root {
+        map.insert(root.clone(), list.clone());
+    }
+    CatalogPublishOutcome::Published {
+        revision: req.catalog.revision,
+    }
 }
 
 pub fn prompt_req(
@@ -236,5 +324,6 @@ pub fn prompt_req(
         project_instructions: None,
         dialogue_turns: Vec::new(),
         explicit_reask: false,
+        reset_covered: false,
     }
 }

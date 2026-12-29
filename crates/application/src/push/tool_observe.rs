@@ -1,14 +1,16 @@
-//! Tool observation use case: `ReadGuard` verification, native delivery, and `TouchSet` updates.
+//! Tool observation use case: strict `ReadGuard` touch gating and catalog-bound native delivery.
 
 use skill_issue_domain::governor::{
     NativeOrigin, NativePromotionInput, ReadClass, ReadFileFacts, Visibility, classify_read_file,
     classify_shell_command, map_workspace_path, verify_native_promotion,
 };
 use skill_issue_domain::session::{
-    DeliveryChannel, SessionRef, SkillKey, TerminalPayload, TerminalReport, TransitionOutcome,
+    DeliveryChannel, SessionRef, SkillKey, TerminalPayload, TransitionOutcome,
 };
 
-use crate::ports::{ClockPort, LibraryFsPort, StateStorePort};
+use crate::ports::{
+    ClockPort, LibraryFsPort, LoadTerminalCommit, NativeReadCommit, StateStorePort,
+};
 
 /// Injected ports for handling observed tool invocations.
 pub struct ToolObserveDeps<'a> {
@@ -60,12 +62,14 @@ pub struct HostReceiptEvidence {
     pub invocation_id: u64,
     /// Target scoped skill key.
     pub skill_key: SkillKey,
-    /// Expected canonical path of the active skill artifact.
-    pub expected_path: String,
-    /// Expected active catalog file handle ID.
-    pub expected_handle: u64,
-    /// Observed canonical path read by the tool.
-    pub canonical_path: String,
+    /// Canonical path attested by the host receipt.
+    pub observed_path: String,
+    /// Opened file handle ID attested by the host receipt.
+    pub observed_handle: u64,
+    /// Observed UTF-8 byte count attested by the host receipt.
+    pub observed_bytes: u64,
+    /// Observed file digest attested by the host receipt.
+    pub observed_digest: String,
     /// Immutable host receipt timestamp in milliseconds.
     pub receipt_ts_ms: i64,
 }
@@ -101,7 +105,7 @@ pub enum ToolObserveOutcome {
         /// Weak bits OR-set.
         weak: u64,
     },
-    /// Observed read was partial/filtered/unverifiable or lacked authenticated receipt.
+    /// Observed read was partial/filtered/failed/unverifiable or lacked authenticated receipt.
     NoOp,
     /// Degraded safely when state store failed.
     Degraded(String),
@@ -130,10 +134,27 @@ fn classify_input(input: &ToolInput) -> ReadClass<&str> {
     }
 }
 
+fn input_succeeded(input: &ToolInput) -> bool {
+    match input {
+        ToolInput::ReadFile { success, .. } | ToolInput::ShellCommand { success, .. } => {
+            *success == Some(true)
+        }
+    }
+}
+
 fn record_workspace_touch(
     deps: &ToolObserveDeps<'_>,
     req: &ToolObserveRequest,
+    syntax: &ReadClass<&str>,
 ) -> ToolObserveOutcome {
+    if !input_succeeded(&req.input)
+        || !matches!(
+            syntax,
+            ReadClass::FullReadCandidate(_) | ReadClass::PartialOrFilteredRead(_)
+        )
+    {
+        return ToolObserveOutcome::NoOp;
+    }
     let Some(rel_path) = req.workspace_rel_path.as_deref() else {
         return ToolObserveOutcome::NoOp;
     };
@@ -141,18 +162,17 @@ fn record_workspace_touch(
     if touch.is_empty() {
         return ToolObserveOutcome::NoOp;
     }
-    let mut registry = match deps.store.load_registry() {
-        Ok(reg) => reg,
-        Err(err) => return ToolObserveOutcome::Degraded(err.to_string()),
-    };
     let event_ms = u64::try_from(req.event_ts_ms.max(0)).unwrap_or(deps.clock.now_ms());
-    registry.record_touch(&req.session, touch, event_ms);
-    if let Err(err) = deps.store.save_registry(&registry) {
-        return ToolObserveOutcome::Degraded(err.to_string());
-    }
-    ToolObserveOutcome::TouchRecorded {
-        strong: touch.strong,
-        weak: touch.weak,
+    match deps
+        .store
+        .record_workspace_touch(&req.session, touch, event_ms)
+    {
+        Ok(true) => ToolObserveOutcome::TouchRecorded {
+            strong: touch.strong,
+            weak: touch.weak,
+        },
+        Ok(false) => ToolObserveOutcome::NoOp,
+        Err(err) => ToolObserveOutcome::Degraded(err.to_string()),
     }
 }
 
@@ -160,48 +180,38 @@ fn apply_verified_witness(
     deps: &ToolObserveDeps<'_>,
     req: &ToolObserveRequest,
     receipt: &HostReceiptEvidence,
-    witness: &skill_issue_domain::governor::VerifiedNativeReadWitness,
-    digest: String,
-    utf8_bytes: u64,
+    witness: skill_issue_domain::governor::VerifiedNativeReadWitness,
 ) -> ToolObserveOutcome {
-    let mut registry = match deps.store.load_registry() {
-        Ok(reg) => reg,
-        Err(err) => return ToolObserveOutcome::Degraded(err.to_string()),
-    };
     let applied = match receipt.origin {
-        NativeOrigin::PendingLoad => registry.apply_load_terminal(
-            TerminalReport {
-                target: &req.session,
-                key: &receipt.skill_key,
-                invocation_id: receipt.invocation_id,
-                channel: DeliveryChannel::Native,
-                payload: TerminalPayload::FullSuccess {
-                    digest,
-                    bytes: utf8_bytes,
-                    receipt_ts_ms: receipt.receipt_ts_ms,
-                    whole_untransformed: true,
-                },
-                native_witness: Some(witness),
+        NativeOrigin::PendingLoad => deps.store.apply_load_terminal_report(&LoadTerminalCommit {
+            session: req.session.clone(),
+            key: receipt.skill_key.clone(),
+            invocation_id: receipt.invocation_id,
+            channel: DeliveryChannel::Native,
+            payload: TerminalPayload::FullSuccess {
+                digest: receipt.observed_digest.clone(),
+                bytes: receipt.observed_bytes,
+                receipt_ts_ms: receipt.receipt_ts_ms,
+                whole_untransformed: true,
             },
-            req.event_ts_ms,
-        ),
-        NativeOrigin::Unsolicited => registry.apply_native_read(
-            &req.session,
-            &receipt.skill_key,
+            native_witness: Some(witness),
+            event_ts_ms: req.event_ts_ms,
+        }),
+        NativeOrigin::Unsolicited => deps.store.apply_native_read_event(&NativeReadCommit {
+            session: req.session.clone(),
+            key: receipt.skill_key.clone(),
             witness,
-            receipt.receipt_ts_ms,
-            req.event_ts_ms,
-        ),
+            receipt_ts_ms: receipt.receipt_ts_ms,
+            event_ts_ms: req.event_ts_ms,
+        }),
     };
-    if applied != TransitionOutcome::Applied {
-        return ToolObserveOutcome::NoOp;
-    }
-    if let Err(err) = deps.store.save_registry(&registry) {
-        return ToolObserveOutcome::Degraded(err.to_string());
-    }
-    match receipt.origin {
-        NativeOrigin::PendingLoad => ToolObserveOutcome::DeliveredPending,
-        NativeOrigin::Unsolicited => ToolObserveOutcome::DeliveredUnsolicited,
+    match applied {
+        Ok(TransitionOutcome::Applied) => match receipt.origin {
+            NativeOrigin::PendingLoad => ToolObserveOutcome::DeliveredPending,
+            NativeOrigin::Unsolicited => ToolObserveOutcome::DeliveredUnsolicited,
+        },
+        Ok(TransitionOutcome::NoOp) => ToolObserveOutcome::NoOp,
+        Err(err) => ToolObserveOutcome::Degraded(err.to_string()),
     }
 }
 
@@ -211,7 +221,15 @@ fn try_promote_native(
     syntax: ReadClass<&str>,
     receipt: &HostReceiptEvidence,
 ) -> ToolObserveOutcome {
-    let stat = match deps.fs.stat_skill_artifact(&receipt.canonical_path) {
+    let record = match deps
+        .store
+        .load_skill_record(&req.session.scope.project_root, &receipt.skill_key.skill_id)
+    {
+        Ok(Some(rec)) if rec.available && rec.key == receipt.skill_key => rec,
+        Ok(_) => return ToolObserveOutcome::NoOp,
+        Err(err) => return ToolObserveOutcome::Degraded(err.to_string()),
+    };
+    let expected = match deps.fs.stat_skill_artifact(&record.rel_path) {
         Ok(Some(s)) => s,
         Ok(None) => return ToolObserveOutcome::NoOp,
         Err(err) => return ToolObserveOutcome::Degraded(err.to_string()),
@@ -224,18 +242,18 @@ fn try_promote_native(
         origin: receipt.origin,
         pending_origin_retained: receipt.pending_origin_retained,
         pending_slot_matches: receipt.pending_slot_matches,
-        canonical_path: &stat.canonical_path,
-        expected_path: &receipt.expected_path,
-        file_handle: stat.file_handle,
-        expected_handle: receipt.expected_handle,
+        canonical_path: &receipt.observed_path,
+        expected_path: &expected.canonical_path,
+        file_handle: receipt.observed_handle,
+        expected_handle: expected.file_handle,
         root_id: &receipt.skill_key.scope_root_id,
-        expected_root_id: &receipt.skill_key.scope_root_id,
+        expected_root_id: &record.key.scope_root_id,
         catalog_version: &receipt.skill_key.version_hash,
-        expected_catalog_version: &receipt.skill_key.version_hash,
-        utf8_bytes: stat.utf8_bytes,
-        expected_utf8_bytes: stat.utf8_bytes,
-        digest: &stat.digest,
-        expected_digest: &stat.digest,
+        expected_catalog_version: &record.key.version_hash,
+        utf8_bytes: receipt.observed_bytes,
+        expected_utf8_bytes: record.bytes,
+        digest: &receipt.observed_digest,
+        expected_digest: &record.digest,
         visible,
         session: &req.session,
         scoped_skill_key: &receipt.skill_key,
@@ -244,7 +262,7 @@ fn try_promote_native(
     }) else {
         return ToolObserveOutcome::NoOp;
     };
-    apply_verified_witness(deps, req, receipt, &witness, stat.digest, stat.utf8_bytes)
+    apply_verified_witness(deps, req, receipt, witness)
 }
 
 /// Processes a tool observation strictly with zero HTTP POSTs.
@@ -256,10 +274,10 @@ pub fn handle_tool_observed(
     if matches!(syntax, ReadClass::FullReadCandidate(_))
         && let Some(receipt) = req.host_receipt.as_ref()
     {
-        let promoted = try_promote_native(deps, req, syntax, receipt);
+        let promoted = try_promote_native(deps, req, syntax.clone(), receipt);
         if promoted != ToolObserveOutcome::NoOp {
             return promoted;
         }
     }
-    record_workspace_touch(deps, req)
+    record_workspace_touch(deps, req, &syntax)
 }

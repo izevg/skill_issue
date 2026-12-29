@@ -1,4 +1,4 @@
-//! Clock, centralized config, library filesystem, and self-update port traits.
+//! Clock, centralized config, library filesystem, and lock-scoped self-update ports.
 
 use skill_issue_domain::activation::PolicyParams;
 use skill_issue_domain::breaker::BreakerParams;
@@ -6,7 +6,7 @@ use skill_issue_domain::governor::{InvocationConfig, ProjectInvocationOverride};
 use skill_issue_domain::safety::{
     GuardedTargetSnapshot, ObjId, PatchOutcome, ReplacementCapability, WalkStepObservation,
 };
-use skill_issue_domain::update::{Target, UpdateState, Version};
+use skill_issue_domain::update::{Event as UpdateEvent, Target, UpdateState, Version};
 
 use super::scorer::{EndpointPrivacyPolicy, SystemOneEndpointConfig};
 use super::storage::ResourceEntry;
@@ -152,39 +152,67 @@ pub struct ReadFileResult {
     pub root_obj_id: ObjId,
     /// Root display segment name for `walk_observations`.
     pub root_name: String,
+    /// Opened regular file identity attested by the adapter.
+    pub file_obj_id: ObjId,
     /// No-follow walk observations proving containment.
     pub observations: Vec<WalkStepObservation>,
 }
 
-/// Request to persist a durable backup and apply a guarded surgical `SKILL.md` repair.
+/// Skill-directory-scoped resource read request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepairApplyRequest {
+pub struct SkillResourceReadRequest {
+    /// Trusted library root containing the skill.
+    pub root: ScopedSkillRoot,
+    /// Verified skill directory path relative to `root`.
+    pub skill_dir_rel_path: String,
+    /// Caller-requested resource path relative to the skill directory.
+    pub resource_rel_path: String,
+}
+
+/// Shared target skill file descriptor for backup and guarded replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillFileTarget {
     /// Target scope root ID.
     pub scope_root_id: String,
     /// Target skill ID.
     pub skill_id: String,
     /// Relative path to `SKILL.md`.
     pub target_rel_path: String,
-    /// Expected parent directory and pre-image snapshot.
-    pub expected_pre: GuardedTargetSnapshot,
-    /// Expected parent directory and post-image snapshot.
-    pub expected_post: GuardedTargetSnapshot,
-    /// Validated surgical replacement text.
-    pub proposed_content: String,
-    /// Durable backup category label (outside disposable cache).
+}
+
+/// Request to persist a durable backup outside cache BEFORE any file replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupCreateRequest {
+    /// Target skill file identity.
+    pub target: SkillFileTarget,
+    /// Exact original bytes to back up.
+    pub original_content: String,
+    /// Pre-image SHA-256 hex digest.
+    pub pre_image_sha256: String,
+    /// Expected post-image SHA-256 hex digest.
+    pub post_image_sha256: String,
+    /// Durable backup category label (`"repair"` or `"setup"`).
     pub backup_dir_label: String,
 }
 
-/// Outcome of an opt-in backup-first guarded repair write.
+/// Guarded conditional file replacement request executed AFTER backup creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepairApplyResult {
-    /// Durable backup manifest ID created prior to replacement.
+pub struct GuardedReplaceRequest {
+    /// Immutable operator-approved repair plan identifier.
+    pub plan_id: String,
+    /// Durable backup ID created prior to this replacement.
     pub backup_id: String,
-    /// Verified guarded replacement outcome.
-    pub outcome: PatchOutcome,
+    /// Target skill file identity.
+    pub target: SkillFileTarget,
+    /// Expected parent directory and pre-image snapshot.
+    pub expected_pre: GuardedTargetSnapshot,
+    /// Expected parent directory and post-image snapshot (with computed proposed SHA-256).
+    pub expected_post: GuardedTargetSnapshot,
+    /// Validated surgical replacement text.
+    pub proposed_content: String,
 }
 
-/// Trusted library filesystem port (strictly read-only outside `apply_guarded_repair`).
+/// Trusted library filesystem port (strictly read-only outside backup + guarded replace).
 pub trait LibraryFsPort {
     /// Scans one configured trusted root yielding raw files and containment observations.
     fn scan_root(&self, root: &ScopedSkillRoot) -> Result<Vec<RawSkillFile>, ApplicationError>;
@@ -194,6 +222,11 @@ pub trait LibraryFsPort {
         root: &ScopedSkillRoot,
         rel_path: &str,
     ) -> Result<ReadFileResult, ApplicationError>;
+    /// Reads a resource strictly anchored inside a single skill directory handle.
+    fn read_skill_resource_file(
+        &self,
+        req: &SkillResourceReadRequest,
+    ) -> Result<ReadFileResult, ApplicationError>;
     /// Probes the current guarded snapshot and platform replacement capability.
     fn probe_target(
         &self,
@@ -201,11 +234,15 @@ pub trait LibraryFsPort {
         skill_id: &str,
         rel_path: &str,
     ) -> Result<(GuardedTargetSnapshot, ReplacementCapability), ApplicationError>;
-    /// Saves a durable backup outside cache and applies a guarded repair (opt-in only).
-    fn apply_guarded_repair(
+    /// Computes lowercase SHA-256 hex digest over `bytes`.
+    fn sha256_hex(&self, bytes: &[u8]) -> String;
+    /// Persists a durable backup outside cache prior to guarded replacement.
+    fn create_durable_backup(&self, req: &BackupCreateRequest) -> Result<String, ApplicationError>;
+    /// Applies a guarded replacement and verifies post-image under the same guard.
+    fn apply_guarded_replacement(
         &self,
-        req: &RepairApplyRequest,
-    ) -> Result<RepairApplyResult, ApplicationError>;
+        req: &GuardedReplaceRequest,
+    ) -> Result<PatchOutcome, ApplicationError>;
     /// Stats a canonical skill artifact for native read verification.
     fn stat_skill_artifact(
         &self,
@@ -213,7 +250,18 @@ pub trait LibraryFsPort {
     ) -> Result<Option<ArtifactStat>, ApplicationError>;
 }
 
-/// Request to verify, smoke-check (`--version`), and atomically replace the executable.
+/// Request to extract in memory and run a `--version` smoke check before replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmokeCheckRequest {
+    /// Expected release version.
+    pub expected_version: Version,
+    /// Compiled release target triple.
+    pub target: Target,
+    /// Downloaded checksum-verified archive bytes.
+    pub archive_bytes: Vec<u8>,
+}
+
+/// Request to replace the running executable after checksum and `--version` verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInstallRequest {
     /// Currently running release version.
@@ -226,9 +274,39 @@ pub struct UpdateInstallRequest {
     pub archive_bytes: Vec<u8>,
     /// Verified lowercase SHA-256 hex digest from `SHA256SUMS`.
     pub expected_sha256: String,
+    /// Exact version observed during `--version` smoke execution.
+    pub smoke_checked_version: Version,
 }
 
-/// Self-update network, hashing, state persistence, and platform replacement port.
+/// Operations permitted exclusively while holding the updater lifecycle and file locks.
+pub trait UpdateLockedOps {
+    /// Loads persisted `update/state.json`.
+    fn load_update_state(&mut self) -> Result<UpdateState, ApplicationError>;
+    /// Saves persisted `update/state.json`.
+    fn save_update_state(&mut self, state: &UpdateState) -> Result<(), ApplicationError>;
+    /// Fetches latest stable release version from GitHub Releases.
+    fn fetch_latest_release(&mut self) -> Result<Version, ApplicationError>;
+    /// Fetches `SHA256SUMS` text for `version`.
+    fn fetch_checksums(&mut self, version: &Version) -> Result<String, ApplicationError>;
+    /// Fetches the fixed release archive bytes for `(version, target)`.
+    fn fetch_archive(
+        &mut self,
+        version: &Version,
+        target: Target,
+    ) -> Result<Vec<u8>, ApplicationError>;
+    /// Computes lowercase SHA-256 hex digest over `bytes`.
+    fn sha256_hex(&self, bytes: &[u8]) -> String;
+    /// Extracts executable in memory and runs `--version`, returning the observed version.
+    fn smoke_check_archive(&mut self, req: &SmokeCheckRequest)
+    -> Result<Version, ApplicationError>;
+    /// Atomically replaces the executable after checksum and smoke verification.
+    fn replace_verified_binary(
+        &mut self,
+        req: &UpdateInstallRequest,
+    ) -> Result<(), ApplicationError>;
+}
+
+/// Self-update port enforcing lock-scoped state/install access and idempotent notice claims.
 pub trait UpdatePort {
     /// Currently running semantic version (`0.0.0` for dev builds).
     fn current_version(&self) -> Version;
@@ -236,19 +314,14 @@ pub trait UpdatePort {
     fn current_target(&self) -> Option<Target>;
     /// Current executable path used for package-manager ownership checks.
     fn executable_path(&self) -> String;
-    /// Loads persisted `update/state.json`.
-    fn load_update_state(&self) -> Result<UpdateState, ApplicationError>;
-    /// Saves persisted `update/state.json`.
-    fn save_update_state(&self, state: &UpdateState) -> Result<(), ApplicationError>;
-    /// Fetches latest stable release version from GitHub Releases.
-    fn fetch_latest_release(&self) -> Result<Version, ApplicationError>;
-    /// Fetches `SHA256SUMS` text for `version`.
-    fn fetch_checksums(&self, version: &Version) -> Result<String, ApplicationError>;
-    /// Fetches the fixed release archive bytes for `(version, target)`.
-    fn fetch_archive(&self, version: &Version, target: Target)
-    -> Result<Vec<u8>, ApplicationError>;
-    /// Computes lowercase SHA-256 hex digest over `bytes`.
-    fn sha256_hex(&self, bytes: &[u8]) -> String;
-    /// Extracts executable, runs `--version` smoke check, and replaces the binary.
-    fn install_verified_archive(&self, req: &UpdateInstallRequest) -> Result<(), ApplicationError>;
+    /// Runs `op` while holding the exclusive updater lock spanning state load, check, install, and save.
+    fn with_update_lock(
+        &self,
+        op: &mut dyn FnMut(&mut dyn UpdateLockedOps) -> Result<(), ApplicationError>,
+    ) -> Result<(), ApplicationError>;
+    /// Idempotently claims a pending one-time session-start notice after `SessionStart` commits.
+    fn claim_pending_notice(
+        &self,
+        claim_key: &str,
+    ) -> Result<Option<UpdateEvent>, ApplicationError>;
 }

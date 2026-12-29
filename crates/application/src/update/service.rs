@@ -1,20 +1,22 @@
-//! Self-update service composing `skill_issue_domain::update` policy and verification.
+//! Lock-scoped self-update service composing `skill_issue_domain::update` policy and smoke checks.
 
 use std::path::Path;
 
 use skill_issue_domain::update::{
-    Decision, Policy, UpdateInvocationMode, Version, checksum_of, decide, managed_by,
-    should_check_now,
+    Decision, Policy, Target, UpdateInvocationMode, UpdateState, Version, checksum_of, decide,
+    managed_by, should_check_now,
 };
 
 use crate::ApplicationError;
-use crate::ports::{ClockPort, ConfigPort, UpdateInstallRequest, UpdatePort};
+use crate::ports::{
+    ClockPort, ConfigPort, SmokeCheckRequest, UpdateInstallRequest, UpdateLockedOps, UpdatePort,
+};
 
 /// Injected ports required by `run_update`.
 pub struct UpdateDeps<'a> {
     /// Centralized config provider supplying `[update]` switches and env opt-out.
     pub config: &'a dyn ConfigPort,
-    /// Platform updater port (state persistence, GitHub fetch, SHA-256, smoke check, install).
+    /// Platform updater port enforcing lock-scoped state/fetch/smoke/install access.
     pub update: &'a dyn UpdatePort,
     /// Clock source.
     pub clock: &'a dyn ClockPort,
@@ -49,88 +51,128 @@ pub enum UpdateOutcome {
     },
 }
 
-fn verify_and_install(
-    deps: &UpdateDeps<'_>,
+fn verify_smoke_and_install(
+    ops: &mut dyn UpdateLockedOps,
+    target: Target,
     current: Version,
     latest: Version,
 ) -> Result<UpdateOutcome, ApplicationError> {
-    let target = deps
-        .update
-        .current_target()
-        .ok_or_else(|| ApplicationError::UpdateFailed("unsupported release target".into()))?;
     let asset_name = target.archive_name(&latest);
-    let sums = deps.update.fetch_checksums(&latest)?;
+    let sums = ops.fetch_checksums(&latest)?;
     let expected_sha256 = checksum_of(&sums, &asset_name).ok_or_else(|| {
         ApplicationError::UpdateFailed(format!(
             "missing or invalid SHA256SUMS entry for {asset_name}"
         ))
     })?;
-    let archive_bytes = deps.update.fetch_archive(&latest, target)?;
-    let actual_sha256 = deps.update.sha256_hex(&archive_bytes);
-    if actual_sha256 != expected_sha256 {
+    let archive_bytes = ops.fetch_archive(&latest, target)?;
+    if ops.sha256_hex(&archive_bytes) != expected_sha256 {
         return Err(ApplicationError::UpdateFailed(format!(
             "SHA-256 mismatch for {asset_name}"
         )));
     }
-    deps.update
-        .install_verified_archive(&UpdateInstallRequest {
-            current_version: current,
-            new_version: latest,
-            target,
-            archive_bytes,
-            expected_sha256,
-        })?;
+    let observed_ver = ops.smoke_check_archive(&SmokeCheckRequest {
+        expected_version: latest,
+        target,
+        archive_bytes: archive_bytes.clone(),
+    })?;
+    if observed_ver != latest {
+        return Err(ApplicationError::UpdateFailed(format!(
+            "smoke check returned {observed_ver}, expected {latest}"
+        )));
+    }
+    ops.replace_verified_binary(&UpdateInstallRequest {
+        current_version: current,
+        new_version: latest,
+        target,
+        archive_bytes,
+        expected_sha256,
+        smoke_checked_version: observed_ver,
+    })?;
     Ok(UpdateOutcome::Updated {
         from: current,
         to: latest,
     })
 }
 
-fn record_and_return_failure(
-    deps: &UpdateDeps<'_>,
-    state: &mut skill_issue_domain::update::UpdateState,
+fn record_failure(
+    ops: &mut dyn UpdateLockedOps,
+    state: &mut UpdateState,
     now_ms: u64,
     err: ApplicationError,
 ) -> Result<UpdateOutcome, ApplicationError> {
     state.record_failure(now_ms, &err.to_string());
-    deps.update.save_update_state(state)?;
+    ops.save_update_state(state)?;
     Err(err)
 }
 
-fn apply_update_decision(
-    deps: &UpdateDeps<'_>,
-    state: &mut skill_issue_domain::update::UpdateState,
-    decision: Decision,
-    current: Version,
-    latest: Version,
+fn execute_install_decision(
+    ops: &mut dyn UpdateLockedOps,
+    state: &mut UpdateState,
+    target: Option<Target>,
+    versions: (Version, Version),
     now_ms: u64,
 ) -> Result<UpdateOutcome, ApplicationError> {
+    let (current, latest) = versions;
+    let Some(tgt) = target else {
+        return record_failure(
+            ops,
+            state,
+            now_ms,
+            ApplicationError::UpdateFailed("unsupported release target".into()),
+        );
+    };
+    match verify_smoke_and_install(ops, tgt, current, latest) {
+        Ok(outcome) => {
+            state.record_updated(&current, &latest);
+            ops.save_update_state(state)?;
+            Ok(outcome)
+        }
+        Err(err) => record_failure(ops, state, now_ms, err),
+    }
+}
+
+fn apply_decision(
+    ops: &mut dyn UpdateLockedOps,
+    state: &mut UpdateState,
+    target: Option<Target>,
+    decision: Decision,
+    versions: (Version, Version),
+    now_ms: u64,
+) -> Result<UpdateOutcome, ApplicationError> {
+    let (current, latest) = versions;
     match decision {
         Decision::Disabled => Ok(UpdateOutcome::Disabled),
         Decision::Throttled => Ok(UpdateOutcome::Throttled),
         Decision::DevBuild => Ok(UpdateOutcome::DevBuild),
         Decision::UpToDate => {
-            deps.update.save_update_state(state)?;
+            ops.save_update_state(state)?;
             Ok(UpdateOutcome::UpToDate(current))
         }
         Decision::Notify => {
             state.record_available(&latest);
-            deps.update.save_update_state(state)?;
+            ops.save_update_state(state)?;
             Ok(UpdateOutcome::Available { current, latest })
         }
-        Decision::Install => match verify_and_install(deps, current, latest) {
-            Ok(outcome) => {
-                state.record_updated(&current, &latest);
-                deps.update.save_update_state(state)?;
-                Ok(outcome)
-            }
-            Err(err) => record_and_return_failure(deps, state, now_ms, err),
-        },
+        Decision::Install => execute_install_decision(ops, state, target, versions, now_ms),
     }
 }
 
-/// Runs self-update honoring global opt-out, mode throttle rules, dev/package-manager guards,
-/// and strict `SHA256SUMS` verification before replacement.
+fn check_early_update_exit(
+    policy: Policy,
+    current: Version,
+    exe_path: &str,
+) -> Option<UpdateOutcome> {
+    if policy.no_update_env || !policy.check {
+        return Some(UpdateOutcome::Disabled);
+    }
+    if current.is_dev() {
+        return Some(UpdateOutcome::DevBuild);
+    }
+    managed_by(Path::new(exe_path)).map(UpdateOutcome::ManagedByPackageManager)
+}
+
+/// Runs self-update under the exclusive updater lock spanning state load, check, smoke check,
+/// replacement, and state save.
 pub fn run_update(
     deps: &UpdateDeps<'_>,
     mode: UpdateInvocationMode,
@@ -141,26 +183,29 @@ pub fn run_update(
         auto: cfg.update_auto,
         no_update_env: cfg.no_update_env,
     };
-    if policy.no_update_env || !policy.check {
-        return Ok(UpdateOutcome::Disabled);
-    }
     let current = deps.update.current_version();
-    if current.is_dev() {
-        return Ok(UpdateOutcome::DevBuild);
+    if let Some(early) = check_early_update_exit(policy, current, &deps.update.executable_path()) {
+        return Ok(early);
     }
-    if let Some(manager) = managed_by(Path::new(&deps.update.executable_path())) {
-        return Ok(UpdateOutcome::ManagedByPackageManager(manager));
-    }
-    let mut state = deps.update.load_update_state()?;
+    let target = deps.update.current_target();
     let now_ms = deps.clock.now_ms();
-    if !should_check_now(policy, mode, &state, now_ms) {
-        return Ok(UpdateOutcome::Throttled);
-    }
-    let latest = match deps.update.fetch_latest_release() {
-        Ok(ver) => ver,
-        Err(err) => return record_and_return_failure(deps, &mut state, now_ms, err),
-    };
-    state.record_checked(now_ms, &latest);
-    let decision = decide(&current, &latest, policy, mode);
-    apply_update_decision(deps, &mut state, decision, current, latest, now_ms)
+    let mut outcome: Option<UpdateOutcome> = None;
+    deps.update.with_update_lock(&mut |ops| {
+        let mut state = ops.load_update_state()?;
+        if !should_check_now(policy, mode, &state, now_ms) {
+            outcome = Some(UpdateOutcome::Throttled);
+            return Ok(());
+        }
+        let latest = match ops.fetch_latest_release() {
+            Ok(ver) => ver,
+            Err(err) => return record_failure(ops, &mut state, now_ms, err).map(|_| ()),
+        };
+        state.record_checked(now_ms, &latest);
+        let decision = decide(&current, &latest, policy, mode);
+        let out = apply_decision(ops, &mut state, target, decision, (current, latest), now_ms)?;
+        outcome = Some(out);
+        Ok(())
+    })?;
+    outcome
+        .ok_or_else(|| ApplicationError::UpdateFailed("updater lock exited without outcome".into()))
 }

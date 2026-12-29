@@ -4,10 +4,17 @@ pub mod lifecycle;
 pub mod prompt;
 pub mod tool_observe;
 
-use skill_issue_domain::governor::SkipReason;
-use skill_issue_domain::session::SessionRef;
+use skill_issue_domain::activation::{
+    Candidate, ScoreProvenance, Tier, classify_with_hysteresis, ema_update_bps,
+};
+use skill_issue_domain::governor::{CachedObservation, SkipReason};
+use skill_issue_domain::session::{BindingStatus, ScoreObservation, SessionRef};
 
-use crate::ports::StateStorePort;
+use crate::ports::{
+    BindingSnapshot, EndpointPrivacyPolicy, FenceResult, GlobalConfig, IndexedSkillRecord,
+    ScoredCandidateItem, SessionSnapshot, SkippedTurnCommit, StateStorePort,
+    SystemOneEndpointConfig,
+};
 
 pub use crate::scoring::ScorerRuntimeDeps as PushDeps;
 pub use lifecycle::{LifecycleDeps, LifecycleEvent, LifecycleOutcome, handle_lifecycle_event};
@@ -30,12 +37,14 @@ pub struct PromptRequest {
     pub event_ts_ms: i64,
     /// Raw user prompt text (redacted before any outbound formatting).
     pub prompt: String,
-    /// Optional approved project instructions.
+    /// Optional approved project instructions (included only if allowed by policy).
     pub project_instructions: Option<String>,
-    /// Optional approved recent dialogue turns.
+    /// Optional approved recent dialogue turns (included only if allowed by policy).
     pub dialogue_turns: Vec<String>,
     /// True when the user explicitly asked to re-evaluate/recommend skills.
     pub explicit_reask: bool,
+    /// True when this prompt represents a substantive topic/goal reset.
+    pub reset_covered: bool,
 }
 
 /// Compact recommendation frame emitted on push (never full `SKILL.md` contents).
@@ -51,7 +60,7 @@ pub struct PushRecommendation {
     pub frame: String,
     /// True when served from cache with zero HTTP debit.
     pub from_cache: bool,
-    /// True when a partial batch was tolerated.
+    /// True when a partial batch was tolerated (focus & anchor preserved/unupdated).
     pub partial_batch: bool,
     /// True when best-effort cache write failed.
     pub cache_write_degraded: bool,
@@ -68,66 +77,202 @@ pub enum PushOutcome {
     Skipped(SkipReason),
     /// Fail-open degradation carrying an explicit reason code and detail.
     Degraded {
-        /// Machine-readable reason (`config_invalid`, `auth`, `transport`, etc.).
+        /// Machine-readable reason (`config_invalid`, `auth`, `transport`, `stale_fence`, etc.).
         reason: &'static str,
         /// Human-readable English diagnostic.
         detail: String,
     },
 }
 
+pub(super) struct TurnEnv {
+    pub endpoint: SystemOneEndpointConfig,
+    pub cfg: GlobalConfig,
+    pub privacy: EndpointPrivacyPolicy,
+    pub snapshot: SessionSnapshot,
+    pub turn_seq: u64,
+    pub owner_token: String,
+    pub catalog_rev: u64,
+}
+
+pub(super) struct PreparedTurn {
+    pub env: TurnEnv,
+    pub now_ms: u64,
+    pub selected: Vec<IndexedSkillRecord>,
+    pub state: String,
+    pub candidates: Vec<ScoredCandidateItem>,
+    pub batch_identity: String,
+    pub debounced: bool,
+}
+
+pub(super) fn skip_ctx(
+    env: &TurnEnv,
+    req: &PromptRequest,
+    reason: SkipReason,
+    invalidate: bool,
+) -> SkippedTurnCommit {
+    SkippedTurnCommit {
+        session: req.session.clone(),
+        prompt_id: req.prompt_id.clone(),
+        turn_seq: env.turn_seq,
+        owner_token: env.owner_token.clone(),
+        event_ts_ms: req.event_ts_ms,
+        reason,
+        invalidate_anchor: invalidate,
+    }
+}
+
+pub(super) fn check_debounced(
+    deps: &PushDeps<'_>,
+    env: &TurnEnv,
+    req: &PromptRequest,
+    now_ms: u64,
+    batch_identity: &str,
+) -> Result<bool, PushOutcome> {
+    if env.cfg.invocation.profile != skill_issue_domain::governor::InvocationProfile::Adaptive
+        || req.explicit_reask
+        || env.cfg.invocation.debounce_ms == 0
+    {
+        return Ok(false);
+    }
+    let mark = deps
+        .store
+        .load_debounce_mark(&req.session)
+        .map_err(|e| degraded("store_unavailable", e.to_string()))?;
+    Ok(mark.is_some_and(|m| {
+        m.generation == req.session.generation
+            && m.batch_identity == batch_identity
+            && now_ms.saturating_sub(m.admitted_ms) < env.cfg.invocation.debounce_ms
+    }))
+}
+
+pub(super) fn load_and_reserve(
+    deps: &PushDeps<'_>,
+    req: &PromptRequest,
+) -> Result<(TurnEnv, u64), PushOutcome> {
+    let endpoint = deps
+        .config
+        .load_endpoint_config()
+        .map_err(|e| degraded("config_invalid", e.to_string()))?;
+    let cfg = crate::scoring::load_scoped_config(deps.config, &req.session.scope.project_root)
+        .map_err(|e| degraded("config_invalid", e.to_string()))?;
+    if !cfg.scorer_enabled {
+        return Err(PushOutcome::Skipped(SkipReason::ObservationOnly));
+    }
+    let privacy = deps
+        .config
+        .load_endpoint_privacy(endpoint.canonical_identity())
+        .map_err(|e| degraded("config_invalid", e.to_string()))?;
+    let now_ms = deps.clock.now_ms();
+    let snapshot = deps
+        .store
+        .load_session_snapshot(&req.session, now_ms)
+        .map_err(|e| degraded("store_unavailable", e.to_string()))?
+        .ok_or(PushOutcome::Skipped(SkipReason::Duplicate))?;
+    let owner_token = format!(
+        "push-{}-{}-{}",
+        req.session.generation, req.prompt_id, now_ms
+    );
+    let reserved = deps
+        .store
+        .reserve_and_claim_prompt(&crate::ports::ReservePromptRequest {
+            session: req.session.clone(),
+            prompt_id: req.prompt_id.clone(),
+            request_digest: req.request_digest.clone(),
+            event_ts_ms: req.event_ts_ms,
+            owner_token: owner_token.clone(),
+        })
+        .map_err(|e| degraded("store_unavailable", e.to_string()))?;
+    let (turn_seq, catalog_rev) = match reserved {
+        crate::ports::PromptReservationOutcome::Reserved {
+            turn_seq,
+            catalog_revision,
+            ..
+        } => (turn_seq, catalog_revision),
+        crate::ports::PromptReservationOutcome::Duplicate => {
+            return Err(PushOutcome::Skipped(SkipReason::Duplicate));
+        }
+        crate::ports::PromptReservationOutcome::InFlight => {
+            return Err(PushOutcome::Skipped(SkipReason::InFlight));
+        }
+    };
+    Ok((
+        TurnEnv {
+            endpoint,
+            cfg,
+            privacy,
+            snapshot,
+            turn_seq,
+            owner_token,
+            catalog_rev,
+        },
+        now_ms,
+    ))
+}
+
 pub(super) fn degraded(reason: &'static str, detail: String) -> PushOutcome {
     PushOutcome::Degraded { reason, detail }
 }
 
-pub(super) fn skip_turn(
-    store: &dyn StateStorePort,
-    registry: &mut skill_issue_domain::session::SessionRegistry,
-    req: &PromptRequest,
-    turn_seq: u64,
-    reason: SkipReason,
-) -> PushOutcome {
-    if registry.apply_turn_skipped(&req.session, &req.prompt_id, turn_seq, req.event_ts_ms)
-        == skill_issue_domain::session::TransitionOutcome::Applied
-        && let Err(err) = store.save_registry(registry)
-    {
-        return degraded("store_unavailable", err.to_string());
+pub(super) fn commit_skip(store: &dyn StateStorePort, commit: &SkippedTurnCommit) -> PushOutcome {
+    match store.commit_skipped_turn(commit) {
+        Ok(FenceResult::Accepted(())) => PushOutcome::Skipped(commit.reason),
+        Ok(FenceResult::StaleFence) => degraded("stale_fence", "turn fence invalidated".into()),
+        Err(err) => degraded("store_unavailable", err.to_string()),
     }
-    PushOutcome::Skipped(reason)
+}
+
+pub(super) fn is_delivered_binding(snapshot: &SessionSnapshot, rec: &IndexedSkillRecord) -> bool {
+    snapshot
+        .bindings
+        .iter()
+        .any(|b| b.key == rec.key && b.status == BindingStatus::Delivered)
+}
+
+fn push_allowed_for_binding(
+    binding: Option<&BindingSnapshot>,
+    turn_seq: u64,
+    explicit_reask: bool,
+) -> bool {
+    let Some(b) = binding else {
+        return true;
+    };
+    match b.status {
+        BindingStatus::Delivered | BindingStatus::LoadPending(_) => false,
+        BindingStatus::Recommended => {
+            let cooled = b
+                .last_recommended_turn
+                .is_none_or(|last| turn_seq.saturating_sub(last) >= 2);
+            explicit_reask || (b.reentry_armed && cooled)
+        }
+        BindingStatus::Fresh
+        | BindingStatus::Eligible
+        | BindingStatus::LoadUnknown
+        | BindingStatus::Deactivated => true,
+    }
 }
 
 pub(super) fn build_candidate(
-    registry: &skill_issue_domain::session::SessionRegistry,
-    cfg: &crate::ports::GlobalConfig,
+    snapshot: &SessionSnapshot,
+    cfg: &GlobalConfig,
     req: &PromptRequest,
     turn_seq: u64,
-    rec: &crate::ports::IndexedSkillRecord,
-    obs: &skill_issue_domain::governor::CachedObservation,
-) -> (
-    skill_issue_domain::activation::Candidate,
-    skill_issue_domain::session::ScoreObservation,
-) {
-    use skill_issue_domain::activation::{
-        Candidate, ScoreProvenance, Tier, classify_with_hysteresis, ema_update_bps,
-    };
-    use skill_issue_domain::session::{
-        ScoreObservation, SuppressionDecision, should_suppress_reentry,
-    };
-    let session = registry.sessions.get(&req.session.key);
-    let prev = session
-        .and_then(|s| s.bindings.get(&rec.key.slot_id()))
-        .filter(|b| b.generation == req.session.generation && b.key == rec.key)
-        .and_then(|b| b.score);
-    let (prev_ema, prev_tier) = prev.map_or((0, Tier::None), |s| (s.ema_bps, s.tier));
+    rec: &IndexedSkillRecord,
+    obs: &CachedObservation,
+) -> (Candidate, ScoreObservation) {
+    let binding = snapshot
+        .bindings
+        .iter()
+        .find(|b| b.key.slot_id() == rec.key.slot_id() && b.key == rec.key);
+    let (prev_ema, prev_tier) = binding
+        .and_then(|b| b.score)
+        .map_or((0, Tier::None), |s| (s.ema_bps, s.tier));
     let ema_bps = ema_update_bps(prev_ema, obs.score_bps, cfg.ema_alpha_bps);
     let prov = obs
         .none_bps
         .map_or(ScoreProvenance::Noul, |none_bps| ScoreProvenance::Choice {
             none_bps,
         });
-    let push_ok = session.is_some_and(|s| {
-        should_suppress_reentry(s, &rec.key, turn_seq, req.explicit_reask)
-            == SuppressionDecision::Allow
-    });
+    let push_ok = push_allowed_for_binding(binding, turn_seq, req.explicit_reask);
     let cand = Candidate {
         scope_root_id: rec.key.scope_root_id.clone(),
         skill_id: rec.key.skill_id.clone(),
@@ -146,7 +291,13 @@ pub(super) fn build_candidate(
         requires: rec.requires.clone(),
         conflicts_with: rec.conflicts_with.clone(),
     };
-    let tier = classify_with_hysteresis(cfg.policy, prev_tier, ema_bps, false, rec.pinned);
+    let tier = classify_with_hysteresis(
+        cfg.policy,
+        prev_tier,
+        ema_bps,
+        req.reset_covered,
+        rec.pinned,
+    );
     let eligible = cand.push_eligible();
     (
         cand,
