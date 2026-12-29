@@ -13,22 +13,25 @@ Formal verification targets the small, high-stakes state machines and safety inv
 of `skill-issue`: session delivery state, deduplication, staleness/compaction recovery,
 circuit-breaker behavior, hysteresis bounds, and path containment.
 
-## Active baseline suites and Wave 2.5 governor obligations
+## Active formal verification suites
 
-The baseline formal verification suites are active and passing on this branch:
+All Wave 2 / 2.5 formal verification suites are landed and passing on `release/0.1.0`:
 
-- `formal/lean/` with `SkillIssueFormal/Audit.lean` and `theorem-inventory.txt` (32 baseline
-  Lean 4 theorems, `0 sorry`, `0` custom axioms).
-- `formal/z3/` with `verify.py`, `manifest.json`, declaration-only `smt/*.smt2` models
-  (`obl_*` nullary Boolean obligations: 27 SMT obligations), and `py/*.py` Z3py modules (20
-  theorems, 23 negative controls; `uv run --with z3-solver`).
-- `formal/specular/` with `run_tlc.sh` (3 baseline TLA+/TLC models — `SessionDelivery`,
-  `CircuitBreakerLease`, `GuardedPatch` — on Java 21 `temurin-21`).
+- `formal/lean/` with `SkillIssueFormal/Audit.lean` and `theorem-inventory.txt` (**48 Lean 4
+  theorems**, `0 sorry`, `0` custom axioms, including
+  `formal/lean/SkillIssueFormal/Governor/{Model,ReadGuardTheorems,GovernorTheorems,LedgerTheorems}.lean`).
+- `formal/z3/` with `verify.py`, `manifest.json`, declaration-only SMT-LIB2 models (`obl_*`
+  nullary Boolean obligations: **33 SMT obligations (`unsat`) across 5 models** — `smt/*.smt2` and
+  `governor/governor.smt2`), and Z3py modules (**27 Z3py theorems (`unsat`)**, **32 negative
+  controls (`sat`)**, and **4 positive witnesses (`sat`)** across 6 modules including
+  `governor/governor_proofs.py` and `governor/read_guard_proofs.py`; `uv run --with z3-solver`).
+- `formal/specular/` with `run_tlc.sh` (**4 TLA+ models / 5 positive TLC configs / 6
+  negative-control fault configs** — `SessionDelivery`, `CircuitBreakerLease`, `GuardedPatch`, and
+  `governor/InvocationGovernor` — on Java 21 `temurin-21`).
 
-Wave 2.5B/C/D parallel lanes land the additional governor/read-guard proofs (`THM-RG-01`..`03`
-and `THM-GOV-01`..`02`, targeting `formal/lean/SkillIssueFormal/Governor/`, `formal/z3/governor/`,
-and `formal/specular/governor/InvocationGovernor.tla`). Those files are **planned pending merge**
-of Waves 2.5B/C/D and **must pass in `verify-formal.sh` before Wave 3 product code merges**.
+The governor and read-guard proofs (`THM-RG-01`..`03` and `THM-GOV-01`..`02`) are verified by
+`bash .github/scripts/verify-formal.sh`, including
+`formal/specular/governor/{InvocationGovernor.tla,InvocationGovernor.cfg,InvocationGovernorStaleDebitFault.cfg,InvocationGovernorFilteredReadFault.cfg}`.
 
 All three directories follow the [Rule of Four](../../AGENTS.md#the-rule-of-four-48). Before
 releasing or pushing merged `release/0.1.0` to `main`, a mandatory **`gpt-6.3-astra` (`high`)**
@@ -38,8 +41,8 @@ acceptance audit reviews the integrated specs, proofs, code, and gate outputs.
 
 Run from the repository root with Bash, Lean 4, and Python 3. The checked-in `theorem-inventory.txt`
 contains one fully qualified Lean name per line for every gated theorem. `SkillIssueFormal/Audit.lean` imports all those theorems and runs one `#print axioms <theorem>`
-for each (active baseline theorems plus Wave 2.5 planned `Governor/` obligations for
-`THM-RG-01`..`03` and `THM-GOV-01`..`02` once merged). Review inventory and audit changes against
+for each (all 48 active theorems, including `Governor/` obligations for `THM-RG-01`..`03` and
+`THM-GOV-01`..`02`). Review inventory and audit changes against
 the proofs and traceability matrix. Lean 4 pretty-prints long axiom lists across indented
 continuation lines; the auditor collapses indented continuation lines **only while inside an
 unclosed `'...' depends on axioms: [` bracketed list** and rejects every other continuation or
@@ -133,7 +136,8 @@ uv run --with z3-solver python formal/z3/verify.py
 
 `formal/z3/verify.py` enforces exact set equality against `formal/z3/manifest.json` for both:
 
-1. **Declaration-only SMT-LIB2 models (`formal/z3/smt/*.smt2`):** Before running `verify.py`,
+1. **Declaration-only SMT-LIB2 models (`formal/z3/smt/*.smt2` and
+   `formal/z3/governor/governor.smt2`):** Before running `verify.py`,
    `verify-formal.sh` recursively enumerates **every** `.smt2` file anywhere under `formal/z3/`
    (including top-level `formal/z3/*.smt2`) and fails closed on any stray or missing file relative
    to `manifest.json`. Allowed top-level commands are strictly `set-logic`, `declare-sort`,
@@ -143,9 +147,9 @@ uv run --with z3-solver python formal/z3/verify.py
    For every `<ID>` in `manifest.json`, `verify.py` appends `(assert (not obl_<ID>))` and
    `(check-sat)`, invokes `z3 -in -smt2`, and requires exit `0`, empty `stderr`, and stdout equal
    to exactly one `unsat\n` line.
-2. **Z3py proof modules (`formal/z3/py/*.py`, plus planned Wave 2.5 `formal/z3/governor/` once
-   merged):** Every theorem obligation must return `unsat` and every negative-control mutation must
-   return `sat` with a concrete witness matching `manifest.json`.
+2. **Z3py proof modules (`formal/z3/py/*.py` and `formal/z3/governor/*.py`):** Every theorem
+   obligation must return `unsat`, and every negative-control mutation (`NEG-*`) and positive
+   witness (`WIT-*`) must return `sat` with a concrete witness matching `manifest.json`.
 
 Investigate any unexpected `sat` theorem result or `unsat` negative control as a proof defect.
 (`.github/scripts/verify-formal.sh` probes candidate Python interpreters via `python -c "import sys"`
@@ -180,11 +184,11 @@ property/replay tests):
 | `INV-06` | **Hysteresis & abstention bounds:** entry threshold `≥` exit threshold; scores below abstention floor emit zero recommendations | Z3 / Z3py | `skill-issue-domain` coherence/policy thresholds |
 | `INV-07` | **Circuit-breaker transitions:** consecutive live transport failures open the breaker at threshold `N`; half-open allows bounded probe; success resets to closed | Z3 / Z3py + Lean 4 + Specular TLC | `skill-issue-adapters` `/v1/systemone` circuit breaker |
 | `INV-08` | **Path containment:** canonicalized resource/skill path stays strictly prefixed by a configured trusted root | Lean 4 / Z3py | `skill-issue-adapters` skill root scanner & loader |
-| `THM-RG-01` | **Filtered/partial read non-promotion:** range, filter, pipe, redirect, truncation, transformation, or unverifiable success never creates a full-success event or new native presence | Planned Wave 2.5: Lean 4 + Z3 | `skill-issue-domain` `ReadGuard` classifier |
-| `THM-RG-02` | **Authorized native delivery:** new native presence requires `FullReadCandidate` plus one authorized branch (matched pending or verified unsolicited receipt) and yields the same suppression as MCP/CLI | Planned Wave 2.5: Lean 4 + Z3 | `skill-issue-domain` `ReadGuard` + delivery FSM |
-| `THM-RG-03` | **TouchSet isolation & partial clear:** workspace touches spend zero POSTs, are idempotent, preserve concurrent newer bits `N \ P` on consume, and reset on invalidation/fork | Planned Wave 2.5: Lean 4 + Z3 | `skill-issue-domain` `TouchSet` & `Focus` |
-| `THM-GOV-01` | **Physical POST admission & backoff:** atomic grant increments counters by `1` within cap, denial adds `0`, rolling minute ≤ `M`, no grant during `retry_until_ms`/breaker/expired deadline | Planned Wave 2.5: Lean 4 + Z3 + Specular | `skill-issue-domain` `InvocationGovernor` + `state.db` debit |
-| `THM-GOV-02` | **Exact cache identity & non-promotion:** cache hit requires authorization, freshness (`0 <= now - created < TTL`), valid complete observations, and full typed key equality; hits grant zero permits and never confirm delivery | Planned Wave 2.5: Lean 4 + Z3 | `skill-issue-domain` + `scores.sqlite3` adapter |
+| `THM-RG-01` | **Filtered/partial read non-promotion:** range, filter, pipe, redirect, truncation, transformation, or unverifiable success never creates a full-success event or new native presence | Lean 4 + Z3 / Z3py | `skill-issue-domain` `ReadGuard` classifier |
+| `THM-RG-02` | **Authorized native delivery:** new native presence requires `FullReadCandidate` plus one authorized branch (matched pending or verified unsolicited receipt) and yields the same suppression as MCP/CLI | Lean 4 + Z3 / Z3py | `skill-issue-domain` `ReadGuard` + delivery FSM |
+| `THM-RG-03` | **TouchSet isolation & partial clear:** workspace touches spend zero POSTs, are idempotent, preserve concurrent newer bits `N \ P` on consume, and reset on invalidation/fork | Lean 4 + Z3 / Z3py | `skill-issue-domain` `TouchSet` & `Focus` |
+| `THM-GOV-01` | **Physical POST admission & backoff:** atomic grant increments counters by `1` within cap, denial adds `0`, rolling minute ≤ `M`, no grant during `retry_until_ms`/breaker/expired deadline | Lean 4 + Z3 / Z3py + Specular TLC | `skill-issue-domain` `InvocationGovernor` + `state.db` debit |
+| `THM-GOV-02` | **Exact cache identity & non-promotion:** cache hit requires authorization, freshness (`0 <= now - created < TTL`), valid complete observations, and full typed key equality; hits grant zero permits and never confirm delivery | Lean 4 + Z3 / Z3py | `skill-issue-domain` + `scores.sqlite3` adapter |
 
 ## Maintaining proofs
 

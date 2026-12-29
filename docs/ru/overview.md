@@ -1,6 +1,12 @@
 <div lang="ru">
 
+<div align="center">
+
+<img src="../assets/banner.svg" width="887" alt="skill_issue: Stop blaming the model. It's a skill issue.">
+
 # skill-issue
+
+</div>
 
 [English](../../README.md) · [Документация](../index.md) · [Матрица интеграций](../harness/matrix.md)
 
@@ -11,11 +17,11 @@
 выдаёт полные оригинальные инструкции через stdio MCP или CLI JSON.
 
 > **Статус:** проект находится в активной разработке до первого релиза `v0.1.0`. Правила
-> репозитория, рецепты качества, архитектура, спецификации, исследования, методика бенчмарков и
-> CI-харнесс объединены в `release/0.1.0`; формальные доказательства Lean 4 + Z3/Z3py + Specular
-> (TLA+/TLC) и крейты Rust добавляются в волнах 2–3. Перед релизом или пушем обязателен
-> приёмочный аудит **`gpt-6.3-astra` (`high`)** на объединённом `release/0.1.0`. Измеренные цифры
-> бенчмарков пока не опубликованы.
+> репозитория, рецепты качества, архитектура, спецификации, исследования, методика бенчмарков,
+> CI-харнесс и формальные доказательства Lean 4 + Z3/Z3py + Specular (TLA+/TLC) объединены и
+> проходят на `release/0.1.0`; крейты Rust добавляются в волне 3. Перед релизом или пушем
+> обязателен приёмочный аудит **`gpt-6.3-astra` (`high`)** на объединённом `release/0.1.0`.
+> Измеренные цифры бенчмарков пока не опубликованы.
 
 ## Проблема
 
@@ -112,11 +118,13 @@ JSON хука или кадры stdio MCP.
 
 - **Lean 4 + Z3/Z3py + Specular (TLA+/TLC)** ([рецепт](../recipes/formal-verification.md)):
   единый скрипт `.github/scripts/verify-formal.sh` запускает `lake build` (`0 sorry` и `0`
-  пользовательских аксиом; на текущей ветке подтверждены 32 базовые теоремы), проверки
-  `formal/z3/verify.py` (по `manifest.json`: 27 SMT-обязательств, 20 Z3py-теорем, 23 контрольных
-  примера; рекурсивный запрет любых лишних `*.smt2`) и 3 базовые модели Specular TLC
-  (`bash formal/specular/run_tlc.sh`). Обязательства `THM-RG-01`..`03` и `THM-GOV-01`..`02`
-  добавляются параллельными ветками Wave 2.5B/C/D и обязательны до слияния продуктового кода Wave 3.
+  пользовательских аксиом; подтверждены **48 теорем**, включая `THM-RG-01`..`03` и
+  `THM-GOV-01`..`02` в `formal/lean/SkillIssueFormal/Governor/`), проверки
+  `formal/z3/verify.py` (по `manifest.json`: **33 SMT-обязательства `unsat` в 5 моделях**,
+  **27 Z3py-теорем `unsat`**, **32 негативных контроля `sat`**, **4 позитивных свидетельства
+  `sat`**, включая `formal/z3/governor/`; рекурсивный запрет любых лишних `*.smt2`) и
+  **4 модели Specular TLA+ / 5 позитивных TLC-конфигов / 6 негативных fault-конфигов**
+  (`bash formal/specular/run_tlc.sh`, включая `formal/specular/governor/InvocationGovernor.tla`).
 - **Anti-slop и структура** ([рецепт](../recipes/anti-slop.md)): `.github/scripts/verify-slop.sh`
   (`hookah slop --max-score 0`, разбор `hookah slop --json` и дополнительная проверка исходников
   тестов), `.github/scripts/run-polyscan.sh` (`polyscan@0.9.0`), правило четырёх (`4` файла / `8`
@@ -160,7 +168,7 @@ JSON хука или кадры stdio MCP.
   ломающие хуки Hookah, Horon и Orca.
 - `crates/cli` (`skill-issue-cli`): единый бинарник `skill-issue` и точка сборки.
 - `formal/lean`, `formal/z3` и `formal/specular`: формальные доказательства и model checking
-  инвариантов, обязательные в Wave 2 до слияния продуктового кода.
+  инвариантов (включая `Governor/`), подтверждённые перед слиянием продуктового кода Wave 3.
 
 ## Установка и удаление (после `v0.1.0`)
 

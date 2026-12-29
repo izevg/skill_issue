@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/logo.svg" width="140" alt="skill-issue logo: layered skill cards with an activated highlighted card and checkmark badge">
+<img src="docs/assets/banner.svg" width="887" alt="skill_issue: Stop blaming the model. It's a skill issue.">
 
 # skill-issue
 
@@ -21,10 +21,11 @@ Stateful single-binary Rust runtime that keeps one canonical skill library outsi
 [Documentation](docs/index.md) · [Russian overview](docs/ru/overview.md) · [Harness Matrix](docs/harness/matrix.md)
 
 > **Status:** `skill-issue` is under active pre-`v0.1.0` engineering. Governance, recipes,
-> architecture specs, research, benchmark protocol, and the day-0 quality harness are merged on
-> `release/0.1.0`; formal proofs (`formal/lean/`, `formal/z3/`, `formal/specular/`) and the Rust
-> workspace follow in Waves 2–3. A mandatory `gpt-6.3-astra` (`high`) acceptance audit runs on
-> merged `release/0.1.0` before release or push. No measured benchmark numbers are published yet.
+> architecture specs, research, benchmark protocol, the day-0 quality harness, and the formal
+> verification suites (`formal/lean/`, `formal/z3/`, `formal/specular/`) are merged and passing on
+> `release/0.1.0`; the Rust workspace follows in Wave 3. A mandatory `gpt-6.3-astra` (`high`)
+> acceptance audit runs on merged `release/0.1.0` before release or push. No measured benchmark
+> numbers are published yet.
 
 ## Problem
 
@@ -222,23 +223,27 @@ Full protocol details, event names, feedback channels, and limitations live in
 
 ## Formal verification (Lean 4 + Z3/Z3py + Specular TLC)
 
-Formal verification is a **mandatory prerequisite before product code merges**. Wave 2 introduces
-proofs and model checks under `formal/lean/`, `formal/z3/`, and `formal/specular/`, executed
-through the unified runner `bash .github/scripts/verify-formal.sh`:
+Formal verification is a **mandatory prerequisite before product code merges**. Wave 2 / 2.5
+proofs and model checks under `formal/lean/`, `formal/z3/`, and `formal/specular/` are landed and
+verified through the unified runner `bash .github/scripts/verify-formal.sh`:
 
 - **Lean 4:** `lake build` with **0 `sorry`** and **0 custom axioms** (only `propext`,
-  `Classical.choice`, `Quot.sound`). Active baseline on this branch verifies **32 theorems**
-  (delivery honesty, deduplication per `(session_id, skill_id, version, generation)`, event
-  idempotency, scope isolation, stale invalidation). Planned Wave 2.5B/C/D proofs add
-  `ReadGuard`/`TouchSet` (`THM-RG-01`..`03`) and `InvocationGovernor` (`THM-GOV-01`..`02`)
-  before Wave 3 product code merges.
+  `Classical.choice`, `Quot.sound`). Verifies **48 theorems** (delivery honesty, deduplication per
+  `(session_id, skill_id, version, generation)`, event idempotency, scope isolation, stale
+  invalidation, plus `ReadGuard`/`TouchSet` `THM-RG-01`..`03` and `InvocationGovernor`
+  `THM-GOV-01`..`02` in
+  `formal/lean/SkillIssueFormal/Governor/{Model,ReadGuardTheorems,GovernorTheorems,LedgerTheorems}.lean`).
 - **Z3 / Z3py:** `uv run --with z3-solver python formal/z3/verify.py` (manifest-driven Z3py
-  obligations plus declaration-only `formal/z3/smt/*.smt2` models returning `unsat`). Active
-  baseline verifies **27 SMT obligations, 20 z3py theorems, and 23 negative controls**; Wave 2.5
-  adds `THM-RG-01`..`03` and `THM-GOV-01`..`02` before Wave 3.
+  obligations plus declaration-only SMT-LIB2 models returning `unsat`). Verifies **33 SMT
+  obligations (`unsat`) across 5 models**, **27 Z3py theorems (`unsat`)**, **32 negative controls
+  (`sat`)**, and **4 positive witnesses (`sat`)**, including
+  `formal/z3/governor/{governor.smt2,governor_proofs.py,read_guard_proofs.py}` (`THM-RG-01`..`03`,
+  `THM-GOV-01`..`02`).
 - **Specular (TLA+/TLC):** `bash formal/specular/run_tlc.sh`. Model-checks concurrent session,
-  compaction, and atomic-lease circuit-breaker state transitions under Java 21 (`temurin-21`)
-  across **3 active baseline models** (with the governor model planned in Wave 2.5).
+  compaction, atomic-lease circuit-breaker, guarded-patch, and invocation-governor state transitions
+  under Java 21 (`temurin-21`) across **4 TLA+ models / 5 positive TLC configs / 6 negative-control
+  fault configs**, including
+  `formal/specular/governor/{InvocationGovernor.tla,InvocationGovernor.cfg,InvocationGovernorStaleDebitFault.cfg,InvocationGovernorFilteredReadFault.cfg}`.
 
 See [`docs/recipes/formal-verification.md`](docs/recipes/formal-verification.md) for the full
 traceability matrix and commands.

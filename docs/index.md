@@ -1,3 +1,9 @@
+<div align="center">
+
+<img src="assets/banner.svg" width="887" alt="skill_issue: Stop blaming the model. It's a skill issue.">
+
+</div>
+
 # skill-issue Documentation
 
 Documentation for **skill-issue** — Continuous Dynamic Skill Activation for AI Coding Agents.
@@ -18,7 +24,7 @@ All Wave 1 documentation lanes are merged on `release/0.1.0`:
 | [`recipes/`](recipes/) | Present | Binding engineering recipes for anti-slop, testing, formal verification, and releases |
 | [`research/`](research/h2-2026-sota.md) | Present | Literature review, prior-art comparisons, and design trade-off analyses |
 | [`benchmarks/`](benchmarks/methodology.md) | Present | Evaluation protocol, replay scenarios, metrics definitions, and future measured reports |
-| [`assets/`](assets/) | Present | Vector brand assets ([`logo.svg`](assets/logo.svg)) |
+| [`assets/`](assets/) | Present | Brand assets: [`banner.svg`](assets/banner.svg) (README/docs banner), [`icon.svg`](assets/icon.svg) (favicon and docs site logo), [`icon.png`](assets/icon.png) (companion UI, VS Code/Cursor, and Orca plugin icon) |
 | [`ru/`](ru/) | Present | Russian overview ([`ru/overview.md`](ru/overview.md)) |
 
 ## Engineering recipes
