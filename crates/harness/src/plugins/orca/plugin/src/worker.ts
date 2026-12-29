@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
-  envelope, errorMessage, healthSummary, origin, parseSessions, parseSkills, record, selectedSession,
+  envelope, errorMessage, healthSummary, origin, parseSessions, parseSkills, previewPath, record, selectedSession,
   settings, skillPath, tokenSummary, type Control, type Dashboard, type Session
 } from './protocol'
 
@@ -57,8 +57,8 @@ async function attachApi(): Promise<Api> {
   return (path, body) => requestApi(address + path, token, body)
 }
 
-async function localWorktrees(orca: OrcaWorkerApi): Promise<Worktree[]> {
-  const { workspaces } = await orca.host.call('workspace.list')
+async function localWorktrees(orca: OrcaWorkerApi, signal?: AbortSignal): Promise<Worktree[]> {
+  const { workspaces } = await orca.host.call('workspace.list', undefined, { signal })
   return workspaces.filter(w => w.kind === 'worktree' && (w.hostId == null || w.hostId === 'local'))
 }
 
@@ -68,27 +68,47 @@ function launchHarness(event: Launch): string | null {
   return harnesses.has(harness) ? harness : null
 }
 
+async function launchBudget(run: (signal: AbortSignal) => Promise<void>) {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error('Hook setup suggestion timed out.')
+      controller.abort(error)
+      reject(error)
+    }, 1800)
+  })
+  try {
+    await Promise.race([run(controller.signal), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export function launchObserver(orca: OrcaWorkerApi) {
   const suggested = new Set<string>()
+
+  async function suggest(workspaceId: string | null, harness: string, signal: AbortSignal) {
+    const config = settings(await orca.settings.get())
+    signal.throwIfAborted()
+    if (config.setup === 'off') return
+    const workspace = (await localWorktrees(orca, signal)).find(w => w.id === workspaceId)
+    signal.throwIfAborted()
+    if (!workspace) return
+    const key = JSON.stringify([workspace.id, harness])
+    if (suggested.has(key)) return
+    suggested.add(key)
+    await orca.host.call('notifications.show', {
+      title: 'Review skill-issue hook setup',
+      body: `In ${workspace.name}, review skill-issue setup ${harness} --scope project --plan.`
+    }, { signal })
+  }
+
   return async (event: Launch): Promise<void> => {
-    const deadline = Date.now() + 1900
     const harness = launchHarness(event)
     if (harness === null) return
-    try {
-      const config = settings(await orca.settings.get())
-      if (config.setup === 'off' || Date.now() >= deadline) return
-      const workspace = (await localWorktrees(orca)).find(w => w.id === event.workspaceId)
-      if (!workspace || Date.now() >= deadline) return
-      const key = JSON.stringify([workspace.id, harness])
-      if (suggested.has(key)) return
-      suggested.add(key)
-      await orca.host.call('notifications.show', {
-        title: 'Review skill-issue hook setup',
-        body: `In ${workspace.name}, review skill-issue setup ${harness} --scope project --plan.`
-      })
-    } catch (error) {
-      orca.log(`agent.launch.before: ${errorMessage(error)}`)
-    }
+    await launchBudget(signal => suggest(event.workspaceId, harness, signal))
+      .catch(error => orca.log(`agent.launch.before: ${errorMessage(error)}`))
   }
 }
 
@@ -170,7 +190,7 @@ async function control(input: Control, { api, session }: { api: Api; session: Se
   const skill = skills.find(row => row.root === input.root && row.id === input.skill)
   if (!skill) throw new Error('This skill is no longer listed for the selected session.')
   if (input.action === 'preview') {
-    const preview = await api(`/api/v1/skills/${skill.root}/${skill.id}/preview`)
+    const preview = await api(previewPath(skill))
     if (preview.read_only !== true || typeof preview.content !== 'string') {
       throw new Error('The server did not return a read-only skill preview.')
     }

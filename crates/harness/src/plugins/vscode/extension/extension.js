@@ -9,10 +9,8 @@ const { createInterface } = require('node:readline');
 
 const HOST = '127.0.0.1';
 const VIEW = 'skill-issue.dashboard';
-const API = '/api/v1';
 const MAX_RESPONSE = 2 * 1024 * 1024;
-const segmentPattern = '[A-Za-z0-9_.~-]+';
-const apiPath = new RegExp(`^/api/${segmentPattern}(?:/${segmentPattern})*$`);
+const apiPath = /^\/api\/(?:[A-Za-z0-9_.~:-]+\/)*[A-Za-z0-9_.~:-]+$/;
 
 function validateProxyRequest(method, path) {
   return ['GET', 'POST'].includes(method) && typeof path === 'string' && path.length <= 2048 &&
@@ -198,7 +196,8 @@ function renderOverview({ health, metrics, skills }) {
 
 function libraryView(state, call, refresh) {
   function skillControls(skill, session) {
-    const key = [skill.scope_root_id, skill.skill_id].map(encodeURIComponent).join('/');
+    const root = encodeURIComponent(skill.scope_root_id).replaceAll('%3A', ':');
+    const key = `${root}/${encodeURIComponent(skill.skill_id)}`;
     const scoped = `/api/v1/sessions/${session?.session_pk}/skills/${key}`;
     const generation = session?.context_generation;
     button('Load preview', async () => {
@@ -347,7 +346,7 @@ function buildWebviewHtml(nonce) {
 let disposeServers;
 
 async function doctorCommand(proxy, window) {
-  const result = await proxy({ method: 'POST', path: `${API}/doctor/run`, body: { probe_scorer: true } });
+  const result = await proxy({ method: 'POST', path: '/api/v1/doctor/run', body: { probe_scorer: true } });
   return result.error ? window.showErrorMessage(result.error) : window.showInformationMessage('skill-issue doctor probe queued.');
 }
 
@@ -401,6 +400,7 @@ function activate(context) {
     const webview = view.webview;
     webview.html = buildWebviewHtml(randomBytes(24).toString('base64url'));
     listener = webview.onDidReceiveMessage(async message => {
+      if (!isObject(message)) return;
       const server = servers.get(path);
       if (message.type === 'ready') return tell();
       if (message.type === 'status') {
@@ -438,4 +438,4 @@ function deactivate() {
   disposeServers?.();
 }
 
-module.exports = { activate, deactivate, validateProxyRequest, buildWebviewHtml, resolveSessionSelection, createProxyHandler };
+module.exports = { activate, deactivate, validateProxyRequest, buildWebviewHtml, resolveSessionSelection, createProxyHandler, readyConnection };

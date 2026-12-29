@@ -128,6 +128,7 @@ fn companion_node_contracts_pass() -> Result<(), Error> {
         "--experimental-vm-modules",
         "--test",
         "tests/companions/companion.test.mjs",
+        "tests/companions/orca.test.mjs",
     ]);
 
     // Act

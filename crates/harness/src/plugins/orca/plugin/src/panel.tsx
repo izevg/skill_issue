@@ -1,5 +1,5 @@
 import { atom, Badge, Button, Callout, Input, plugin, read, Row, Select, set, Stack, Text, type PanelContext } from 'orca'
-import { errorMessage, selectedSession, type Control, type Dashboard, type Session, type Skill } from './protocol'
+import { controlTarget, errorMessage, preferredKey, selectedSession, type Control, type Dashboard, type Session, type Skill } from './protocol'
 
 const dashboard = atom<Dashboard | null>(null)
 const selection = atom('')
@@ -57,11 +57,6 @@ async function refresh(focusChanged = false): Promise<void> {
   }
 }
 
-function preferredKey(sessions: Session[], remembered: string): string {
-  if (sessions.length === 1) return sessions[0].key
-  return remembered
-}
-
 async function pick(key: string): Promise<void> {
   const data = read(dashboard)
   if (!data) return
@@ -87,13 +82,11 @@ async function action(run: () => Promise<string>): Promise<void> {
 }
 
 async function control(skill: Skill, operation: Control['action'], enabled: boolean): Promise<void> {
-  const data = read(dashboard)
-  const session = data && selectedSession(data.sessions, read(selection))
-  if (!data || !session) return
+  const target = controlTarget(read(dashboard), read(selection), read(busy))
+  if (!target) return
   await action(async () => {
     const result = await plugin.request('skill-issue.control', {
-      workspaceId: data.workspaceId, key: session.key, generation: session.generation,
-      root: skill.root, skill: skill.id, action: operation, enabled
+      ...target, root: skill.root, skill: skill.id, action: operation, enabled
     })
     if (operation !== 'preview') await refresh()
     return result
@@ -132,17 +125,26 @@ function SkillRow({ skill, disabled }: { skill: Skill; disabled: boolean }) {
   </Stack>
 }
 
+function SessionPicker({ sessions, session }: { sessions: Session[]; session: Session | null }) {
+  const choices = sessions.map((row, index) => ({ row, value: `session-${index}`, label: describeSession(row) }))
+  const empty = { value: 'none', label: 'Select a session' }
+  const value = choices.find(choice => choice.row === session)?.value ?? empty.value
+  const options = choices.map(({ value, label }) => ({ value, label }))
+  return <Select label="Session" options={[empty, ...options]} value={value}
+    onChange={choice => pick(choices.find(entry => entry.value === choice)?.row.key ?? '')} />
+}
+
 function Sessions({ data }: { data: Dashboard }) {
   const key = read(selection)
   const session = selectedSession(data.sessions, key)
-  const options = data.sessions.map(row => ({ value: row.key, label: describeSession(row) }))
+  const disabled = controlTarget(data, key, read(busy)) === null
   return <Stack gap="sm">
     <Text>{data.name}</Text>
-    <Select label="Session" options={[{ value: '', label: 'Select a session' }, ...options]} value={key} onChange={pick} />
+    <SessionPicker sessions={data.sessions} session={session} />
     {session && <Badge>{describeSession(session)}</Badge>}
     {session?.saved != null && <Text>Session tokens saved: {session.saved}</Text>}
     {read(skills).map(skill => <SkillRow key={JSON.stringify([skill.root, skill.id])}
-      skill={skill} disabled={session === null || read(busy)} />)}
+      skill={skill} disabled={disabled} />)}
     {session && !read(skills).length && <Text muted>No skills tracked for this session.</Text>}
     <Text>{data.health}</Text>
     <Text>{data.metrics}</Text>

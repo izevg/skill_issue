@@ -1,30 +1,37 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { createRequire, stripTypeScriptTypes } from 'node:module';
-import { setImmediate } from 'node:timers/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import vm from 'node:vm';
-import { openLibrary } from './webview.mjs';
+import { openLibrary, startEditor } from './webview.mjs';
 
 const require = createRequire(import.meta.url);
-const plugin = new URL('../../src/plugins/orca/plugin/', import.meta.url);
 const {
-  buildWebviewHtml, createProxyHandler, resolveSessionSelection, validateProxyRequest,
+  buildWebviewHtml, createProxyHandler, readyConnection, resolveSessionSelection, validateProxyRequest,
 } = require('../../src/plugins/vscode/extension/extension.js');
 
 const guardCases = [
   ['GET', '/api/v1/health', true],
   ['POST', '/api/v1/sessions/s1/skills/global/sql-opt/pin', true],
   ['GET', '/bootstrap', false],
+  ['POST', '/bootstrap', false],
   ['DELETE', '/api/v1/sessions/s1', false],
+  ['PUT', '/api/v1/sessions/s1', false],
+  ['GET', '/api//v1/health', false],
+  ['GET', '/api/v1\\health', false],
+  ['GET', '/api/./health', false],
   ['GET', '/api/../secret', false],
   ['GET', '/api/v1/%2e%2e/secret', false],
   ['GET', 'http://evil.example/api/v1/health', false],
   ['GET', '//127.0.0.1/api/v1/health', false],
   ['GET', '/api/v1/health?redirect=/bootstrap', false],
   ['GET', '/api/v1/health%3Ftoken%3Dfake', false],
+  ['GET', '/api/v1/skills/global%2fother/sql-opt/preview', false],
+  ['GET', '/api/v1/skills/global%5cother/sql-opt/preview', false],
+  ['GET', '/api/v1/skills/global%23other/sql-opt/preview', false],
   ['GET', '/api/v1/health#fragment', false],
   ['POST', '/api/v1/health\n', false],
 ];
@@ -57,7 +64,7 @@ test('webview uses a nonce-only script and blocks direct network access', () => 
   assert.doesNotMatch(html, /(?:https?:\/\/|<base\b|\b(?:src|href)\s*=)/i);
 });
 
-function listen(t) {
+function listen(t, response = { schema_version: '1' }) {
   const requests = [];
   const server = createServer((req, res) => {
     req.setEncoding('utf8');
@@ -65,7 +72,7 @@ function listen(t) {
     req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
       requests.push({ method: req.method, path: req.url, headers: req.headers, body });
-      res.end('{"schema_version":"1"}');
+      res.end(JSON.stringify(response));
     });
   });
   t.after(() => server.close());
@@ -93,16 +100,36 @@ test('proxy sends authenticated generation-guarded mutations to loopback', async
   assert.match(wire.headers['idempotency-key'], /^[0-9a-f-]{36}$/);
 });
 
-test('proxy rejects a smuggled query before contacting the server', async () => {
+const invalidMessages = [
+  ['a smuggled query', { method: 'GET', path: '/api/v1/health?path=/bootstrap' }],
+  ['a GET with a body', { method: 'GET', path: '/api/v1/health', body: {} }],
+];
+
+invalidMessages.forEach(([name, message]) => {
+  test(`proxy rejects ${name} before contacting the server`, async () => {
+    // Arrange
+    const calls = [];
+    const proxy = createProxyHandler({ port: 3211, token: 'test' }, (...args) => calls.push(args));
+
+    // Act
+    const result = await proxy(message);
+
+    // Assert
+    assert.equal(result.status, 400);
+    assert.deepEqual(calls, []);
+  });
+});
+
+test('proxy reports an unavailable connection without attempting to send', async () => {
   // Arrange
   const calls = [];
-  const proxy = createProxyHandler({ port: 3211, token: 'test' }, (...args) => calls.push(args));
+  const proxy = createProxyHandler(null, (...args) => calls.push(args));
 
   // Act
-  const result = await proxy({ method: 'GET', path: '/api/v1/health?path=/bootstrap' });
+  const result = await proxy({ method: 'GET', path: '/api/v1/health' });
 
   // Assert
-  assert.equal(result.status, 400);
+  assert.deepEqual(result, { status: 503, error: 'skill-issue UI is unavailable.' });
   assert.deepEqual(calls, []);
 });
 
@@ -146,168 +173,133 @@ test('editor library disables skill controls until a session is selected', async
   assert.deepEqual(controls, [['Load preview', true], ['Pin', true], ['Mute', true]]);
 });
 
-test('editor pin dispatches the selected child session and generation', async () => {
-  // Arrange
-  const library = await openLibrary(buildWebviewHtml('nonce'), child);
-  await library.pick(JSON.stringify(['codex', 'host', 'worker']));
-  const pin = library.buttons().find(button => button.textContent === 'Pin');
+const skillRoutes = [
+  ['Load preview', 'GET', '/api/v1/skills/{root}/sql-opt/preview', '', 'scoped skill preview'],
+  ['Pin', 'POST', '/api/v1/sessions/s2/skills/{root}/sql-opt/pin', '{"pinned":true,"expected_generation":7}', undefined],
+  ['Mute', 'POST', '/api/v1/sessions/s2/skills/{root}/sql-opt/mute', '{"muted":true,"expected_generation":7}', undefined],
+];
+const roots = [`project:${'a'.repeat(64)}`, `extra:${'b'.repeat(64)}`];
 
-  // Act
-  pin.onclick();
-  await setImmediate();
-  const posts = library.requests.filter(request => request.method === 'POST');
-  const targets = posts.map(({ path, body }) => [path, body.pinned, body.expected_generation]);
-
-  // Assert
-  assert.deepEqual(targets, [['/api/v1/sessions/s2/skills/global/sql-opt/pin', true, 7]]);
-});
-
-function source(file) {
-  return new vm.SourceTextModule(stripTypeScriptTypes(readFileSync(new URL(file, plugin), 'utf8')));
-}
-
-async function orcaFixture() {
-  const invocations = [];
-  const childProcess = new vm.SyntheticModule(['execFile'], function bind() {
-    this.setExport('execFile', (...args) => invocations.push(args));
-  });
-  const protocol = source('src/protocol.ts');
-  const worker = source('src/worker.ts');
-  const imports = new Map([['./protocol', protocol], ['node:child_process', childProcess]]);
-  await worker.link(async specifier => {
-    const known = imports.get(specifier);
-    if (known) return known;
-    const builtin = await import(specifier);
-    const names = Object.keys(builtin);
-    return new vm.SyntheticModule(names, function bind() {
-      names.forEach(name => this.setExport(name, builtin[name]));
-    });
-  });
-  await worker.evaluate();
-  return { protocol: protocol.namespace, worker: worker.namespace, invocations };
-}
-
-test('Orca decodes the reported tuple without substituting the worktree', async () => {
-  // Arrange
-  const { protocol } = await orcaFixture();
-
-  // Act
-  const identities = [parent, child].map(row => protocol.parseSession(row).key);
-
-  // Assert
-  assert.deepEqual(identities, ['["codex","host",null]', '["codex","host","worker"]']);
-});
-
-test('Orca rejects a row that supplies a worktree without a host session ID', async () => {
-  // Arrange
-  const { protocol } = await orcaFixture();
-  const incomplete = { ...parent, host_session_id: undefined };
-
-  // Act
-  const parse = () => protocol.parseSession(incomplete);
-
-  // Assert
-  assert.throws(parse, /Incomplete skill-issue session identity/);
-});
-
-test('Orca rejects session targets a URL parser could normalize to another ID', async () => {
-  // Arrange
-  const { protocol } = await orcaFixture();
-  const malformed = { ...parent, session_pk: 's1\n' };
-
-  // Act
-  const parse = () => protocol.parseSession(malformed);
-
-  // Assert
-  assert.throws(parse, /Invalid skill-issue API identifier/);
-});
-
-function hostFixture(setup, hostId, list) {
-  const logs = [];
-  const notices = [];
-  const hooks = new Map();
-  const workspace = { id: 'w1', kind: 'worktree', name: 'Local', hostId, path: '/worktree' };
-  const handlers = new Map([
-    ['workspace.list', list ?? (async () => ({ workspaces: [workspace] }))],
-    ['workspace.readContext', async () => null],
-    ['notifications.show', async value => notices.push(value)],
-    ['statusBar.update', async () => ({ ok: true })],
-  ]);
-  const api = {
-    commands: { register() {} }, events: { on() {} }, panels: { handle() {}, post() {} },
-    hooks: { on: (event, handler) => hooks.set(event, handler) },
-    host: { call: (method, ...args) => handlers.get(method)(...args) },
-    settings: { get: async () => ({ setup }) },
-    log: value => logs.push(value),
-  };
-  return { api, notices, logs, hooks };
-}
-
-const launch = { agent: 'codex', workspaceId: 'w1', workspaceKind: 'worktree' };
-
-test('Orca launch hook suggests once for a local worktree and never invokes setup', async () => {
-  // Arrange
-  const { worker, invocations } = await orcaFixture();
-  const { api, notices, hooks } = hostFixture(undefined, 'local');
-  worker.default(api);
-  const before = hooks.get('agent.launch.before');
-
-  // Act
-  const decision = before(launch);
-  before(launch);
-  await setImmediate();
-
-  // Assert
-  assert.equal(decision, undefined);
-  assert.deepEqual(notices, [{
-    title: 'Review skill-issue hook setup',
-    body: 'In Local, review skill-issue setup codex --scope project --plan.',
-  }]);
-  assert.deepEqual(invocations, []);
-});
-
-const skippedLaunches = [[undefined, 'ssh:build'], [undefined, 'runtime:wsl'], ['off', 'local']];
-
-skippedLaunches.forEach(([mode, hostId]) => {
-  test(`Orca launch hook skips ${hostId} in ${mode ?? 'default'} mode`, async () => {
+roots.forEach(root => skillRoutes.forEach(([label, method, route, body, shown]) => {
+  test(`editor routes ${label} for a skill in the ${root.split(':')[0]} scope through the authenticated proxy`, async t => {
     // Arrange
-    const { worker, invocations } = await orcaFixture();
-    const { api, notices } = hostFixture(mode, hostId);
-    const observe = worker.launchObserver(api);
+    const { requests, port } = await listen(t, { read_only: true, content: 'scoped skill preview' });
+    const token = 'test-capability';
+    const proxy = createProxyHandler({ port, token });
+    const library = await openLibrary(buildWebviewHtml('nonce'), child, root, proxy);
+    await library.pick(JSON.stringify(['codex', 'host', 'worker']));
 
     // Act
-    const decision = await observe(launch);
+    const displayed = await library.press(label);
+    const wire = requests.map(row => [row.method, row.path, row.body, row.headers.authorization]);
 
     // Assert
-    assert.equal(decision, undefined);
-    assert.deepEqual(notices, []);
-    assert.deepEqual(invocations, []);
+    assert.deepEqual(wire, [[method, route.replace('{root}', root), body, `Bearer ${token}`]]);
+    assert.equal(displayed, shown);
+  });
+}));
+
+test('editor refuses to display a preview without a read-only guarantee', async t => {
+  // Arrange
+  const { port } = await listen(t, { read_only: false, content: 'unverified content' });
+  const proxy = createProxyHandler({ port, token: 'test-capability' });
+  const library = await openLibrary(buildWebviewHtml('nonce'), child, roots[0], proxy);
+  await library.pick(JSON.stringify(['codex', 'host', 'worker']));
+
+  // Act
+  const displayed = await library.press('Load preview');
+
+  // Assert
+  assert.equal(displayed, 'Read-only preview unavailable.');
+});
+
+const readyPid = 5421;
+const readyUrl = 'http://127.0.0.1:4321';
+const capability = 'test-capability-token-'.repeat(2);
+
+async function readyLine(t, message = {}, file = {}) {
+  const directory = await mkdtemp(join(tmpdir(), 'skill-issue-companion-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const tokenFile = join(directory, 'ui-session.json');
+  await writeFile(tokenFile, JSON.stringify({ pid: readyPid, url: readyUrl, token: capability, ...file }), { mode: 0o600 });
+  return JSON.stringify({ pid: readyPid, url: readyUrl, token_file: tokenFile, schema_version: '1', ...message });
+}
+
+test('editor accepts a readiness capability matching the spawned process and loopback URL', async t => {
+  // Arrange
+  const line = await readyLine(t);
+
+  // Act
+  const connection = await readyConnection(line, readyPid);
+
+  // Assert
+  assert.deepEqual(connection, { port: 4321, token: capability });
+});
+
+const rejectedConnections = [
+  ['ready PID mismatch', { pid: 44 }, {}, /Invalid skill-issue UI ready message/],
+  ['non-loopback ready URL', { url: 'http://192.0.2.1:4321' }, {}, /Invalid skill-issue UI ready message/],
+  ['capability PID mismatch', {}, { pid: 44 }, /does not match this process/],
+  ['capability URL mismatch', {}, { url: 'http://127.0.0.1:4322' }, /does not match this process/],
+  ['missing bearer token', {}, { token: undefined }, /does not match this process/],
+  ['malformed bearer token', {}, { token: 'short token' }, /does not match this process/],
+];
+
+rejectedConnections.forEach(([name, message, file, error]) => {
+  test(`editor rejects readiness with ${name}`, async t => {
+    // Arrange
+    const line = await readyLine(t, message, file);
+
+    // Act
+    const result = readyConnection(line, readyPid);
+
+    // Assert
+    await assert.rejects(result, error);
   });
 });
 
-test('Orca launch observer reports host failure and lets the launch continue', async () => {
+test('editor ignores non-object messages at the registered webview listener', async t => {
   // Arrange
-  const { worker, invocations } = await orcaFixture();
-  const { api, notices, logs } = hostFixture(undefined, 'local', async () => { throw new Error('host unavailable'); });
-  const observe = worker.launchObserver(api);
+  const { receive, posts } = startEditor(t);
+  const invalid = [null, undefined, false, 42, 'api', []];
 
   // Act
-  const decision = await observe(launch);
+  const replies = await Promise.all(invalid.map(value => receive(value)));
 
   // Assert
-  assert.equal(decision, undefined);
-  assert.deepEqual(logs, ['agent.launch.before: host unavailable']);
-  assert.deepEqual(notices, []);
-  assert.deepEqual(invocations, []);
+  assert.deepEqual(replies, Array(invalid.length).fill(undefined));
+  assert.deepEqual(posts, []);
 });
 
-test('Orca bundles a plugin identity that can coexist with Hookah', () => {
+const cleanupActions = [
+  ['workspace folder removal', host => host.removeFolder()],
+  ['deactivation', host => host.plugin.deactivate()],
+];
+
+cleanupActions.forEach(([name, stop]) => {
+  test(`editor terminates the UI child on ${name}`, { timeout: 4000 }, async t => {
+    // Arrange
+    const host = startEditor(t);
+    const [{ child: process, binary, args }] = host.children;
+    const exited = once(process, 'exit');
+
+    // Act
+    stop(host);
+    const [, signal] = await exited;
+
+    // Assert
+    assert.deepEqual([binary, ...args], ['configured-skill-issue', 'ui', '--port', '0', '--json-ready']);
+    assert.equal(signal, 'SIGTERM');
+  });
+});
+
+test('editor terminates a child that announces invalid readiness', { timeout: 4000 }, async t => {
   // Arrange
-  const manifest = new URL('orca-plugin.json', plugin);
+  const host = startEditor(t, 'console.log("{}"); setInterval(() => {}, 1000)');
 
   // Act
-  const { id } = JSON.parse(readFileSync(manifest, 'utf8'));
+  const [, signal] = await once(host.children[0].child, 'exit');
 
   // Assert
-  assert.equal(id, 'skill-issue');
+  assert.equal(signal, 'SIGTERM');
 });

@@ -77,9 +77,16 @@ export function segment(value: string): string {
   return value
 }
 
+function scopeSegment(value: string): string {
+  if (!value || /[^A-Za-z0-9_~.:-]/.test(value) || value === '.' || value === '..') {
+    throw new Error('Invalid skill-issue scope identifier.')
+  }
+  return value
+}
+
 export function origin(value: unknown): string {
   const match = typeof value === 'string' && /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(value)
-  if (!match || Number(match[1]) > 65535) throw new Error('Expected a local skill-issue UI address.')
+  if (!match || match[0] !== value || Number(match[1]) > 65535) throw new Error('Expected a local skill-issue UI address.')
   return match[0]
 }
 
@@ -123,13 +130,24 @@ export function selectedSession(sessions: Session[], key: string): Session | nul
   return matches.length === 1 ? matches[0] : null
 }
 
+export function preferredKey(sessions: Session[], remembered: string): string {
+  if (sessions.length === 1) return sessions[0].key
+  return selectedSession(sessions, remembered)?.key ?? ''
+}
+
+export function controlTarget(data: Dashboard | null, key: string, busy: boolean) {
+  if (data === null || busy) return null
+  const session = selectedSession(data.sessions, key)
+  return session === null ? null : { workspaceId: data.workspaceId, key: session.key, generation: session.generation }
+}
+
 function parseSkill(value: unknown): Skill {
   const data = record(value)
   const root = nonempty(data.scope_root_id)
   const id = nonempty(data.skill_id)
   if (root === null || id === null) throw new Error('Incomplete skill-issue skill identity.')
   return {
-    root: segment(root), id: segment(id), standing: nonempty(data.delivery_state) ?? 'unknown',
+    root: scopeSegment(root), id: segment(id), standing: nonempty(data.delivery_state) ?? 'unknown',
     reason: nonempty(data.last_reason), probability: integer(data.last_probability_bps),
     coherence: integer(data.ema_probability_bps), tier: nonempty(data.last_tier),
     pinned: data.pinned === true, muted: data.muted === true
@@ -141,7 +159,15 @@ export function parseSkills(data: Record<string, unknown>): Skill[] {
 }
 
 export function skillPath(session: Session, skill: Skill): string {
-  return `/api/v1/sessions/${session.pk}/skills/${skill.root}/${skill.id}`
+  return `/api/v1/sessions/${session.pk}/skills/${skillSegment(skill)}`
+}
+
+export function previewPath(skill: Skill): string {
+  return `/api/v1/skills/${skillSegment(skill)}/preview`
+}
+
+function skillSegment(skill: Skill): string {
+  return `${skill.root}/${skill.id}`
 }
 
 function label(value: unknown): string {
