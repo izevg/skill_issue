@@ -11,12 +11,14 @@ publish.workspace = true
 skill-issue-harness.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-toml_edit = { version = "0.23", features = ["serde"] }
+toml_edit = "0.23"
 sha2 = "0.11"
 dunce.workspace = true
 thiserror.workspace = true
-
 tempfile = "3"
+
+[dev-dependencies]
+toml_edit = { version = "0.23", features = ["serde"] }
 
 [lints]
 workspace = true

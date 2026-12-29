@@ -8,6 +8,40 @@ use super::super::fixture::{Sandbox, guard, read_json};
 use super::fixtures::{AGY, AGY_HOOKAH, files};
 
 #[test]
+fn detection_reports_divergent_skills_at_configured_user_roots() -> TestResult {
+    // Arrange
+    let mut sandbox = Sandbox::new()?;
+    sandbox.env.openclaw_dir = None;
+    sandbox.env.openclaw_home = Some(sandbox.path("openclaw-home"));
+    let roots = [
+        (HarnessId::Pi, "pi/skills"),
+        (HarnessId::Openclaw, "openclaw-home/.openclaw/skills"),
+        (HarnessId::Hermes, "hermes/skills"),
+        (HarnessId::Opencode, "xdg-config/opencode/skills"),
+        (HarnessId::Kimi, "home/.kimi-code/skills"),
+    ];
+    roots.iter().try_for_each(|(_, path)| {
+        sandbox
+            .write(&format!("{path}/native/SKILL.md"), "Native skill")
+            .map(drop)
+    })?;
+    let expected = roots.map(|(_, path)| vec![sandbox.path(path)]);
+
+    // Act
+    let detected = skill_issue_setup::detect(&sandbox.env, &sandbox.project)?;
+    let actual = roots.map(|(harness, _)| {
+        detected
+            .iter()
+            .find(|entry| entry.harness == harness)
+            .map(|entry| entry.divergent_skill_roots.clone())
+    });
+
+    // Assert
+    assert_eq!(actual, expected.map(Some));
+    Ok(())
+}
+
+#[test]
 fn openclaw_home_is_a_fallback_and_state_directory_takes_precedence() -> TestResult {
     // Arrange
     let mut sandbox = Sandbox::new()?;

@@ -331,3 +331,26 @@ fn symlinked_harness_directory_cannot_redirect_a_project_install() -> TestResult
     assert_eq!(fs::read_to_string(foreign)?, "{}\n");
     Ok(())
 }
+
+#[test]
+fn uninstall_clears_active_provenance_and_reinstall_backs_up_the_new_config() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let active = sandbox.path("data/backups/setup/active");
+    let manual = r#"{ "version": 1, "theme": "dark" }"#;
+    sandbox.install(HarnessId::Cursor)?;
+
+    // Act
+    let entries_before = fs::read_dir(&active)?.collect::<std::io::Result<Vec<_>>>()?;
+    sandbox.uninstall(HarnessId::Cursor, false)?;
+    let entries_after = fs::read_dir(&active)?.collect::<std::io::Result<Vec<_>>>()?;
+    sandbox.write("project/.cursor/hooks.json", manual)?;
+    sandbox.install(HarnessId::Cursor)?;
+    let backup = fs::read_to_string(sandbox.path("project/.cursor/hooks.json.skill-issue.bak"))?;
+
+    // Assert
+    assert_eq!(entries_before.len(), 1);
+    assert!(entries_after.is_empty());
+    assert_eq!(backup, manual);
+    Ok(())
+}

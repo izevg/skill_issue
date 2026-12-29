@@ -45,7 +45,8 @@ impl Program {
 
 fn permitted_path(path: &str) -> bool {
     !path.contains(['\0', '\r', '\n'])
-        && (windows_path(path).is_none() || !path.contains(['"', '%', '!', '<', '>', '|', '*']))
+        && (windows_path(path).is_none()
+            || !path.contains(['"', '%', '!', '<', '>', '|', '*', '$', '`']))
 }
 
 fn home_suffix(path: &str) -> Option<&str> {

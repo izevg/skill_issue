@@ -99,13 +99,22 @@ fn program_formats_expandable_home_and_windows_paths() -> TestResult {
     ];
 
     // Act
-    let rendered = input
-        .map(|(path, _)| Program::new(path).map(|program| program.shell_executable().into_owned()))
+    let programs = input
+        .map(|(path, _)| Program::new(path))
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
+    let rendered = programs
+        .iter()
+        .map(|program| program.shell_executable())
+        .collect::<Vec<_>>();
+    let ownership = programs
+        .iter()
+        .map(|program| owns_hook_command(&program.hook_command(HarnessId::Codex), HarnessId::Codex))
+        .collect::<Vec<_>>();
 
     // Assert
     assert_eq!(rendered, input.map(|(_, expected)| expected));
+    assert_eq!(ownership, [true; 9]);
     Ok(())
 }
 
@@ -120,13 +129,15 @@ fn invalid_program_paths_are_not_serialized() {
         r"C:\%PATH%\skill-issue.exe",
         r"C:\!PATH!\skill-issue.exe",
         r#"C:\quo"te\skill-issue.exe"#,
+        r"C:\home\$env\skill-issue.exe",
+        r"C:\home\`name\skill-issue.exe",
     ];
 
     // Act
     let invalid = input.map(|path| matches!(Program::new(path), Err(SetupError::InvalidProgram)));
 
     // Assert
-    assert_eq!(invalid, [true; 7]);
+    assert_eq!(invalid, [true; 9]);
 }
 
 #[test]

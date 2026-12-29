@@ -56,16 +56,15 @@ fn validate_plugin_mapping(lines: &[&str]) -> Result<usize, String> {
         return Ok(2);
     };
     let pad = indent(first);
-    let mut block_value = mapping(first)
-        .ok_or("`plugins` must contain a block mapping")?
-        .1;
+    let (_, first_value) = mapping(first).ok_or("`plugins` must contain a block mapping")?;
+    let mut allows_indentless = uncomment(first_value).is_empty();
     for line in content {
         match indent(line).cmp(&pad) {
-            std::cmp::Ordering::Greater => {}
+            std::cmp::Ordering::Greater => allows_indentless = false,
             std::cmp::Ordering::Equal => {
                 if let Some((_, value)) = mapping(line) {
-                    block_value = value;
-                } else if !can_be_indentless_item(block_value, line) {
+                    allows_indentless = uncomment(value).is_empty();
+                } else if !can_be_indentless_item(allows_indentless, line) {
                     return Err("`plugins` must contain a block mapping".into());
                 }
             }
@@ -77,8 +76,8 @@ fn validate_plugin_mapping(lines: &[&str]) -> Result<usize, String> {
     Ok(pad)
 }
 
-fn can_be_indentless_item(value: &str, line: &str) -> bool {
-    uncomment(value).is_empty() && line.trim_start().starts_with("- ")
+fn can_be_indentless_item(allows_indentless: bool, line: &str) -> bool {
+    allows_indentless && line.trim_start().starts_with("- ")
 }
 
 fn check_disabled(

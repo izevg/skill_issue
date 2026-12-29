@@ -74,6 +74,55 @@ fn hermes_plugin_sequence_is_rejected_without_editing() -> TestResult {
 }
 
 #[test]
+fn hermes_accepts_an_indentless_enabled_list() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let source = "plugins:\n  enabled:\n  - hookah\n";
+    let path = sandbox.write("hermes/config.yaml", source)?;
+
+    // Act
+    sandbox.install(HarnessId::Hermes)?;
+    let installed = fs::read_to_string(&path)?;
+    sandbox.uninstall(HarnessId::Hermes, false)?;
+    let restored = fs::read_to_string(&path)?;
+
+    // Assert
+    assert_eq!(
+        installed,
+        "plugins:\n  enabled:\n  - hookah\n  - skill-issue\n"
+    );
+    assert_eq!(restored, source);
+    Ok(())
+}
+
+#[test]
+fn hermes_rejects_an_indentless_item_after_a_scalar_key() -> TestResult {
+    invalid_config(
+        HarnessId::Hermes,
+        "hermes/config.yaml",
+        "plugins:\n  foo: bar\n  - baz\n",
+    )
+}
+
+#[test]
+fn hermes_rejects_a_non_mapping_line_beside_keys() -> TestResult {
+    invalid_config(
+        HarnessId::Hermes,
+        "hermes/config.yaml",
+        "plugins:\n  enabled:\n  not_a_key\n",
+    )
+}
+
+#[test]
+fn hermes_rejects_an_indentless_item_after_nested_mapping_children() -> TestResult {
+    invalid_config(
+        HarnessId::Hermes,
+        "hermes/config.yaml",
+        "plugins:\n  foo:\n    nested: 1\n  - baz\n",
+    )
+}
+
+#[test]
 fn disabled_hermes_plugin_blocks_install_but_allows_detection_and_uninstall() -> TestResult {
     // Arrange
     let sandbox = Sandbox::new()?;

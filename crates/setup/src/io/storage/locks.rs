@@ -18,8 +18,30 @@ fn lock_directory() -> Result<PathBuf> {
     private_directory(&root)
 }
 
-#[cfg(unix)]
 fn private_directory(root: &Path) -> Result<PathBuf> {
+    #[cfg(unix)]
+    let (name, builder, uid) = unix_lock_options(root)?;
+    #[cfg(not(unix))]
+    let (name, builder) = ("skill-issue-setup-locks", fs::DirBuilder::new());
+    let directory = root.join(name);
+    create_lock_directory(&builder, &directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let entry =
+            fs::symlink_metadata(&directory).map_err(|error| SetupError::io(&directory, error))?;
+        if !entry.is_dir() || entry.uid() != uid || entry.mode() & 0o7777 != 0o700 {
+            return Err(SetupError::InvalidFileType(directory));
+        }
+    }
+    #[cfg(not(unix))]
+    Identity::directory(&directory)?;
+    Ok(directory)
+}
+
+#[cfg(unix)]
+fn unix_lock_options(root: &Path) -> Result<(String, fs::DirBuilder, u32)> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
     let probe = tempfile::tempfile_in(root).map_err(|error| SetupError::io(root, error))?;
@@ -27,24 +49,9 @@ fn private_directory(root: &Path) -> Result<PathBuf> {
         .metadata()
         .map_err(|error| SetupError::io(root, error))?
         .uid();
-    let directory = root.join(format!("skill-issue-setup-locks-{uid}"));
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
-    create_lock_directory(&builder, &directory)?;
-    let entry =
-        fs::symlink_metadata(&directory).map_err(|error| SetupError::io(&directory, error))?;
-    if !entry.is_dir() || entry.uid() != uid || entry.mode() & 0o7777 != 0o700 {
-        return Err(SetupError::InvalidFileType(directory));
-    }
-    Ok(directory)
-}
-
-#[cfg(not(unix))]
-fn private_directory(root: &Path) -> Result<PathBuf> {
-    let directory = root.join("skill-issue-setup-locks");
-    create_lock_directory(&fs::DirBuilder::new(), &directory)?;
-    Identity::directory(&directory)?;
-    Ok(directory)
+    Ok((format!("skill-issue-setup-locks-{uid}"), builder, uid))
 }
 
 fn create_lock_directory(builder: &fs::DirBuilder, path: &Path) -> Result<()> {
