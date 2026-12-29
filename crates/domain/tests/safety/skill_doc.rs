@@ -1,0 +1,168 @@
+use skill_issue_domain::safety::{SkillIssueCode, parse_and_validate_skill_md};
+
+#[test]
+fn closing_delimiter_requires_exact_line_not_prefix() {
+    // Arrange
+    let raw = "---\nname: demo\n---foo\ndescription: hi\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == SkillIssueCode::InvalidFrontmatter)
+    );
+}
+
+#[test]
+fn surgical_repair_preserves_explicit_id_comments_and_custom_fields() -> Result<(), &'static str> {
+    // Arrange
+    let raw = "---\nid: custom-id\n# note\nowner: team\n---\nBody text\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "dir-slug");
+    let repaired = report.proposed_repair.ok_or("expected surgical repair")?;
+
+    // Assert
+    assert_eq!(report.resolved_id, "custom-id");
+    assert!(repaired.contains("id: custom-id"));
+    assert!(repaired.contains("# note"));
+    assert!(repaired.contains("owner: team"));
+    assert!(repaired.ends_with("Body text\n"));
+    Ok(())
+}
+
+#[test]
+fn mixed_line_endings_require_manual_resolution_without_repair() {
+    // Arrange
+    let raw = "---\r\nname: demo\r\ndescription: ok\n---\r\nBody\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert!(report.manual_resolution_required);
+    assert_eq!(report.proposed_repair, None);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == SkillIssueCode::MixedLineEndings)
+    );
+}
+
+#[test]
+fn duplicate_frontmatter_key_is_rejected() {
+    // Arrange
+    let raw = "---\nname: a\nname: b\n---\nBody\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "a");
+
+    // Assert
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == SkillIssueCode::DuplicateKey)
+    );
+}
+
+#[test]
+fn unquoted_second_mapping_separator_is_invalid() {
+    // Arrange
+    let raw = "---\nname: demo\ndescription: foo: bar\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert_eq!(
+        report.diagnostics[0].code,
+        SkillIssueCode::InvalidFrontmatter
+    );
+}
+
+#[test]
+fn unknown_flow_collection_is_accepted() {
+    // Arrange
+    let raw = "---\nname: demo\ndescription: useful\ncustom: [one, two]\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert!(report.recommendable);
+}
+
+#[test]
+fn unknown_block_collection_is_accepted() {
+    // Arrange
+    let raw = "---\nname: demo\ndescription: useful\ncustom:\n  - one\n  - two\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert!(report.recommendable);
+}
+
+#[test]
+fn conflicts_rejects_nonstring_sequence_members() {
+    // Arrange
+    let raw = "---\nname: demo\ndescription: useful\nconflicts: [other, true]\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert_eq!(
+        report.diagnostics[0].code,
+        SkillIssueCode::InvalidFrontmatter
+    );
+}
+
+#[test]
+fn blank_name_repair_replaces_only_its_value_span() {
+    // Arrange
+    let raw = "---\nname: \"\" # note\ndescription: useful\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert_eq!(
+        report.proposed_repair.as_deref(),
+        Some("---\nname: \"demo\" # note\ndescription: useful\n---\n")
+    );
+}
+
+#[test]
+fn delimiter_only_mixed_line_endings_require_manual_resolution() {
+    // Arrange
+    let raw = "---\r\nid: explicit\n---\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "demo");
+
+    // Assert
+    assert_eq!(report.diagnostics[0].code, SkillIssueCode::MixedLineEndings);
+}
+
+#[test]
+fn numeric_description_is_rejected_by_typed_validation() {
+    // Arrange
+    use skill_issue_domain::safety::{ParsedFrontmatter, YamlValue, validate_parsed_frontmatter};
+    let parsed = ParsedFrontmatter {
+        fields: [("description".to_owned(), YamlValue::Int(42))].into(),
+    };
+
+    // Act
+    let result = validate_parsed_frontmatter(&parsed);
+
+    // Assert
+    assert_eq!(result, Err(SkillIssueCode::InvalidFrontmatter));
+}
