@@ -28,6 +28,7 @@ impl Sandbox {
             hermes_home: Some(root.path().join("hermes")),
             pi_dir: Some(root.path().join("pi")),
             openclaw_dir: Some(root.path().join("openclaw")),
+            openclaw_home: None,
             vscode_dir: Some(root.path().join("vscode")),
             cursor_dir: Some(root.path().join("cursor")),
             data_dir: Some(root.path().join("data")),
@@ -81,6 +82,25 @@ impl Sandbox {
         self.path("data/backups/setup")
             .join(plan.plan_id())
             .join("manifest.json")
+    }
+
+    pub(super) fn manifest_operations(&self) -> super::TestResultValue<Vec<String>> {
+        let mut operations = fs::read_dir(self.path("data/backups/setup"))?
+            .filter_map(|entry| match entry {
+                Ok(entry) if entry.file_name() == "active" => None,
+                other => Some(other),
+            })
+            .map(|entry| {
+                read_json(&entry?.path().join("manifest.json")).and_then(|manifest| {
+                    manifest["operation"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "missing operation".into())
+                })
+            })
+            .collect::<super::TestResultValue<Vec<_>>>()?;
+        operations.sort_unstable();
+        Ok(operations)
     }
 }
 

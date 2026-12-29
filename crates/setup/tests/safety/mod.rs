@@ -1,3 +1,4 @@
+mod commands;
 mod guards;
 mod library;
 mod rollback;
@@ -61,6 +62,55 @@ fn malformed_nested_hermes_value_is_refused() -> TestResult {
         "hermes/config.yaml",
         "terminal:\n  environment: [unfinished\n",
     )
+}
+
+#[test]
+fn hermes_plugin_sequence_is_rejected_without_editing() -> TestResult {
+    invalid_config(
+        HarnessId::Hermes,
+        "hermes/config.yaml",
+        "plugins:\n  - another-plugin\n",
+    )
+}
+
+#[test]
+fn disabled_hermes_plugin_blocks_install_but_allows_detection_and_uninstall() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    sandbox.install(HarnessId::Hermes)?;
+    let source = "plugins:\n  enabled:\n    - skill-issue\n  disabled:\n    - skill-issue\n";
+    let path = sandbox.write("hermes/config.yaml", source)?;
+
+    // Act
+    let install = sandbox.setup_plan(HarnessId::Hermes);
+    let status = skill_issue_setup::detect(&sandbox.env, &sandbox.project)?;
+    sandbox.uninstall(HarnessId::Hermes, false)?;
+    let remaining = fs::read_to_string(path)?;
+
+    // Assert
+    assert!(matches!(install, Err(SetupError::Parse { .. })));
+    assert!(status.iter().any(|entry| entry.harness == HarnessId::Hermes
+        && entry.installed(skill_issue_setup::Scope::User)));
+    assert_eq!(remaining, "plugins:\n  disabled:\n    - skill-issue\n");
+    Ok(())
+}
+
+#[test]
+fn setup_without_data_dir_leaves_no_local_provenance() -> TestResult {
+    // Arrange
+    let mut sandbox = Sandbox::new()?;
+    sandbox.env.data_dir = None;
+    let sidecar = sandbox.path("project/.cursor/hooks.json.skill-issue.origin.json");
+
+    // Act
+    sandbox.install(HarnessId::Cursor)?;
+    let created_sidecar = sidecar.exists();
+    sandbox.uninstall(HarnessId::Cursor, false)?;
+
+    // Assert
+    assert!(!created_sidecar);
+    assert!(!sidecar.exists());
+    Ok(())
 }
 
 #[test]

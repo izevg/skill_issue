@@ -19,7 +19,12 @@ const PROMPT: Hook = hook("UserPromptSubmit", "", 30);
 const STOP: Hook = hook("Stop", "", 120);
 
 pub(super) fn hooks(harness: HarnessId) -> &'static [Hook] {
-    const CODEX: &[Hook] = &[START, PROMPT, hook("PostToolUse", "", 30), STOP];
+    const CODEX: &[Hook] = &[
+        hook("SessionStart", "startup|resume|clear|compact|fork", 30),
+        hook("UserPromptSubmit", "", 10),
+        hook("PostToolUse", "^(apply_patch|Bash|shell|exec_command)$", 30),
+        STOP,
+    ];
     const QODER_ZCODE: &[Hook] = &[START, hook("PostToolUse", "", 30), STOP];
     match harness {
         HarnessId::Codex => CODEX,

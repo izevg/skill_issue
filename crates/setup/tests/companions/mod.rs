@@ -39,9 +39,9 @@ fn t3_updates_only_the_owned_bare_command_and_uninstalls_it() -> TestResult {
     )?;
 
     // Act
-    install_t3(&sandbox.project, 43219)?;
+    install_t3(&sandbox.env, &sandbox.project, 43219)?;
     let installed = read_json(&path)?;
-    uninstall_t3(&sandbox.project)?;
+    uninstall_t3(&sandbox.env, &sandbox.project)?;
     let remaining = read_json(&path)?;
 
     // Assert
@@ -164,3 +164,6 @@ fn invalid_orca_bundle_path_leaves_every_destination_untouched() -> TestResult {
     assert!(!sandbox.path("home/foreign").exists());
     Ok(())
 }
+mod bundle;
+mod editor;
+mod t3;

@@ -1,5 +1,6 @@
 mod coexistence;
 mod fixtures;
+mod payloads;
 
 use std::fs;
 
@@ -29,6 +30,22 @@ fn exercise(id: HarnessId) -> TestResult {
     sandbox.uninstall(id, false)?;
     let second_removal = sandbox.uninstall_plan(id, false)?.changes().len();
     sandbox.uninstall(id, false)?;
+    let actual = initial
+        .iter()
+        .map(|(name, _)| fs::read_to_string(sandbox.path(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let expected = initial
+        .iter()
+        .map(|(_, source)| *source)
+        .collect::<Vec<_>>();
+    let initial_paths = initial
+        .iter()
+        .map(|(name, _)| dunce::canonicalize(sandbox.path(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let leftover = paths
+        .iter()
+        .filter(|path| path.exists() && !initial_paths.contains(path))
+        .count();
 
     // Assert
     assert_eq!(statuses.len(), ALL_HARNESSES.len());
@@ -41,23 +58,8 @@ fn exercise(id: HarnessId) -> TestResult {
     );
     assert_eq!(second_setup, 0, "{id:?}");
     assert_eq!(second_removal, 0, "{id:?}");
-    initial
-        .iter()
-        .try_for_each(|(name, source)| -> TestResult {
-            assert_eq!(fs::read_to_string(sandbox.path(name))?, *source, "{name}");
-            Ok(())
-        })?;
-    let initial_paths = initial
-        .iter()
-        .map(|(name, _)| dunce::canonicalize(sandbox.path(name)))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    assert_eq!(
-        paths
-            .iter()
-            .filter(|path| path.exists() && !initial_paths.contains(path))
-            .count(),
-        0
-    );
+    assert_eq!(actual, expected);
+    assert_eq!(leftover, 0);
     Ok(())
 }
 

@@ -2,6 +2,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::io::Env;
 use crate::io::plan::provenance::Provenance;
 use crate::io::plan::{Change, Operation, Plan, apply_confirmed};
 use crate::io::storage::{Snapshot, canonical_target};
@@ -19,27 +20,27 @@ pub fn print_t3_json(port: u16) -> Result<String> {
     pretty_json(&root).map_err(|error| SetupError::parse(Path::new("t3.json"), error))
 }
 
-pub fn install_t3(project_root: &Path, port: u16) -> Result<()> {
+pub fn install_t3(env: &Env, project_root: &Path, port: u16) -> Result<()> {
     check_port(port)?;
-    edit(project_root, Some(port))
+    edit(env, project_root, Some(port))
 }
 
-pub fn uninstall_t3(project_root: &Path) -> Result<()> {
-    edit(project_root, None)
+pub fn uninstall_t3(env: &Env, project_root: &Path) -> Result<()> {
+    edit(env, project_root, None)
 }
 
-fn edit(project: &Path, port: Option<u16>) -> Result<()> {
+fn edit(env: &Env, project: &Path, port: Option<u16>) -> Result<()> {
     let path = canonical_target(&project.join("t3.json"))?;
     let before = Snapshot::read(&path)?;
-    let provenance = Provenance::read(&path, None)?;
+    let provenance = Provenance::read(&path, env.data_dir.as_deref())?;
     let after = contents(&path, &before, &provenance, port)?;
     let Some(change) = Change::new(path, before, after, !provenance.was_created())? else {
         return Ok(());
     };
-    apply_change(change, provenance, port.is_some())
+    apply_change(env, change, provenance, port.is_some())
 }
 
-fn apply_change(change: Change, provenance: Provenance, installing: bool) -> Result<()> {
+fn apply_change(env: &Env, change: Change, provenance: Provenance, installing: bool) -> Result<()> {
     let (operation, receipt) = if installing {
         let contains_owned = owns_action(change.path(), change.before())?;
         (
@@ -49,11 +50,8 @@ fn apply_change(change: Change, provenance: Provenance, installing: bool) -> Res
     } else {
         (Operation::CompanionUninstall, provenance.removed()?)
     };
-    let plan = Plan::build(operation, "t3".into(), vec![change], None)?.with_setup_metadata(
-        receipt.into_iter().collect(),
-        Vec::new(),
-        Vec::new(),
-    );
+    let plan = Plan::build(operation, "t3".into(), vec![change], env.data_dir.clone())?
+        .with_setup_metadata(receipt.into_iter().collect(), Vec::new(), Vec::new());
     apply_confirmed(&plan)
 }
 

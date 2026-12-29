@@ -15,19 +15,21 @@ struct Record {
 }
 
 pub(crate) struct Provenance {
-    path: PathBuf,
-    snapshot: Snapshot,
+    storage: Option<(PathBuf, Snapshot)>,
     record: Option<Record>,
 }
 
 impl Provenance {
     pub(crate) fn read(target: &Path, data_dir: Option<&Path>) -> Result<Self> {
-        let path = match data_dir {
-            Some(dir) => dir
-                .join("backups/setup/active")
-                .join(hash(target.as_os_str().as_encoded_bytes())),
-            None => suffix(target, ".skill-issue.origin.json"),
+        let Some(dir) = data_dir else {
+            return Ok(Self {
+                storage: None,
+                record: None,
+            });
         };
+        let path = dir
+            .join("backups/setup/active")
+            .join(hash(target.as_os_str().as_encoded_bytes()));
         let path = canonical_target(&path)?;
         let snapshot = Snapshot::read(&path)?;
         let record = snapshot
@@ -38,8 +40,7 @@ impl Provenance {
             })
             .transpose()?;
         Ok(Self {
-            path,
-            snapshot,
+            storage: Some((path, snapshot)),
             record,
         })
     }
@@ -79,6 +80,9 @@ impl Provenance {
     }
 
     pub(crate) fn installed(self, change: &Change, contains_owned: bool) -> Result<Option<Change>> {
+        let Some((path, snapshot)) = self.storage else {
+            return Ok(None);
+        };
         let installed = image(change.after.as_deref());
         let record = match self.record {
             Some(record) if contains_owned || record.installed == change.before.image() => {
@@ -97,13 +101,15 @@ impl Provenance {
                 restore_exact: true,
             },
         };
-        let bytes =
-            serde_json::to_vec(&record).map_err(|error| SetupError::parse(&self.path, error))?;
-        Change::new(self.path, self.snapshot, Some(bytes), false)
+        let bytes = serde_json::to_vec(&record).map_err(|error| SetupError::parse(&path, error))?;
+        Change::new(path, snapshot, Some(bytes), false)
     }
 
     pub(crate) fn removed(self) -> Result<Option<Change>> {
-        Change::new(self.path, self.snapshot, None, false)
+        match self.storage {
+            Some((path, snapshot)) => Change::new(path, snapshot, None, false),
+            None => Ok(None),
+        }
     }
 }
 

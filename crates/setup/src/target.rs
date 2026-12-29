@@ -14,7 +14,7 @@ impl Default for Program {
 impl Program {
     pub fn new(executable: impl Into<String>) -> Result<Self> {
         let executable = executable.into();
-        if !is_skill_issue_binary(&executable) || executable.contains(['\0', '\r', '\n']) {
+        if !is_skill_issue_binary(&executable) || !permitted_path(&executable) {
             return Err(SetupError::InvalidProgram);
         }
         Ok(Self(executable))
@@ -25,19 +25,57 @@ impl Program {
     }
 
     pub fn shell_executable(&self) -> Cow<'_, str> {
-        if self
-            .0
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
-        {
-            return Cow::Borrowed(&self.0);
+        if let Some(path) = home_suffix(&self.0) {
+            return Cow::Owned(format!("\"${{HOME}}/{}\"", escape_double_quotes(path)));
         }
-        Cow::Owned(format!("'{}'", self.0.replace('\'', "'\\''")))
+        if let Some(path) = windows_path(&self.0) {
+            return Cow::Owned(format!("\"{}\"", path.replace('\\', "/")));
+        }
+        if self.0.bytes().all(shell_literal) {
+            Cow::Borrowed(&self.0)
+        } else {
+            Cow::Owned(format!("'{}'", self.0.replace('\'', "'\\''")))
+        }
     }
 
     pub fn hook_command(&self, harness: HarnessId) -> String {
         format!("{} hook {}", self.shell_executable(), harness.as_str())
     }
+}
+
+fn permitted_path(path: &str) -> bool {
+    !path.contains(['\0', '\r', '\n'])
+        && (windows_path(path).is_none() || !path.contains(['"', '%', '!', '<', '>', '|', '*']))
+}
+
+fn home_suffix(path: &str) -> Option<&str> {
+    ["$HOME/", "${HOME}/", "~/"]
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+}
+
+fn windows_path(path: &str) -> Option<&str> {
+    let raw = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let drive =
+        matches!(raw.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+    (drive || raw.starts_with(r"\\")).then_some(raw)
+}
+
+fn shell_literal(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"_./-".contains(&byte)
+}
+
+fn escape_double_quotes(path: &str) -> String {
+    path.chars()
+        .flat_map(|character| {
+            [
+                matches!(character, '\\' | '"' | '$' | '`').then_some('\\'),
+                Some(character),
+            ]
+            .into_iter()
+            .flatten()
+        })
+        .collect()
 }
 
 pub(crate) fn is_skill_issue_binary(command: &str) -> bool {
@@ -92,11 +130,17 @@ impl ShellWords {
         self.current.get_or_insert_with(String::new).push(character);
     }
 
-    fn consume(
-        &mut self,
-        character: char,
-        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    ) -> Option<()> {
+    fn consume(&mut self, character: char, chars: &mut std::str::Chars<'_>) -> Option<()> {
+        if matches!(
+            (self.quote, character),
+            (None | Some('"'), '$') | (None, '~')
+        ) {
+            return self.expand_home(character, chars);
+        }
+        self.consume_literal(character, chars)
+    }
+
+    fn consume_literal(&mut self, character: char, chars: &mut std::str::Chars<'_>) -> Option<()> {
         match (self.quote, character) {
             (_, '\n' | '\r' | '\0') => return None,
             (None, '\'' | '"') => {
@@ -105,20 +149,43 @@ impl ShellWords {
             }
             (Some(delimiter), value) if delimiter == value => self.quote = None,
             (None, ' ' | '\t') => self.push_word(),
-            (None, ';' | '|' | '&' | '>' | '<' | '(' | ')' | '#' | '*' | '?' | '[' | '~')
-            | (None | Some('"'), '$' | '`') => return None,
-            (None | Some('"'), '\\') if escape_allowed(self.quote, chars.peek().copied()) => {
+            (None, ';' | '|' | '&' | '>' | '<' | '(' | ')' | '#' | '*' | '?' | '[')
+            | (None | Some('"'), '`') => return None,
+            (None | Some('"'), '\\') if escape_allowed(self.quote, chars.clone().next()) => {
                 self.push_char(chars.next()?);
             }
             _ => self.push_char(character),
         }
         Some(())
     }
+
+    fn expand_home(&mut self, character: char, chars: &mut std::str::Chars<'_>) -> Option<()> {
+        let current = self.current.get_or_insert_with(String::new);
+        if !current.is_empty() {
+            return None;
+        }
+        let (tail, prefix) = match character {
+            '$' => chars
+                .as_str()
+                .strip_prefix("HOME/")
+                .map(|tail| (tail, "$HOME/"))
+                .or_else(|| {
+                    chars
+                        .as_str()
+                        .strip_prefix("{HOME}/")
+                        .map(|tail| (tail, "${HOME}/"))
+                })?,
+            _ => (chars.as_str().strip_prefix('/')?, "~/"),
+        };
+        current.push_str(prefix);
+        *chars = tail.chars();
+        Some(())
+    }
 }
 
 fn shell_words(command: &str) -> Option<Vec<String>> {
     let mut parsed = ShellWords::default();
-    let mut chars = command.trim().chars().peekable();
+    let mut chars = command.chars();
     while let Some(character) = chars.next() {
         parsed.consume(character, &mut chars)?;
     }

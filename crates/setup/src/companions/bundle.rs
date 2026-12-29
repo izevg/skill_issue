@@ -14,11 +14,11 @@ pub(super) enum Mode {
 }
 
 pub fn install_bundle_files(root: &Path, files: Bundle<'_>) -> Result<()> {
-    apply_bundle(root, files, Mode::Install)
+    apply_bundle(root, files, Mode::Install, None)
 }
 
 pub fn remove_bundle_files(root: &Path, files: Bundle<'_>, force: bool) -> Result<()> {
-    apply_bundle(root, files, Mode::Remove { force })
+    apply_bundle(root, files, Mode::Remove { force }, None)
 }
 
 /// Export the Orca bundle. The host registers the exported directory separately.
@@ -30,7 +30,12 @@ pub fn uninstall_orca_plugin(root: &Path, files: Bundle<'_>, force: bool) -> Res
     remove_bundle_files(root, files, force)
 }
 
-fn apply_bundle(root: &Path, files: Bundle<'_>, mode: Mode) -> Result<()> {
+pub(super) fn apply_bundle(
+    root: &Path,
+    files: Bundle<'_>,
+    mode: Mode,
+    data_dir: Option<PathBuf>,
+) -> Result<()> {
     let root = bundle_root(root)?;
     let (changes, prune) = bundle_changes(&root, files, mode)?;
     let operation = match mode {
@@ -38,7 +43,7 @@ fn apply_bundle(root: &Path, files: Bundle<'_>, mode: Mode) -> Result<()> {
         Mode::Remove { .. } => Operation::CompanionUninstall,
     };
     let plan =
-        Plan::build(operation, "plugin bundle".into(), changes, None)?.with_pruned_dirs(prune);
+        Plan::build(operation, "plugin bundle".into(), changes, data_dir)?.with_pruned_dirs(prune);
     apply_confirmed(&plan)
 }
 

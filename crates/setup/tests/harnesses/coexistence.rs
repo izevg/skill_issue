@@ -8,6 +8,66 @@ use super::super::fixture::{Sandbox, guard, read_json};
 use super::fixtures::{AGY, AGY_HOOKAH, files};
 
 #[test]
+fn openclaw_home_is_a_fallback_and_state_directory_takes_precedence() -> TestResult {
+    // Arrange
+    let mut sandbox = Sandbox::new()?;
+    sandbox.env.openclaw_home = Some(sandbox.path("alternate-home"));
+    sandbox.install(HarnessId::Openclaw)?;
+    let explicit = sandbox.path("openclaw/extensions/skill-issue/index.js");
+    sandbox.env.openclaw_dir = None;
+
+    // Act
+    sandbox.install(HarnessId::Openclaw)?;
+    let fallback = sandbox.path("alternate-home/.openclaw/extensions/skill-issue/index.js");
+    let contents = fs::read_to_string(&fallback)?;
+    sandbox.uninstall(HarnessId::Openclaw, false)?;
+
+    // Assert
+    assert!(explicit.is_file());
+    assert!(!fallback.exists());
+    assert_eq!(contents, skill_issue_harness::plugins::OPENCLAW_PLUGIN);
+    Ok(())
+}
+
+#[test]
+fn reconfiguring_an_event_updates_every_owned_hook_group() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let old = json!({"command": "skill-issue hook claude"});
+    let foreign = json!({"command": "hookah hook claude"});
+    let config = json!({"hooks": {"Stop": [
+        {"hooks": [old.clone(), foreign.clone()]},
+        {"hooks": [old.clone(), old]},
+    ]}});
+    let path = sandbox.write(
+        "project/.claude/settings.json",
+        serde_json::to_vec(&config)?,
+    )?;
+    let program = Program::new("/new/skill-issue")?;
+
+    // Act
+    let plan = plan_setup(
+        &sandbox.env,
+        &sandbox.project,
+        HarnessId::Claude,
+        Scope::Project,
+        &program,
+    )?;
+    apply_setup(&plan, guard(&plan))?;
+    let installed = read_json(&path)?;
+
+    // Assert
+    let new = json!({"command": "/new/skill-issue hook claude"});
+    assert_eq!(
+        installed["hooks"]["Stop"],
+        json!([
+            {"hooks": [new.clone(), foreign]}, {"hooks": [new.clone(), new]},
+        ])
+    );
+    Ok(())
+}
+
+#[test]
 fn antigravity_keeps_other_groups_byte_for_byte() -> TestResult {
     // Arrange
     let sandbox = Sandbox::new()?;

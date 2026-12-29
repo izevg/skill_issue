@@ -55,6 +55,9 @@ fn install_codex(table: &mut Table, command: &str) -> Result<bool, String> {
             .fold((false, false), combine);
         if !updated.0 {
             let mut group = Table::new();
+            if !spec.matcher.is_empty() {
+                group.insert("matcher", value(spec.matcher));
+            }
             let mut inner = ArrayOfTables::new();
             let mut hook = command_table(spec, command);
             hook.insert("type", value("command"));

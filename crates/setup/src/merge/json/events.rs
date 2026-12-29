@@ -17,10 +17,11 @@ pub(super) fn add_hooks(
             .as_array_mut()
             .ok_or_else(|| format!("`{}` is not an array", spec.event))?;
         let hook = new_hook(id, spec, program);
-        if !entries
-            .iter_mut()
-            .any(|entry| update(entry, &hook, id, program))
-        {
+        let mut found = false;
+        for entry in entries.iter_mut() {
+            found |= update(entry, &hook, id, program);
+        }
+        if !found {
             entries.push(group(hook, id, spec));
         }
     }
@@ -34,8 +35,12 @@ fn new_hook(id: HarnessId, spec: &Hook, program: &Program) -> Value {
             "type": "process", "command": program.executable(),
             "args": ["hook", "zcode"], "timeoutMs": spec.timeout * 1000,
         }),
-        HarnessId::Cursor if spec.matcher.is_empty() => json!({"command": command}),
-        HarnessId::Cursor => json!({"command": command, "matcher": spec.matcher}),
+        HarnessId::Cursor if spec.matcher.is_empty() => {
+            json!({"command": command, "timeout": spec.timeout})
+        }
+        HarnessId::Cursor => {
+            json!({"command": command, "matcher": spec.matcher, "timeout": spec.timeout})
+        }
         _ => json!({"type": "command", "command": command, "timeout": spec.timeout}),
     }
 }

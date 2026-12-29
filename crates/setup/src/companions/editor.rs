@@ -2,10 +2,10 @@ use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::bundle::{Bundle, Mode, bundle_changes, bundle_root, remove_bundle_files};
+use super::bundle::{Bundle, Mode, apply_bundle, bundle_changes, bundle_root};
 use crate::io::Env;
 use crate::io::plan::{Change, Operation, Plan, apply_confirmed};
-use crate::io::storage::{Snapshot, metadata};
+use crate::io::storage::{Snapshot, checked_child, metadata};
 use crate::{Result, SetupError};
 
 const PREFIX: &str = "izevg.skill-issue-";
@@ -18,9 +18,13 @@ pub enum Editor {
 
 impl Editor {
     pub fn extensions_dir(self, env: &Env) -> Result<PathBuf> {
-        match self {
-            Self::VSCode => env.home_or(&env.vscode_dir, ".vscode/extensions"),
-            Self::Cursor => env.home_or(&env.cursor_dir, ".cursor/extensions"),
+        let (override_dir, relative) = match self {
+            Self::VSCode => (&env.vscode_dir, ".vscode/extensions"),
+            Self::Cursor => (&env.cursor_dir, ".cursor/extensions"),
+        };
+        match override_dir {
+            Some(path) => Ok(path.clone()),
+            None => checked_child(env.home()?, Path::new(relative)),
         }
     }
 }
@@ -70,7 +74,7 @@ pub fn uninstall_editor_extension(
 ) -> Result<()> {
     parse_version(version).ok_or_else(|| SetupError::InvalidPath(version.into()))?;
     let root = bundle_root(&editor.extensions_dir(env)?)?.join(format!("{PREFIX}{version}"));
-    remove_bundle_files(&root, files, force)
+    apply_bundle(&root, files, Mode::Remove { force }, env.data_dir.clone())
 }
 
 type Version<'a> = ([u64; 3], Option<&'a str>);
@@ -79,14 +83,7 @@ fn parse_version(version: &str) -> Option<Version<'_>> {
     let (core, suffix) = version
         .split_once('-')
         .map_or((version, None), |(core, tail)| (core, Some(tail)));
-    if suffix.is_some_and(|tail| {
-        tail.split('.').any(|part| {
-            part.is_empty()
-                || !part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-    }) {
+    if suffix.is_some_and(|tail| !tail.split('.').all(valid_identifier)) {
         return None;
     }
     let mut numbers = core.split('.');
@@ -96,6 +93,18 @@ fn parse_version(version: &str) -> Option<Version<'_>> {
         number(numbers.next()?)?,
     ];
     numbers.next().is_none().then_some((numeric, suffix))
+}
+
+fn valid_identifier(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !(numeric_identifier(part) && part.len() > 1 && part.starts_with('0'))
+}
+
+fn numeric_identifier(value: &str) -> bool {
+    value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn number(value: &str) -> Option<u64> {
@@ -144,11 +153,11 @@ fn compare(left: Version<'_>, right: Version<'_>) -> Ordering {
 }
 
 fn identifier_order(left: &str, right: &str) -> Ordering {
-    match (number(left), number(right)) {
-        (Some(left), Some(right)) => left.cmp(&right),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => left.cmp(right),
+    match (numeric_identifier(left), numeric_identifier(right)) {
+        (true, true) => left.len().cmp(&right.len()).then_with(|| left.cmp(right)),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => left.cmp(right),
     }
 }
 

@@ -32,6 +32,7 @@ pub struct Env {
     pub hermes_home: Option<PathBuf>,
     pub pi_dir: Option<PathBuf>,
     pub openclaw_dir: Option<PathBuf>,
+    pub openclaw_home: Option<PathBuf>,
     pub vscode_dir: Option<PathBuf>,
     pub cursor_dir: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
@@ -51,6 +52,7 @@ impl Env {
             hermes_home: variable("HERMES_HOME"),
             pi_dir: variable("PI_CODING_AGENT_DIR"),
             openclaw_dir: variable("OPENCLAW_STATE_DIR"),
+            openclaw_home: variable("OPENCLAW_HOME"),
             vscode_dir: variable("VSCODE_EXTENSIONS_DIR"),
             cursor_dir: variable("CURSOR_EXTENSIONS_DIR"),
             data_dir,
@@ -78,6 +80,14 @@ impl Env {
 
     pub(crate) fn opencode_dir(&self) -> Result<PathBuf> {
         Ok(self.home_or(&self.xdg_config, ".config")?.join("opencode"))
+    }
+
+    pub(crate) fn openclaw_dir(&self) -> Result<PathBuf> {
+        if let Some(path) = &self.openclaw_dir {
+            return Ok(path.clone());
+        }
+        self.home_or(&self.openclaw_home, "")
+            .map(|root| root.join(".openclaw"))
     }
 }
 

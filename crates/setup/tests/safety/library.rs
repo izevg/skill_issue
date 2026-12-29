@@ -81,3 +81,4 @@ fn isolation_restore_refuses_a_changed_hidden_leaf() -> TestResult {
     assert_eq!(fs::read_to_string(hidden)?, "Foreign modification");
     Ok(())
 }
+mod manifest;

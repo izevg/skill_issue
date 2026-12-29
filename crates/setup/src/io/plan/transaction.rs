@@ -44,17 +44,23 @@ fn report_failure(plan: &Plan, error: SetupError) -> Result<()> {
 
 fn verify_all(changes: &[&Change]) -> Result<()> {
     for change in changes {
-        let check = canonical_target(&change.path)? == change.path
-            && Identity::directory(&change.anchor)? == change.anchor_identity;
-        if !check {
-            return Err(stale_parent(change));
-        }
+        verify_parent(change)?;
         for path in &change.missing {
             if metadata(path)?.is_some() {
                 return Err(stale_parent(change));
             }
         }
         change.before.verify(&change.path)?;
+    }
+    Ok(())
+}
+
+fn verify_parent(change: &Change) -> Result<()> {
+    if canonical_target(&change.path)? != change.path {
+        return Err(stale_parent(change));
+    }
+    if Identity::directory(&change.anchor)? != change.anchor_identity {
+        return Err(stale_parent(change));
     }
     Ok(())
 }
@@ -88,11 +94,7 @@ fn commit(changes: &[&Change]) -> Result<()> {
 }
 
 fn commit_one(change: &Change) -> Result<()> {
-    if canonical_target(&change.path)? != change.path
-        || Identity::directory(&change.anchor)? != change.anchor_identity
-    {
-        return Err(stale_parent(change));
-    }
+    verify_parent(change)?;
     create_dirs(parent(&change.path)?)?;
     replace(&change.path, &change.before, change.after.as_deref())
 }
@@ -140,3 +142,5 @@ fn undo(change: &Change, may_be_unwritten: bool) -> Result<()> {
     }
     replace(path, &live, change.before.bytes.as_deref())
 }
+#[cfg(test)]
+mod tests;

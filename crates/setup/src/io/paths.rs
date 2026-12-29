@@ -58,6 +58,7 @@ fn scope_boundary<'a>(
             env.hermes_home.as_deref(),
             env.pi_dir.as_deref(),
             env.openclaw_dir.as_deref(),
+            env.openclaw_home.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -111,7 +112,7 @@ fn user_plugins(env: &Env, id: HarnessId) -> Result<Vec<TargetFile>> {
             PI_EXTENSION,
         )],
         HarnessId::Hermes => hermes(&env.hermes_dir()?),
-        HarnessId::Openclaw => openclaw(&env.home_or(&env.openclaw_dir, ".openclaw")?),
+        HarnessId::Openclaw => openclaw(&env.openclaw_dir()?),
         _ => return Err(SetupError::InvalidPath(id.as_str().into())),
     };
     Ok(files)
@@ -172,7 +173,7 @@ fn hermes(root: &Path) -> Vec<TargetFile> {
 fn openclaw(root: &Path) -> Vec<TargetFile> {
     let root = root.join("extensions/skill-issue");
     vec![
-        plugin(&root, "plugin.js", OPENCLAW_PLUGIN),
+        plugin(&root, "index.js", OPENCLAW_PLUGIN),
         plugin(&root, "openclaw.plugin.json", OPENCLAW_MANIFEST),
     ]
 }
@@ -240,7 +241,7 @@ fn user_skill_base(env: &Env, id: HarnessId) -> Result<PathBuf> {
         HarnessId::Opencode => env.opencode_dir(),
         HarnessId::Hermes => env.hermes_dir(),
         HarnessId::Pi => env.home_or(&env.pi_dir, ".pi/agent"),
-        HarnessId::Openclaw => env.home_or(&env.openclaw_dir, ".openclaw"),
+        HarnessId::Openclaw => env.openclaw_dir(),
         _ => Ok(env.home()?.join(format!(".{}", id.as_str()))),
     }
 }

@@ -15,19 +15,44 @@ pub(in crate::io) fn lock_all(paths: impl Iterator<Item = PathBuf>) -> Result<Ve
 fn lock_directory() -> Result<PathBuf> {
     let root = std::env::temp_dir();
     let root = dunce::canonicalize(&root).map_err(|error| SetupError::io(&root, error))?;
-    let directory = root.join("skill-issue-setup-locks");
+    private_directory(&root)
+}
+
+#[cfg(unix)]
+fn private_directory(root: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let probe = tempfile::tempfile_in(root).map_err(|error| SetupError::io(root, error))?;
+    let uid = probe
+        .metadata()
+        .map_err(|error| SetupError::io(root, error))?
+        .uid();
+    let directory = root.join(format!("skill-issue-setup-locks-{uid}"));
     let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+    builder.mode(0o700);
+    create_lock_directory(&builder, &directory)?;
+    let entry =
+        fs::symlink_metadata(&directory).map_err(|error| SetupError::io(&directory, error))?;
+    if !entry.is_dir() || entry.uid() != uid || entry.mode() & 0o7777 != 0o700 {
+        return Err(SetupError::InvalidFileType(directory));
     }
-    builder
-        .create(&directory)
-        .map_err(|error| SetupError::io(&directory, error))?;
+    Ok(directory)
+}
+
+#[cfg(not(unix))]
+fn private_directory(root: &Path) -> Result<PathBuf> {
+    let directory = root.join("skill-issue-setup-locks");
+    create_lock_directory(&fs::DirBuilder::new(), &directory)?;
     Identity::directory(&directory)?;
     Ok(directory)
+}
+
+fn create_lock_directory(builder: &fs::DirBuilder, path: &Path) -> Result<()> {
+    match builder.create(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(SetupError::io(path, error)),
+    }
 }
 
 fn lock(directory: &Path, target: &Path) -> Result<File> {
@@ -60,3 +85,6 @@ fn verify_lock(path: &Path, file: &File) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+mod tests;

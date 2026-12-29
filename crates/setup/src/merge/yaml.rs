@@ -15,7 +15,13 @@ pub(super) fn edit(source: &str, edit: Edit<'_>) -> Edited {
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
     let block = scan(&lines)?;
     match edit {
-        Edit::Install(_) => Ok(insert(source, &lines, &block)),
+        Edit::Install(_) => {
+            if let Some(start) = block.plugins {
+                let end = block_end(&lines, start, lines.len(), 0);
+                check_disabled(&lines, start + 1..end, block.child_indent)?;
+            }
+            Ok(insert(source, &lines, &block))
+        }
         Edit::Remove { original } => remove(&lines, &block, original),
     }
 }
@@ -36,17 +42,43 @@ fn scan(lines: &[&str]) -> Result<Block, String> {
     require_block(lines[start], "plugins")?;
     let end = block_end(lines, start, lines.len(), 0);
     let range = start + 1..end;
-    block.child_indent = range
-        .clone()
-        .filter_map(|at| mapping(lines[at]).map(|_| indent(lines[at])))
-        .min()
-        .unwrap_or(2);
+    block.child_indent = validate_plugin_mapping(&lines[range.clone()])?;
     block.enabled = find_key(lines, range.clone(), block.child_indent, "enabled")?;
-    check_disabled(lines, range, block.child_indent)?;
     if let Some(enabled) = block.enabled {
         block.items = scan_list(lines, enabled, end, block.child_indent)?;
     }
     Ok(block)
+}
+
+fn validate_plugin_mapping(lines: &[&str]) -> Result<usize, String> {
+    let mut content = lines.iter().copied().filter(|line| substantive(line));
+    let Some(first) = content.next() else {
+        return Ok(2);
+    };
+    let pad = indent(first);
+    let mut block_value = mapping(first)
+        .ok_or("`plugins` must contain a block mapping")?
+        .1;
+    for line in content {
+        match indent(line).cmp(&pad) {
+            std::cmp::Ordering::Greater => {}
+            std::cmp::Ordering::Equal => {
+                if let Some((_, value)) = mapping(line) {
+                    block_value = value;
+                } else if !can_be_indentless_item(block_value, line) {
+                    return Err("`plugins` must contain a block mapping".into());
+                }
+            }
+            std::cmp::Ordering::Less => {
+                return Err("inconsistent indentation under `plugins`".into());
+            }
+        }
+    }
+    Ok(pad)
+}
+
+fn can_be_indentless_item(value: &str, line: &str) -> bool {
+    uncomment(value).is_empty() && line.trim_start().starts_with("- ")
 }
 
 fn check_disabled(

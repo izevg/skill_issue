@@ -66,6 +66,115 @@ fn replacement_with_identical_bytes_changes_the_plan_identity() -> TestResult {
 }
 
 #[test]
+fn replacing_only_the_parent_invalidates_setup_before_backups() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let source = r#"{"version":1}"#;
+    let path = sandbox.write("project/.cursor/hooks.json", source)?;
+    let parent = sandbox.path("project/.cursor");
+    let saved = sandbox.path("project/saved");
+    let plan = sandbox.setup_plan(HarnessId::Cursor)?;
+    fs::rename(&parent, &saved)?;
+    fs::create_dir(&parent)?;
+    fs::rename(saved.join("hooks.json"), &path)?;
+
+    // Act
+    let result = apply_setup(&plan, guard(&plan));
+
+    // Assert
+    assert!(
+        matches!(result, Err(SetupError::PreImage { actual, .. }) if actual == "parent directory changed")
+    );
+    assert!(!sandbox.manifest(&plan).exists());
+    assert_eq!(fs::read_to_string(path)?, source);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn substituting_a_symlink_redirect_for_the_parent_invalidates_setup() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let path = sandbox.write("project/.cursor/hooks.json", "{}")?;
+    let parent = sandbox.path("project/.cursor");
+    let saved = sandbox.path("project/saved");
+    let plan = sandbox.setup_plan(HarnessId::Cursor)?;
+    fs::rename(&parent, &saved)?;
+    std::os::unix::fs::symlink(&saved, &parent)?;
+
+    // Act
+    let result = apply_setup(&plan, guard(&plan));
+
+    // Assert
+    assert!(
+        matches!(result, Err(SetupError::PreImage { actual, .. }) if actual == "parent directory changed")
+    );
+    assert!(!sandbox.manifest(&plan).exists());
+    assert_eq!(fs::read_to_string(path)?, "{}");
+    Ok(())
+}
+
+#[test]
+fn newly_created_parent_invalidates_an_absent_plan() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let plan = sandbox.setup_plan(HarnessId::Cursor)?;
+    fs::create_dir(sandbox.path("project/.cursor"))?;
+
+    // Act
+    let result = apply_setup(&plan, guard(&plan));
+
+    // Assert
+    assert!(
+        matches!(result, Err(SetupError::PreImage { actual, .. }) if actual == "parent directory changed")
+    );
+    assert!(!sandbox.path("project/.cursor/hooks.json").exists());
+    Ok(())
+}
+
+#[test]
+fn setup_plan_reports_distinct_operations_fingerprints_and_divergent_roots() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    sandbox.write("project/.codex/skills/native/SKILL.md", "native")?;
+    sandbox.write("project/.codex/config.toml", "# original\n")?;
+    sandbox.write("project/.codex/hooks.json", "{}")?;
+    let expected_pre = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+    // Act
+    let setup = sandbox.setup_plan(HarnessId::Codex)?;
+    let paths_and_images = setup
+        .changes()
+        .map(|edit| {
+            (
+                edit.path().to_path_buf(),
+                edit.pre_image_sha256(),
+                edit.post_image_sha256(),
+            )
+        })
+        .collect::<Vec<_>>();
+    apply_setup(&setup, guard(&setup))?;
+    let uninstall = sandbox.uninstall_plan(HarnessId::Codex, false)?;
+    let no_edit = sandbox.setup_plan(HarnessId::Codex)?;
+
+    // Assert
+    assert_eq!(setup.operation(), skill_issue_setup::io::Operation::Setup);
+    assert_eq!(
+        uninstall.operation(),
+        skill_issue_setup::io::Operation::Uninstall
+    );
+    assert_eq!(
+        setup.divergent_skill_roots(),
+        [sandbox.path("project/.codex/skills")]
+    );
+    assert_eq!(paths_and_images[1].1, expected_pre);
+    assert_eq!(paths_and_images[1].2.len(), 64);
+    assert_eq!(setup.pre_image_sha256().len(), 64);
+    assert_eq!(no_edit.pre_image_sha256(), "absent");
+    Ok(())
+}
+
+#[test]
 fn concurrent_applies_of_the_same_plan_admit_one_replacement() -> TestResult {
     // Arrange
     let sandbox = Sandbox::new()?;
@@ -178,22 +287,19 @@ fn deterministic_preview_and_one_time_backup_use_exact_pre_image() -> TestResult
 #[test]
 fn uninstall_prunes_a_config_and_directory_created_by_setup() -> TestResult {
     // Arrange
-    let mut sandbox = Sandbox::new()?;
-    sandbox.env.data_dir = None;
+    let sandbox = Sandbox::new()?;
     sandbox.install(HarnessId::Cursor)?;
 
     // Act
     sandbox.uninstall(HarnessId::Cursor, false)?;
+    let repeat = sandbox
+        .uninstall_plan(HarnessId::Cursor, false)?
+        .changes()
+        .len();
 
     // Assert
     assert!(!sandbox.path("project/.cursor").exists());
-    assert_eq!(
-        sandbox
-            .uninstall_plan(HarnessId::Cursor, false)?
-            .changes()
-            .len(),
-        0
-    );
+    assert_eq!(repeat, 0);
     Ok(())
 }
 
