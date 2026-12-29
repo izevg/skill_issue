@@ -1,9 +1,33 @@
 //! Domain transition evaluation shared by session storage adapters.
 
-use skill_issue_domain::session::{EventReceipt, SessionRegistry, TransitionOutcome};
+use skill_issue_domain::{
+    governor::SkipReason,
+    session::{EventReceipt, SessionRef, SessionRegistry, TransitionOutcome},
+};
 
 use super::LifecycleTransition;
 use crate::ApplicationError;
+
+/// Conditional atomic commit for a skipped/degraded push turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedTurnCommit {
+    /// Target session reference.
+    pub session: SessionRef,
+    /// Prompt event ID.
+    pub prompt_id: String,
+    /// Reserved turn sequence.
+    pub turn_seq: u64,
+    /// Optional single-flight owner token (`Some` when owned, `None` for pre-claim local skips).
+    pub owner_token: Option<String>,
+    /// Authenticated event timestamp in milliseconds.
+    pub event_ts_ms: i64,
+    /// Machine-readable skip/no-output reason.
+    pub reason: SkipReason,
+    /// True when unresolved substantive input invalidates any prior `StableAck` anchor.
+    pub invalidate_anchor: bool,
+    /// Drift has no accepted EMA observation and must be retained for the next score.
+    pub reset_pending: bool,
+}
 
 impl LifecycleTransition {
     /// Evaluates this lifecycle transition against the registry inside the store transaction.

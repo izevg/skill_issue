@@ -1,5 +1,7 @@
 //! Probes `P6`-`P9` and single-invariant `M02`, `M03`, `M09`, `M10`, `M13` checks (`R15`).
 
+mod telemetry;
+
 use std::{fs, path::Path, sync::Arc};
 
 use rusqlite::Connection;

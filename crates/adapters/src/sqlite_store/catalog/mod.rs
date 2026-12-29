@@ -16,7 +16,7 @@ use skill_issue_domain::{
     session::{ActiveCatalog, CatalogEntry, SkillKey},
 };
 
-use super::{decode, rows, sql_error};
+use super::{rows, sql_error};
 
 pub(super) use publish::publish;
 pub(super) use text::prepare;
@@ -146,6 +146,22 @@ pub(super) fn eligible(
         [project],
         read_record,
     )
+}
+
+pub(super) fn static_catalog_token_estimate(
+    db: &Connection,
+    project: &str,
+) -> Result<u64, ApplicationError> {
+    db.query_row(
+        &format!(
+            "{VISIBLE} SELECT COALESCE(SUM(
+            (length(CAST(name AS BLOB)) + length(CAST(description AS BLOB)) + 3) / 4
+        ), 0) FROM ranked WHERE rank = 1"
+        ),
+        [project],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
 }
 
 pub(super) fn records_with_issues(
@@ -337,23 +353,6 @@ pub(super) fn health(db: &Connection) -> Result<StoreHealth, ApplicationError> {
     })
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "SkillIssueCode", rename_all = "SCREAMING_SNAKE_CASE")]
-pub(in crate::sqlite_store) enum IssueCode {
-    InvalidFrontmatter,
-    DuplicateKey,
-    MissingName,
-    MissingDescription,
-    DescriptionTooLong,
-    InvalidSkillId,
-    MissingKeywords,
-    OversizedBody,
-    MixedLineEndings,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(in crate::sqlite_store) struct IssueValue(#[serde(with = "IssueCode")] pub SkillIssueCode);
-
 type IssueRow = (
     String,
     Option<String>,
@@ -395,7 +394,9 @@ pub(super) fn issues(
             } else {
                 SkillIssueSeverity::Warning
             };
-            let code = decode::<IssueValue>(&format!("\"{code}\""))?.0;
+            let code = SkillIssueCode::parse_wire_code(&code).ok_or_else(|| {
+                ApplicationError::StoreCorrupt(format!("Unknown skill issue code: {code}"))
+            })?;
             Ok(SkillIssueRecord {
                 scope_root_id,
                 path,

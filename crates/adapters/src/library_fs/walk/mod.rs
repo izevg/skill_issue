@@ -13,11 +13,16 @@ use skill_issue_domain::safety::{
 
 use super::{contain_io, denied};
 
+#[cfg(any(windows, test))]
+mod containment;
+
 #[cfg_attr(unix, path = "unix.rs")]
 #[cfg_attr(not(unix), path = "portable.rs")]
 mod platform;
 
 pub(super) use platform::{Entry, REPLACEMENT_AVAILABLE, list, lookup, replace};
+#[cfg(windows)]
+pub(super) use platform::{create_directory, publish, remove_pair, sync_directory};
 
 const MAX_DEPTH: usize = 32;
 
@@ -36,6 +41,17 @@ impl Node {
             id: self.id,
             is_dir: self.is_dir,
         })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn write_lock(&self, shared: bool) -> Result<File, ApplicationError> {
+        let file = self.file.try_clone().map_err(contain_io)?;
+        if shared {
+            file.lock_shared().map_err(contain_io)?;
+        } else {
+            file.lock().map_err(contain_io)?;
+        }
+        Ok(file)
     }
 
     pub(super) fn read(&self, limit: u64) -> Result<Vec<u8>, ApplicationError> {

@@ -26,7 +26,7 @@ pub struct ValidatedSkillEntry {
     pub skill_id: String,
     /// Shadowing priority used for duplicate resolution.
     pub scope_priority: u16,
-    /// Emitted validation diagnostics (including duplicate shadowing warnings).
+    /// Emitted validation diagnostics (including scoped ID collisions).
     pub diagnostics: Vec<SkillDiagnostic>,
     /// Optional proposed surgical repair patch (never written by `validate_library`).
     pub proposed_repair: Option<String>,
@@ -71,9 +71,10 @@ fn mark_duplicates(entries: &mut [ValidatedSkillEntry]) -> usize {
     );
     for &(loser, winner) in &duplicates {
         let message = duplicate_message(&entries[loser].skill_id, &entries[winner].rel_path);
+        entries[loser].recommendable = false;
         entries[loser].diagnostics.push(SkillDiagnostic {
-            code: SkillIssueCode::DuplicateKey,
-            severity: SkillIssueSeverity::Warning,
+            code: SkillIssueCode::DuplicateSkillId,
+            severity: SkillIssueSeverity::Error,
             message,
         });
     }

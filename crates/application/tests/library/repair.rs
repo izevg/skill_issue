@@ -10,7 +10,7 @@ use crate::fixtures::{contained_walk, global_root};
 
 const PRE_SHA: &str = "dbefeff471417779661da0b5a0a5b0d387ae946a8f573c9a59de1dc6318f2443";
 const POST_SHA: &str = "f25d60b65556349a5fe6e40ffa2fb57408d0a31d4bee5a66011d417ec71fa71a";
-const PLAN_ID: &str = "9a60b91d6b29be295f2b5a1604b01379b4c1b0e42b5e78d1f485c316ea16d9ad";
+const PLAN_ID: &str = "3a72ef626dea634940ae5a2bdff9160eec173882eb7a29c7090553222c746ef8";
 const REPAIRED: &str =
     "---\nname: \"broken\"\ndescription: \"\"\n---\n# Plain body without frontmatter\n";
 
@@ -19,7 +19,7 @@ fn seed_broken_skill(fs: &MemoryFs) -> String {
     let file_id = ObjId { dev: 1, ino: 11 };
     let body = "# Plain body without frontmatter\n";
     let plan_preimage = format!(
-        "skill-repair-v1:1:11:6:global17:/home/dev/.agents22:skills/broken/SKILL.md64:{PRE_SHA}64:{POST_SHA}"
+        "skill-repair-v2:1:11:6:global6:broken40:/home/dev/.agents/skills/broken/SKILL.md22:skills/broken/SKILL.md64:{PRE_SHA}64:{POST_SHA}"
     );
     fs.set_digest(body.as_bytes(), PRE_SHA);
     fs.set_digest(REPAIRED.as_bytes(), POST_SHA);

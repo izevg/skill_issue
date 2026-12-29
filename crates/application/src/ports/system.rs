@@ -81,6 +81,11 @@ pub struct GlobalConfig {
 
 /// Centralized config loader port (never reads dotfiles inside project repos).
 pub trait ConfigPort {
+    /// Whether the operator's unified global skill root is present.
+    fn global_skill_root_present(&self) -> Result<bool, ApplicationError> {
+        Ok(false)
+    }
+
     /// Loads central `~/.config/skill-issue/config.toml` merged with compiled defaults.
     fn load_global_config(&self) -> Result<GlobalConfig, ApplicationError>;
     /// Loads tightening-only `[projects."<canonical_repo_path>"]` override if configured.
@@ -257,6 +262,17 @@ pub trait LibraryFsPort {
         &self,
         req: &SkillResourceReadRequest,
     ) -> Result<ReadFileResult, ApplicationError>;
+    /// Returns the display path of a verified repair target.
+    fn canonical_repair_path(
+        &self,
+        root: &ScopedSkillRoot,
+        rel_path: &str,
+    ) -> Result<String, ApplicationError> {
+        Ok(format!(
+            "{}/{rel_path}",
+            root.root_path.trim_end_matches(['/', '\\'])
+        ))
+    }
     /// Probes the current guarded snapshot and platform replacement capability.
     fn probe_target(
         &self,

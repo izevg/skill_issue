@@ -10,11 +10,12 @@ use skill_issue_domain::governor::{
 use super::key_builder::{
     CHOICE_GROUP_SIZE, NOUL_CHUNK_SIZE, encode_choice_wire_body, encode_noul_wire_body,
 };
+use super::observe_telemetry;
 use super::pipeline::{BatchRequest, BatchRunError, ScoringDeps, authorize_batch};
 use crate::ports::{
     BreakerFence, BreakerFinalizeRequest, ChoiceGroupRequest, DebounceMark, FenceResult,
-    NoulChunkRequest, PermitAdmission, PostDebitRequest, ScoredCandidateItem, ScorerPhaseDriver,
-    ScorerPost, ScorerWireOutcome,
+    NoulChunkRequest, PermitAdmission, PostDebitRequest, RuntimeTelemetry, ScoredCandidateItem,
+    ScorerPhaseDriver, ScorerPost, ScorerWireOutcome,
 };
 
 mod replies;
@@ -189,8 +190,15 @@ struct PhaseDriver<'a, 'b> {
     chunk_size: usize,
     parallelism: usize,
     phase: PhaseState,
-    outstanding: BTreeMap<u64, (usize, CommittedPermit)>,
+    outstanding: BTreeMap<u64, SentPost>,
     error: Option<BatchRunError>,
+}
+
+struct SentPost {
+    index: usize,
+    permit: CommittedPermit,
+    started_ms: u64,
+    tokens_est: u64,
 }
 
 impl PhaseDriver<'_, '_> {
@@ -212,16 +220,25 @@ impl PhaseDriver<'_, '_> {
             required,
             self.first_key.filter(|_| idx == 0),
         )?;
-        self.outstanding.insert(permit.id, (idx, permit.clone()));
-        self.phase.posts_sent += 1;
         let group = u32::try_from(idx).unwrap_or(u32::MAX);
-        Ok(Some(build_post(
+        let post = build_post(
             self.req,
             self.mode,
             group,
             items,
-            (self.lease, permit),
-        )))
+            (self.lease, permit.clone()),
+        );
+        self.outstanding.insert(
+            permit.id,
+            SentPost {
+                index: idx,
+                permit,
+                started_ms: self.deps.clock.now_ms(),
+                tokens_est: post.token_estimate(),
+            },
+        );
+        self.phase.posts_sent += 1;
+        Ok(Some(post))
     }
 }
 
@@ -240,21 +257,33 @@ impl ScorerPhaseDriver for PhaseDriver<'_, '_> {
     }
 
     fn observe(&mut self, permit_id: u64, wire: ScorerWireOutcome) {
-        let Some((chunk_idx, permit)) = self.outstanding.remove(&permit_id) else {
+        let Some(sent) = self.outstanding.remove(&permit_id) else {
             self.error = Some(BatchRunError::BadResponse(
                 "unmatched scorer completion".into(),
             ));
             return;
         };
-        self.lease.last_permit = Some(permit);
+        self.lease.last_permit = Some(sent.permit);
+        let called = !matches!(wire, ScorerWireOutcome::TransportPolicyDenied(_));
+        let latency_ms = self.deps.clock.now_ms().saturating_sub(sent.started_ms);
         if let Err(error) = handle_wire_outcome(
             self.deps,
             self.req,
             self.lease,
             &mut self.phase,
-            (self.mode, chunk_idx, wire),
+            (self.mode, sent.index, wire),
         ) {
             self.error = Some(error);
+        }
+        if called {
+            observe_telemetry(
+                self.deps,
+                self.req,
+                RuntimeTelemetry::ScorerCall {
+                    latency_ms,
+                    tokens_est: sent.tokens_est,
+                },
+            );
         }
     }
 }

@@ -1,6 +1,7 @@
 use skill_issue_application::ApplicationError;
 use skill_issue_application::admin::{
-    DoctorDeps, DoctorReport, DoctorRequest, ProbeStatus, run_doctor,
+    DoctorDeps, DoctorReadinessWarning, DoctorReport, DoctorRequest, HarnessReadinessRecord,
+    ProbeStatus, run_doctor,
 };
 use skill_issue_application::ports::{
     DoctorProbeRequest, ProbeMode, ScorerWireOutcome, SystemOneEndpointConfig,
@@ -24,6 +25,57 @@ struct DoctorHarness {
 
 mod admission;
 mod hosts;
+
+#[test]
+fn doctor_reports_a_missing_global_root_with_remediation() -> Result<(), String> {
+    // Arrange
+    let harness = DoctorHarness::new(ProbeMode::Noul, ScorerWireOutcome::Timeout)?;
+
+    // Act
+    let report = harness.readiness().map_err(|err| err.to_string())?;
+
+    // Assert
+    assert!(!report.global_root_present);
+    assert_eq!(
+        report.readiness_warnings,
+        [DoctorReadinessWarning::MissingGlobalRoot]
+    );
+    assert_eq!(
+        report.remediation_hints,
+        ["Create ~/.agents as the unified global skill root."]
+    );
+    Ok(())
+}
+
+#[test]
+fn doctor_aggregates_read_only_harness_root_divergence() -> Result<(), String> {
+    // Arrange
+    let mut harness = DoctorHarness::new(ProbeMode::Noul, ScorerWireOutcome::Timeout)?;
+    harness.cfg.global_root_present = true;
+    let detected = HarnessReadinessRecord {
+        harness_id: "codex".into(),
+        scope: "user".into(),
+        detected: true,
+        installed: true,
+        divergent_skill_roots: vec!["~/.codex/skills".into(), "~/.codex/skills".into()],
+        remediation_hint: Some("skill-issue library isolate".into()),
+    };
+
+    // Act
+    let mut report = harness.readiness().map_err(|err| err.to_string())?;
+    report.set_harness_readiness(vec![detected.clone()]);
+
+    // Assert
+    assert!(report.global_root_present);
+    assert_eq!(report.harnesses, [detected]);
+    assert_eq!(report.divergent_skill_roots, ["~/.codex/skills"]);
+    assert_eq!(
+        report.readiness_warnings,
+        [DoctorReadinessWarning::DivergentSkillRoot]
+    );
+    assert_eq!(report.remediation_hints, ["skill-issue library isolate"]);
+    Ok(())
+}
 
 #[test]
 fn audit_endpoint_rejects_invalid_bracketed_ipv6() {
@@ -68,20 +120,36 @@ impl DoctorHarness {
         })
     }
 
+    fn deps(&self) -> DoctorDeps<'_> {
+        DoctorDeps {
+            store: &self.store,
+            scorer: &self.scorer,
+            config: &self.cfg,
+            clock: &self.clock,
+        }
+    }
+
+    fn readiness(&self) -> Result<DoctorReport, ApplicationError> {
+        run_doctor(
+            &self.deps(),
+            &DoctorRequest {
+                project_root: PROJECT_ROOT.into(),
+                operation_id: "readiness".into(),
+                strict: false,
+                probe_scorer: false,
+                probe_mode: None,
+            },
+        )
+    }
+
     fn run(
         &self,
         op_id: &str,
         strict: bool,
         mode: Option<ProbeMode>,
     ) -> Result<DoctorReport, ApplicationError> {
-        let deps = DoctorDeps {
-            store: &self.store,
-            scorer: &self.scorer,
-            config: &self.cfg,
-            clock: &self.clock,
-        };
         run_doctor(
-            &deps,
+            &self.deps(),
             &DoctorRequest {
                 project_root: PROJECT_ROOT.into(),
                 operation_id: op_id.into(),

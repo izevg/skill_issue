@@ -2,14 +2,33 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use skill_issue_application::{
     ApplicationError,
-    ports::{ScoredTurnCommit, SkippedTurnCommit},
+    ports::{RuntimeTelemetry, ScoredTurnCommit, SkippedTurnCommit},
 };
 use skill_issue_domain::{
+    activation::PackReason,
     governor::SkipReason,
     session::{CommittedTurnDecision, SessionRef},
 };
 
 use super::super::{encode, pk, sql_error};
+use crate::sqlite_store::feed::telemetry;
+
+pub(super) fn record_suppressions(
+    db: &Connection,
+    target: &SessionRef,
+    count: u64,
+    now_ms: i64,
+) -> Result<(), ApplicationError> {
+    if count == 0 {
+        return Ok(());
+    }
+    telemetry::write(
+        db,
+        Some(target),
+        RuntimeTelemetry::DuplicateSuppression { count },
+        now_ms,
+    )
+}
 
 struct Verdict<'a> {
     target: &'a SessionRef,
@@ -26,6 +45,7 @@ pub(super) fn scored(
     db: &Connection,
     commit: &ScoredTurnCommit,
     decision: &CommittedTurnDecision,
+    now_ms: i64,
 ) -> Result<(), ApplicationError> {
     let required: Vec<&str> = decision
         .required
@@ -54,10 +74,31 @@ pub(super) fn scored(
             required,
             optional,
         },
+        now_ms,
+    )?;
+    telemetry::write(
+        db,
+        Some(&commit.session),
+        RuntimeTelemetry::Abstention {
+            abstained: decision.reason == PackReason::Abstention,
+        },
+        now_ms,
+    )?;
+    telemetry::write(
+        db,
+        Some(&commit.session),
+        RuntimeTelemetry::Recommendation {
+            tokens_est: (decision.frame.len() as u64).div_ceil(4),
+        },
+        now_ms,
     )
 }
 
-pub(super) fn skipped(db: &Connection, commit: &SkippedTurnCommit) -> Result<(), ApplicationError> {
+pub(super) fn skipped(
+    db: &Connection,
+    commit: &SkippedTurnCommit,
+    now_ms: i64,
+) -> Result<(), ApplicationError> {
     write(
         db,
         &Verdict {
@@ -72,16 +113,19 @@ pub(super) fn skipped(db: &Connection, commit: &SkippedTurnCommit) -> Result<(),
             required: Vec::new(),
             optional: Vec::new(),
         },
+        now_ms,
     )
 }
 
-fn write(db: &Connection, verdict: &Verdict<'_>) -> Result<(), ApplicationError> {
+fn write(db: &Connection, verdict: &Verdict<'_>, now_ms: i64) -> Result<(), ApplicationError> {
     let id = pk(&verdict.target.key);
     let generation = verdict.target.generation;
+    let latency_ms =
+        (now_ms >= verdict.event_ms).then_some(now_ms.saturating_sub(verdict.event_ms));
     db.execute(
         "INSERT OR IGNORE INTO verdict_ledger (session_pk, turn_key, context_generation, turn_seq,
-         status, method, reason, required_json, optional_json, created_at_ms)
-         SELECT session_pk, turn_key, context_generation, turn_seq, ?4, ?5, ?6, ?7, ?8, ?9
+         status, method, reason, required_json, optional_json, created_at_ms, latency_ms)
+         SELECT session_pk, turn_key, context_generation, turn_seq, ?4, ?5, ?6, ?7, ?8, ?9, ?10
          FROM turn_reservations WHERE session_pk = ?1 AND context_generation = ?2 AND turn_seq = ?3",
         params![
             id,
@@ -92,7 +136,8 @@ fn write(db: &Connection, verdict: &Verdict<'_>) -> Result<(), ApplicationError>
             verdict.reason,
             encode(&verdict.required)?,
             encode(&verdict.optional)?,
-            verdict.event_ms
+            now_ms,
+            latency_ms
         ],
     )
     .map_err(sql_error)?;

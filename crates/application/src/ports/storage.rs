@@ -3,7 +3,7 @@
 use skill_issue_domain::activation::PolicyParams;
 use skill_issue_domain::breaker::BreakerState;
 use skill_issue_domain::governor::{
-    AbstractCacheKey, CacheBatch, InvocationConfig, SkipReason, TouchSet, VerifiedNativeReadWitness,
+    AbstractCacheKey, CacheBatch, InvocationConfig, TouchSet, VerifiedNativeReadWitness,
 };
 use skill_issue_domain::retrieval::LexicalEvidence;
 use skill_issue_domain::safety::{SkillIssueCode, SkillIssueSeverity};
@@ -19,12 +19,15 @@ use crate::ApplicationError;
 mod admission;
 mod lifecycle;
 mod load;
+mod telemetry;
 
 pub use admission::{
     BreakerFence, BreakerFinalizeRequest, ClaimProbeRequest, ClaimedProbe, DebitSessionFence,
     PermitAdmission, PostDebitRequest,
 };
+pub use lifecycle::SkippedTurnCommit;
 pub use load::{LoadStageCommit, LoadStageOutcome};
+pub use telemetry::RuntimeTelemetry;
 
 /// Indexed skill metadata row returned by `StateStorePort`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,27 +374,6 @@ pub struct ScoredTurnCommit {
     pub reset_pending: bool,
 }
 
-/// Conditional atomic commit for a skipped/degraded push turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkippedTurnCommit {
-    /// Target session reference.
-    pub session: SessionRef,
-    /// Prompt event ID.
-    pub prompt_id: String,
-    /// Reserved turn sequence.
-    pub turn_seq: u64,
-    /// Optional single-flight owner token (`Some` when owned, `None` for pre-claim local skips).
-    pub owner_token: Option<String>,
-    /// Authenticated event timestamp in milliseconds.
-    pub event_ts_ms: i64,
-    /// Machine-readable skip/no-output reason.
-    pub reason: SkipReason,
-    /// True when unresolved substantive input invalidates any prior `StableAck` anchor.
-    pub invalidate_anchor: bool,
-    /// Drift has no accepted EMA observation and must be retained for the next score.
-    pub reset_pending: bool,
-}
-
 /// Correlated terminal delivery report committed against live store state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadTerminalCommit {
@@ -502,6 +484,15 @@ pub enum CatalogPublishOutcome {
 
 /// Authoritative conditional durable state store port (object-safe, synchronous).
 pub trait StateStorePort {
+    /// Records an optional redacted observation without affecting operation admission.
+    fn record_runtime_telemetry(
+        &self,
+        _session: Option<&SessionRef>,
+        _observation: RuntimeTelemetry,
+    ) -> Result<(), ApplicationError> {
+        Ok(())
+    }
+
     /// Transactional endpoint-keyed per-POST permit admission and consumption.
     fn admit_and_consume_post_permit(
         &self,

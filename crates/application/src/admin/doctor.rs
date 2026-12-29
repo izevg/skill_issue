@@ -3,11 +3,12 @@
 use skill_issue_domain::breaker::{
     BreakerMode, BreakerParams, BreakerState, CompletionOutcome, TripOrigin, allow_request,
 };
-use skill_issue_domain::governor::{
-    CommittedPermit, GrantRequest, InvocationConfig, OperationScope, SkipReason,
-};
+use skill_issue_domain::governor::{CommittedPermit, GrantRequest, OperationScope, SkipReason};
 
+mod readiness;
 mod wire;
+
+pub use readiness::{DoctorReadinessWarning, DoctorReport, HarnessReadinessRecord};
 
 use wire::classify_probe_wire;
 
@@ -70,29 +71,6 @@ pub enum ProbeStatus {
         /// Human-readable diagnostic.
         detail: String,
     },
-}
-
-/// Structured report emitted by `run_doctor`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DoctorReport {
-    /// Central user config path (`~/.config/skill-issue/config.toml`).
-    pub config_path: String,
-    /// Effective model pin validated at startup.
-    pub model_pin: String,
-    /// Canonical `/v1/systemone` request URL.
-    pub request_url: String,
-    /// Effective invocation governor limits for the active scope.
-    pub effective_invocation: InvocationConfig,
-    /// True when SQLite WAL and FTS5 are healthy.
-    pub store_healthy: bool,
-    /// Total active indexed skills.
-    pub indexed_skills: usize,
-    /// Total validation diagnostics recorded.
-    pub issue_count: usize,
-    /// Synthetic probe status.
-    pub probe_status: ProbeStatus,
-    /// Physical POST count spent by `doctor` (strictly 0 or 1).
-    pub posts_sent: u32,
 }
 
 /// A diagnostic report and any command failure produced by its single probe.
@@ -411,6 +389,7 @@ pub fn run_doctor_diagnostic(
     let (_, endpoint) = validate_startup_config(deps.config)?;
     let cfg = load_scoped_config(deps.config, &req.project_root)?;
     let health = deps.store.health_check()?;
+    let global_root_present = deps.config.global_skill_root_present()?;
     let mut posts_sent = 0;
     let probe = dispatch_doctor_probe(
         deps,
@@ -430,7 +409,7 @@ pub fn run_doctor_diagnostic(
             Some(error),
         ),
     };
-    let report = DoctorReport {
+    let mut report = DoctorReport {
         config_path: cfg.config_path,
         model_pin: endpoint.model_pin().to_string(),
         request_url: endpoint.request_url(),
@@ -440,6 +419,12 @@ pub fn run_doctor_diagnostic(
         issue_count: health.issue_count,
         probe_status,
         posts_sent,
+        global_root_present,
+        harnesses: Vec::new(),
+        divergent_skill_roots: Vec::new(),
+        remediation_hints: Vec::new(),
+        readiness_warnings: Vec::new(),
     };
+    report.set_harness_readiness(Vec::new());
     Ok(DoctorDiagnostic { report, failure })
 }

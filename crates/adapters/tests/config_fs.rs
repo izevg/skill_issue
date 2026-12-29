@@ -4,6 +4,8 @@ use std::{error::Error, fs, path::Path};
 mod application;
 #[path = "config_fs/guards.rs"]
 mod guards;
+#[path = "config_fs/scoped_repair.rs"]
+mod scoped_repair;
 
 use skill_issue_adapters::{config::CentralConfig, library_fs::ContainedLibraryFs};
 use skill_issue_application::{
@@ -253,14 +255,12 @@ fn named_component_depth_is_bounded() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 fn repair_request(lib: &Library) -> TestResult<GuardedReplaceRequest> {
     prepare_repair(lib, |text| {
         text.replace("Format tables", "Format spreadsheet tables")
     })
 }
 
-#[cfg(unix)]
 fn prepare_repair(
     lib: &Library,
     proposed: impl FnOnce(&str) -> String,
@@ -298,7 +298,6 @@ fn prepare_repair(
 }
 
 #[test]
-#[cfg(unix)]
 fn guarded_replacement_keeps_the_original_under_durable_backups() -> TestResult {
     // Arrange
     let lib = library()?;
@@ -325,7 +324,6 @@ fn guarded_replacement_keeps_the_original_under_durable_backups() -> TestResult 
 }
 
 #[test]
-#[cfg(unix)]
 fn guarded_replacement_declines_changed_preimage() -> TestResult {
     // Arrange
     let lib = library()?;

@@ -1,10 +1,12 @@
 //! Strict `SKILL.md` YAML frontmatter parser, validator, and surgical span repair.
 
+mod diagnostic;
 mod yaml;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+pub use diagnostic::{SkillDiagnostic, SkillIssueCode, SkillIssueSeverity};
 pub use yaml::YamlValue;
 
 /// Typed top-level mapping from a YAML parser.
@@ -26,49 +28,6 @@ const DUPLICATE_KEY: ParseError = (SkillIssueCode::DuplicateKey, "duplicate fron
 pub const MAX_DESCRIPTION_CHARS: usize = 600;
 /// Maximum UTF-8 byte prefix indexed for FTS5 body search.
 pub const MAX_INDEXED_BODY_BYTES: usize = 256 * 1024;
-
-/// Severity of a library validation diagnostic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkillIssueSeverity {
-    /// Excludes the skill from recommendations.
-    Error,
-    /// Keeps the skill indexed with a warning.
-    Warning,
-}
-
-/// Canonical diagnostic codes from `skill-library-governance.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkillIssueCode {
-    /// Missing/invalid delimiters, unclosed quote, bad indentation, or type mismatch.
-    InvalidFrontmatter,
-    /// Duplicate key inside frontmatter.
-    DuplicateKey,
-    /// Missing `name` field.
-    MissingName,
-    /// Missing or blank `description`.
-    MissingDescription,
-    /// Description exceeds 600 characters.
-    DescriptionTooLong,
-    /// Invalid `skill_id` syntax.
-    InvalidSkillId,
-    /// Missing `keywords` list.
-    MissingKeywords,
-    /// Body exceeds 256 KiB.
-    OversizedBody,
-    /// Mixed LF/CRLF line endings inside frontmatter (requires manual resolution).
-    MixedLineEndings,
-}
-
-/// Single structured validation diagnostic.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkillDiagnostic {
-    /// Diagnostic code.
-    pub code: SkillIssueCode,
-    /// Error or warning severity.
-    pub severity: SkillIssueSeverity,
-    /// Human-readable English diagnostic message.
-    pub message: String,
-}
 
 /// Parsed frontmatter metadata for a skill document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -243,6 +202,16 @@ fn split_frontmatter(raw: &str) -> Option<FrontmatterSpan<'_>> {
     None
 }
 
+/// Returns the complete frontmatter span including its delimiter lines.
+pub fn frontmatter_text(raw: &str) -> Option<&str> {
+    let span = split_frontmatter(raw)?;
+    let close_len = span
+        .close_and_body
+        .find('\n')
+        .map_or(span.close_and_body.len(), |i| i + 1);
+    Some(&raw[..3 + span.nl.len() + span.fm_text.len() + close_len])
+}
+
 fn yaml_quote(value: &str) -> String {
     let mut escaped = String::new();
     for ch in value.chars() {
@@ -315,7 +284,7 @@ fn validate_fields(
     raw_len: usize,
     diags: &mut Vec<SkillDiagnostic>,
 ) -> (bool, bool) {
-    if !is_valid_skill_id(resolved_id) {
+    if !is_valid_skill_id(fm.id.as_deref().unwrap_or(resolved_id)) {
         push_diag(
             diags,
             SkillIssueCode::InvalidSkillId,
@@ -431,7 +400,12 @@ pub fn parse_and_validate_skill_md(raw: &str, dir_slug: &str) -> SkillValidation
             return error_report(dir_slug, code, "invalid type for skill field", false);
         }
     };
-    let resolved_id = fm.id.as_deref().unwrap_or(dir_slug).to_string();
+    let resolved_id = fm
+        .id
+        .as_deref()
+        .filter(|id| is_valid_skill_id(id))
+        .unwrap_or(dir_slug)
+        .to_owned();
     let mut diagnostics = Vec::new();
     let (needs_repair, desc_present) =
         validate_fields(&fm, &resolved_id, raw.len(), &mut diagnostics);

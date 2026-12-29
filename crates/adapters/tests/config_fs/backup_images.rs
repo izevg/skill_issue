@@ -148,3 +148,8 @@ mismatched_manifest!(rejects_another_backup, "backup_id", "other");
 mismatched_manifest!(rejects_another_root, "scope_root_id", "project");
 mismatched_manifest!(rejects_another_skill, "skill_id", "other");
 mismatched_manifest!(rejects_another_target, "canonical_path", "/other/SKILL.md");
+mismatched_manifest!(
+    rejects_another_relative_target,
+    "target_rel_path",
+    "other/SKILL.md"
+);

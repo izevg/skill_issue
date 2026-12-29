@@ -1,5 +1,5 @@
 use skill_issue_application::library::{ValidateDeps, validate_library};
-use skill_issue_domain::safety::SkillIssueCode;
+use skill_issue_domain::safety::{SkillIssueCode, SkillIssueSeverity};
 
 use crate::fixtures::system_fakes::MemoryFs;
 use crate::fixtures::{global_root, make_raw_skill, make_raw_skill_at};
@@ -42,9 +42,9 @@ fn validate_reports_duplicate_skill_id_shadowing() -> Result<(), String> {
     let summary = validate_library(&deps, &[global_root()]).map_err(|e| e.to_string())?;
 
     assert!(summary.entries.iter().any(|e| {
-        e.diagnostics
-            .iter()
-            .any(|i| i.code == SkillIssueCode::DuplicateKey)
+        e.diagnostics.iter().any(|i| {
+            i.code == SkillIssueCode::DuplicateSkillId && i.severity == SkillIssueSeverity::Error
+        })
     }));
     assert!(fs.events.borrow().is_empty());
     Ok(())

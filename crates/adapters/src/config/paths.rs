@@ -1,7 +1,10 @@
 use std::{
-    env, fs, io,
+    env, io,
     path::{Component, Path, PathBuf},
 };
+
+#[cfg(unix)]
+use std::fs;
 
 use skill_issue_application::ApplicationError;
 

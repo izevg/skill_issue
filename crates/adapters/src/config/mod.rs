@@ -160,6 +160,17 @@ fn project_overrides(
 }
 
 impl ConfigPort for CentralConfig {
+    fn global_skill_root_present(&self) -> Result<bool, ApplicationError> {
+        let Some(home) = env::home_dir() else {
+            return Ok(false);
+        };
+        match fs::metadata(home.join(".agents")) {
+            Ok(metadata) => Ok(metadata.is_dir()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(ApplicationError::IoError(error.to_string())),
+        }
+    }
+
     fn load_global_config(&self) -> Result<GlobalConfig, ApplicationError> {
         self.read().map(|loaded| loaded.global)
     }

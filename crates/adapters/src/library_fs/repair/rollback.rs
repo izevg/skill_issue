@@ -48,6 +48,7 @@ pub(in crate::library_fs) fn rollback(
                 sha256,
             },
         };
+        drop(live.file);
         restore(root, dirs, skill, image, &result, (current, original))?;
     }
     Ok(Some(result))
@@ -64,8 +65,8 @@ fn verified_backup(
     if !folder.try_exists().map_err(backups::io)? {
         return Ok(None);
     }
-    let destination = backups::Destination::open(folder, dirs.1)?;
-    destination.node.file.lock_shared().map_err(backups::io)?;
+    let destination = backups::Destination::open(dirs.0, folder, dirs.1)?;
+    let _lock = destination.node.write_lock(true)?;
     let Some(selected) = select(&destination, skill, path, sha256, backup_id)? else {
         return Ok(None);
     };
@@ -120,6 +121,10 @@ fn same_target(
         && manifest.scope_root_id == skill.scope_root_id
         && manifest.skill_id == skill.skill_id
         && manifest.canonical_path == path
+        && manifest
+            .target_rel_path
+            .as_ref()
+            .is_none_or(|relative| relative == &skill.target_rel_path)
 }
 
 fn original(

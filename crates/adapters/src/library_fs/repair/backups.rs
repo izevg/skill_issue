@@ -20,6 +20,8 @@ pub(super) struct Manifest {
     pub(super) scope_root_id: String,
     pub(super) skill_id: String,
     pub(super) canonical_path: PathBuf,
+    #[serde(default)]
+    pub(super) target_rel_path: Option<String>,
     pub(super) pre_image_sha256: String,
     pub(super) post_image_sha256: String,
     pub(super) created_at_ms: u64,
@@ -78,13 +80,15 @@ fn cache_node(path: &Path) -> Result<Option<Node>, ApplicationError> {
 pub(super) struct Destination {
     pub(super) node: Node,
     folder: PathBuf,
+    root: PathBuf,
 }
 
 impl Destination {
-    fn prepare(folder: PathBuf, cache: &Path) -> Result<Self, ApplicationError> {
+    fn prepare(root: &Path, folder: PathBuf, cache: &Path) -> Result<Self, ApplicationError> {
         ensure_disjoint_from_cache(&folder, cache, "backup_destination")?;
-        fs::create_dir_all(&folder).map_err(io)?;
-        Self::open(folder, cache)
+        prepare_root(root)?;
+        backup_directory(root, &folder, true)?;
+        Self::open(root, folder, cache)
     }
 
     pub(super) fn manifest(&self, backup_id: &str) -> Result<Manifest, ApplicationError> {
@@ -95,14 +99,22 @@ impl Destination {
         serde_json::from_slice(&bytes).map_err(io)
     }
 
-    pub(super) fn open(folder: PathBuf, cache: &Path) -> Result<Self, ApplicationError> {
-        let node = Node::anchor(&folder)?;
+    pub(super) fn open(
+        root: &Path,
+        folder: PathBuf,
+        cache: &Path,
+    ) -> Result<Self, ApplicationError> {
+        let node = backup_directory(root, &folder, false)?;
         ensure_disjoint_from_cache(&node.path, cache, "backup_destination")?;
         if let Some(disposable) = cache_node(cache)? {
             check_ancestry(&node, &disposable)?;
             check_ancestry(&disposable, &node)?;
         }
-        Ok(Self { node, folder })
+        Ok(Self {
+            node,
+            folder,
+            root: root.to_owned(),
+        })
     }
 
     fn identity_suffix(&self) -> String {
@@ -110,7 +122,7 @@ impl Destination {
     }
 
     pub(super) fn revalidate(&self, cache: &Path) -> Result<(), ApplicationError> {
-        let current = Self::open(self.folder.clone(), cache)?;
+        let current = Self::open(&self.root, self.folder.clone(), cache)?;
         if current.node.id != self.node.id || current.node.path != self.node.path {
             return Err(changed_directory());
         }
@@ -118,14 +130,14 @@ impl Destination {
     }
 
     fn sync(&self, root: &Path) -> Result<(), ApplicationError> {
-        self.node.file.sync_all().map_err(io)?;
+        sync_directory(&self.node)?;
         let root = Node::anchor(root)?;
         if !self.node.path.starts_with(&root.path) {
             return Err(changed_directory());
         }
         for parent in self.node.path.ancestors().skip(1) {
             let directory = Node::anchor(parent)?;
-            directory.file.sync_all().map_err(io)?;
+            sync_directory(&directory)?;
             if directory.id == root.id {
                 return Ok(());
             }
@@ -140,6 +152,75 @@ impl Destination {
         }
     }
 }
+
+fn backup_directory(root: &Path, folder: &Path, create: bool) -> Result<Node, ApplicationError> {
+    let relative = folder.strip_prefix(root).map_err(io)?;
+    let mut parent = Node::anchor(root)?;
+    for part in relative.components() {
+        let std::path::Component::Normal(part) = part else {
+            return Err(changed_directory());
+        };
+        let name = part.to_str().ok_or_else(changed_directory)?;
+        if create {
+            create_directory(&parent, name)?;
+        }
+        parent = directory_child(&parent, name)?;
+    }
+    Ok(parent)
+}
+
+fn prepare_root(root: &Path) -> Result<(), ApplicationError> {
+    let mut parts = Vec::new();
+    let mut prefix = root;
+    loop {
+        match fs::symlink_metadata(prefix) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (parent, name) = split_missing_directory(prefix)?;
+                parts.push(name);
+                prefix = parent;
+            }
+            Err(error) => return Err(io(error)),
+        }
+    }
+    let mut parent = Node::anchor(prefix)?;
+    for name in parts.into_iter().rev() {
+        create_directory(&parent, name)?;
+        parent = directory_child(&parent, name)?;
+    }
+    Ok(())
+}
+
+fn split_missing_directory(path: &Path) -> Result<(&Path, &str), ApplicationError> {
+    path.parent()
+        .zip(path.file_name().and_then(|name| name.to_str()))
+        .ok_or_else(changed_directory)
+}
+
+fn directory_child(parent: &Node, name: &str) -> Result<Node, ApplicationError> {
+    match walk::lookup(parent, name)? {
+        walk::Entry::Node(child) if child.is_dir && child.id.dev == parent.id.dev => Ok(child),
+        _ => Err(changed_directory()),
+    }
+}
+
+#[cfg(unix)]
+fn create_directory(parent: &Node, name: &str) -> Result<(), ApplicationError> {
+    use rustix::fs::{Mode, mkdirat};
+    match mkdirat(&parent.file, name, Mode::RWXU) {
+        Ok(()) => sync_directory(parent),
+        Err(rustix::io::Errno::EXIST) => Ok(()),
+        Err(error) => Err(io(error)),
+    }
+}
+
+#[cfg(unix)]
+fn sync_directory(dir: &Node) -> Result<(), ApplicationError> {
+    dir.file.sync_all().map_err(io)
+}
+
+#[cfg(windows)]
+use walk::{create_directory, publish, sync_directory};
 
 fn changed_directory() -> ApplicationError {
     ApplicationError::PreImageMismatch("Durable backup directory identity changed".into())
@@ -178,11 +259,6 @@ fn publish(dir: &Node, name: &str, bytes: &[u8]) -> Result<(), ApplicationError>
     }
 }
 
-#[cfg(not(unix))]
-fn publish(_: &Node, _: &str, _: &[u8]) -> Result<(), ApplicationError> {
-    Err(io("Directory-relative backup publication unavailable"))
-}
-
 pub(super) fn create(
     root: &Path,
     cache_dir: &Path,
@@ -191,8 +267,8 @@ pub(super) fn create(
     now: u64,
 ) -> Result<String, ApplicationError> {
     let folder = folder(root, &req.backup_dir_label, &req.target)?;
-    let verified = Destination::prepare(folder, cache_dir)?;
-    verified.node.file.lock().map_err(io)?;
+    let verified = Destination::prepare(root, folder, cache_dir)?;
+    let _lock = verified.node.write_lock(false)?;
     let nonce = RandomState::new().hash_one(now);
     let backup_id = format!(
         "{now}-{}-{nonce:x}{}",
@@ -209,6 +285,7 @@ pub(super) fn create(
         scope_root_id: req.target.scope_root_id.clone(),
         skill_id: req.target.skill_id.clone(),
         canonical_path: path.to_owned(),
+        target_rel_path: Some(req.target.target_rel_path.clone()),
         pre_image_sha256: req.pre_image_sha256.clone(),
         post_image_sha256: req.post_image_sha256.clone(),
         created_at_ms: now,
@@ -230,16 +307,16 @@ pub(super) fn verify(
     path: &Path,
     req: &GuardedReplaceRequest,
     post_hash: &str,
-) -> Result<Destination, ApplicationError> {
+) -> Result<(Destination, fs::File), ApplicationError> {
     verify_plan(req)?;
     let folder = folder(root, "repair", &req.target)?;
-    let verified = Destination::open(folder, cache_dir)?;
-    verified.node.file.lock_shared().map_err(io)?;
+    let verified = Destination::open(root, folder, cache_dir)?;
+    let lock = verified.node.write_lock(true)?;
     let manifest = verified.manifest(&req.backup_id)?;
     let original = verified.read(&format!("{}.bak", req.backup_id), SKILL_LIMIT)?;
     verify_image(path, req, post_hash, &manifest, &original)?;
     verified.revalidate(cache_dir)?;
-    Ok(verified)
+    Ok((verified, lock))
 }
 
 fn verify_plan(req: &GuardedReplaceRequest) -> Result<(), ApplicationError> {
@@ -269,7 +346,11 @@ fn verify_image(
         &req.target.scope_root_id,
         &req.target.skill_id,
         path,
-    ) && manifest.post_image_sha256 == post_hash
+    ) && manifest
+        .target_rel_path
+        .as_ref()
+        .is_none_or(|relative| relative == &req.target.target_rel_path)
+        && manifest.post_image_sha256 == post_hash
         && sha256_hex(original) == manifest.pre_image_sha256
         && matches!(pre, FileImage::Present { sha256, .. } if *sha256 == manifest.pre_image_sha256);
     if !valid {

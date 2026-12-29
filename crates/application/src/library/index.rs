@@ -100,8 +100,8 @@ fn dup_issue(loser: &IndexedSkillRecord, winner: &IndexedSkillRecord) -> SkillIs
         scope_root_id: loser.key.scope_root_id.clone(),
         path: loser.rel_path.clone(),
         skill_id: Some(loser.key.skill_id.clone()),
-        severity: SkillIssueSeverity::Warning,
-        code: SkillIssueCode::DuplicateKey,
+        severity: SkillIssueSeverity::Error,
+        code: SkillIssueCode::DuplicateSkillId,
         message: duplicate_message(&loser.key.skill_id, &winner.rel_path),
         pre_image_sha256: loser.digest.clone(),
     }

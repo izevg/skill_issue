@@ -13,7 +13,7 @@ pub fn prune_backups(root: &Path, cache: &Path) -> Result<usize, ApplicationErro
     };
     let mut removed = 0;
     for scope in walk::list(&repair)? {
-        removed += prune_scope(&directory(&repair, &scope)?, cache)?;
+        removed += prune_scope(&directory(&repair, &scope)?, root, cache)?;
     }
     Ok(removed)
 }
@@ -39,11 +39,16 @@ fn directory(parent: &Node, name: &str) -> Result<Node, ApplicationError> {
     }
 }
 
-fn prune_scope(scope: &Node, cache: &Path) -> Result<usize, ApplicationError> {
+fn prune_scope(scope: &Node, root: &Path, cache: &Path) -> Result<usize, ApplicationError> {
     let mut removed = 0;
     for name in walk::list(scope)? {
         let node = directory(scope, &name)?;
-        let destination = backups::Destination::open(node.path.clone(), cache)?;
+        let canonical_root = Node::anchor(root)?;
+        let relative = node
+            .path
+            .strip_prefix(&canonical_root.path)
+            .map_err(backups::io)?;
+        let destination = backups::Destination::open(root, root.join(relative), cache)?;
         if destination.node.id != node.id {
             return Err(ApplicationError::PreImageMismatch(
                 "Backup directory changed".into(),
@@ -58,7 +63,7 @@ fn prune_skill(
     destination: &backups::Destination,
     cache: &Path,
 ) -> Result<usize, ApplicationError> {
-    destination.node.file.lock().map_err(backups::io)?;
+    let _lock = destination.node.write_lock(false)?;
     let mut revisions = walk::list(&destination.node)?
         .into_iter()
         .filter_map(|name| name.strip_suffix(".meta.json").map(str::to_owned))
@@ -92,7 +97,5 @@ fn remove_pair(parent: &Node, id: &str) -> Result<(), ApplicationError> {
     parent.file.sync_all().map_err(backups::io)
 }
 
-#[cfg(not(unix))]
-fn remove_pair(_: &Node, _: &str) -> Result<(), ApplicationError> {
-    Err(backups::io("Directory-relative backup pruning unavailable"))
-}
+#[cfg(windows)]
+use walk::remove_pair;

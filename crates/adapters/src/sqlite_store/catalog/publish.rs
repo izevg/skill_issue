@@ -13,7 +13,7 @@ use skill_issue_domain::{
 };
 
 use super::text::SearchText;
-use super::{IssueValue, ResourceRow, revision};
+use super::{ResourceRow, revision};
 use crate::sqlite_store::{encode, feed, session, sql_error};
 
 fn persist_updated_sessions(
@@ -190,14 +190,13 @@ fn insert_issues(
                 SkillIssueSeverity::Error => "error",
                 SkillIssueSeverity::Warning => "warning",
             };
-            let code = encode(&IssueValue(issue.code))?;
             insert
                 .execute(params![
                     root,
                     issue.path,
                     issue.skill_id,
                     severity,
-                    code.trim_matches('"'),
+                    issue.code.wire_code(),
                     issue.message,
                     issue.pre_image_sha256,
                     now

@@ -48,7 +48,7 @@ fn project_override_retains_the_global_fallback_for_other_projects() -> Result<(
 
 #[test]
 fn index_and_validate_report_the_same_final_same_root_winner() -> Result<(), String> {
-    use skill_issue_domain::safety::SkillIssueCode;
+    use skill_issue_domain::safety::{SkillIssueCode, SkillIssueSeverity};
 
     let store = MemoryStore::publisher();
     let fs = MemoryFs::default();
@@ -73,14 +73,20 @@ fn index_and_validate_report_the_same_final_same_root_winner() -> Result<(), Str
         .issues_by_root
         .iter()
         .flat_map(|(_, issues)| issues)
-        .filter(|issue| issue.code == SkillIssueCode::DuplicateKey)
+        .filter(|issue| {
+            issue.code == SkillIssueCode::DuplicateSkillId
+                && issue.severity == SkillIssueSeverity::Error
+        })
         .map(|issue| issue.message.clone())
         .collect();
     let reported: Vec<_> = validation
         .entries
         .iter()
         .flat_map(|entry| &entry.diagnostics)
-        .filter(|issue| issue.code == SkillIssueCode::DuplicateKey)
+        .filter(|issue| {
+            issue.code == SkillIssueCode::DuplicateSkillId
+                && issue.severity == SkillIssueSeverity::Error
+        })
         .map(|issue| issue.message.clone())
         .collect();
     assert_eq!(
@@ -142,8 +148,10 @@ fn index_resolves_duplicate_skill_ids_deterministically_with_diagnostic() -> Res
     assert!(summary.issue_count >= 1);
     let calls = store.publish_calls.borrow();
     let has_dup = calls[0].issues_by_root.iter().any(|(_, list)| {
-        list.iter()
-            .any(|i| i.code == skill_issue_domain::safety::SkillIssueCode::DuplicateKey)
+        list.iter().any(|i| {
+            i.code == skill_issue_domain::safety::SkillIssueCode::DuplicateSkillId
+                && i.severity == skill_issue_domain::safety::SkillIssueSeverity::Error
+        })
     });
     assert!(has_dup);
     let winner = &calls[0].records;

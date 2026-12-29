@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use skill_issue_adapters::sqlite_store::SqliteStore;
+use skill_issue_adapters::sqlite_store::{SqliteStore, session_primary_key};
 use skill_issue_application::ports::{
-    IndexedSkillRecord, LoadStageCommit, LoadStageOutcome, LoadTerminalCommit, NativeReadCommit,
-    ResourceEntry, ScopedSkillRoot, StateStorePort,
+    IndexedSkillRecord, LifecycleTransition, LoadStageCommit, LoadStageOutcome, LoadTerminalCommit,
+    NativeReadCommit, ResourceEntry, ScopedSkillRoot, SessionEventMeta, StateStorePort,
 };
 use skill_issue_domain::{
     governor::read_guard::{
@@ -67,11 +67,90 @@ fn load_delivery_requires_a_correlated_terminal_report_committed_to_disk() -> Te
     let snap = store
         .load_session_snapshot(&target, 8)?
         .ok_or("Missing session snapshot")?;
+    let ui = store.read_ui_snapshot()?;
+    let projected = &ui.session_summaries[&session_primary_key(&target.key)];
     // Assert
     assert_eq!(initial, LoadStageOutcome::Staged);
     assert_eq!(result, TransitionOutcome::Applied);
     assert_eq!(snap.bindings[0].status, BindingStatus::Delivered);
     assert_eq!(snap.bindings[0].delivered_via, Some(DeliveryChannel::Mcp));
+    assert_eq!(projected.delivered_count, 1);
+    assert_eq!(projected.last_event_at_ms, Some(7));
+    Ok(())
+}
+
+#[test]
+fn snapshot_delivery_summaries_follow_parent_and_child_independently() -> TestResult {
+    // Arrange
+    let (dir, store, clock) = database()?;
+    clock.set(1);
+    let (root, parent, row) = indexed_session(&store, dir.path())?;
+    let child = SessionRef::try_child(parent.key.harness.clone(), parent.scope.clone(), "child")?;
+    let parent_pk = session_primary_key(&parent.key);
+    let child_pk = session_primary_key(&child.key);
+    let fork = LifecycleTransition::Fork {
+        parent: parent.clone(),
+        child: child.clone(),
+        event_ts_ms: 2,
+    };
+    let load = stage(root, child.clone(), &row);
+    let partial = LoadTerminalCommit {
+        session: child.clone(),
+        key: row.key.clone(),
+        invocation_id: 42,
+        channel: DeliveryChannel::Mcp,
+        payload: TerminalPayload::Partial {
+            reason: "section requested".into(),
+        },
+        native_witness: None,
+        event_ts_ms: 6,
+    };
+    let compact = LifecycleTransition::Compact {
+        meta: SessionEventMeta {
+            session: child,
+            source_id: "compact".into(),
+            event_ts_ms: 7,
+        },
+        expected_gen: 1,
+    };
+
+    // Act
+    clock.set(2);
+    store.apply_lifecycle(&fork)?;
+    clock.set(5);
+    store.stage_load_request(&load)?;
+    let pending = store.read_ui_snapshot()?;
+    clock.set(6);
+    store.apply_load_terminal_report(&partial)?;
+    let terminal = store.read_ui_snapshot()?;
+    clock.set(7);
+    store.apply_lifecycle(&compact)?;
+    let compacted = store.read_ui_snapshot()?;
+    let parent = &compacted.session_summaries[&parent_pk];
+    let child = &compacted.session_summaries[&child_pk];
+    let loading = &pending.session_summaries[&child_pk];
+
+    // Assert
+    assert_eq!(parent.active_phase, "idle");
+    assert_eq!(parent.deactivated_count, 0);
+    assert_eq!(parent.last_event_at_ms, Some(1));
+    assert_eq!(child.parent_session_pk.as_deref(), Some(parent_pk.as_str()));
+    assert_eq!(loading.active_phase, "loading");
+    assert_eq!(loading.load_requested_count, 1);
+    assert_eq!(loading.last_event_at_ms, Some(5));
+    assert_eq!(terminal.session_summaries[&child_pk].unknown_count, 1);
+    assert_eq!(child.active_phase, "idle");
+    assert_eq!(child.deactivated_count, 1);
+    assert_eq!(child.updated_at_ms, 7);
+    assert_eq!(child.last_event_at_ms, Some(7));
+    assert_eq!(
+        (
+            child.recommended_count,
+            child.delivered_count,
+            child.unknown_count
+        ),
+        (0, 0, 0)
+    );
     Ok(())
 }
 
