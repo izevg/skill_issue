@@ -10,7 +10,9 @@ use super::super::model::{
 use super::super::scoring_types::{
     CommittedTurnDecision, FocusSnapshot, ScoredTurn, ScoredTurnOutcome, SkippedTurn,
 };
-use super::super::suppression::should_suppress_reentry;
+use super::super::suppression::{
+    mark_recommended, record_non_emitted_reasons, should_suppress_reentry,
+};
 use super::registry::SessionRegistry;
 use crate::activation::{Candidate, MAX_BPS, Tier, evaluate_push};
 use crate::governor::touch_set::{
@@ -132,35 +134,38 @@ fn commit_decision_bindings(
         .iter()
         .map(|item| (item.key.slot_id(), item.key.clone()))
         .collect();
+    let mut emitted = BTreeSet::new();
     let mut collect_tier = |items: &[Candidate], tier: Tier| {
         items
             .iter()
             .filter_map(|cand| {
-                let key = key_by_slot.get(&(cand.scope_root_id.clone(), cand.skill_id.clone()))?;
+                let slot = (cand.scope_root_id.clone(), cand.skill_id.clone());
+                let key = key_by_slot.get(&slot)?;
                 mark_recommended(session, key, turn_seq, tier);
+                emitted.insert(slot);
                 Some(key.clone())
             })
             .collect::<Vec<_>>()
     };
-    let decision = CommittedTurnDecision {
-        required: collect_tier(&act.required, Tier::Required),
-        optional: collect_tier(&act.optional, Tier::Optional),
-        frame: act.frame,
-        reason: act.reason,
-    };
-    (decision, suppressed)
-}
-
-fn mark_recommended(session: &mut SessionState, key: &SkillKey, turn_seq: u64, tier: Tier) {
-    if let Some(entry) = session.bindings.get_mut(&key.slot_id()) {
-        entry.status = BindingStatus::Recommended;
-        entry.reentry_armed = false;
-        entry.rec_count = entry.rec_count.saturating_add(1);
-        entry.last_recommended_turn = Some(turn_seq);
-        if let Some(score) = entry.score.as_mut() {
-            score.tier = tier;
-        }
-    }
+    let required = collect_tier(&act.required, Tier::Required);
+    let optional = collect_tier(&act.optional, Tier::Optional);
+    record_non_emitted_reasons(
+        session,
+        turn_seq,
+        turn,
+        &emitted,
+        &act.required,
+        &act.optional,
+    );
+    (
+        CommittedTurnDecision {
+            required,
+            optional,
+            frame: act.frame,
+            reason: act.reason,
+        },
+        suppressed,
+    )
 }
 
 fn consume_turn_focus(session: &mut SessionState, turn: ScoredTurn<'_>) {

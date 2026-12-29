@@ -40,7 +40,7 @@ impl DeliveryReplay {
         state: &Value,
     ) -> Result<(), Failure> {
         match field(event, "type")? {
-            "post_compaction" | "session_resume" => {
+            "post_compaction" => {
                 let skills = state
                     .as_object()
                     .into_iter()

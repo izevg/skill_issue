@@ -73,7 +73,8 @@ fn unavailable_report(failure: &Failure) -> Value {
         "config_path":null,"model_pin":null,"store_healthy":null,
         "indexed_skills":null,"issue_count":null,"effective_invocation":null,
         "global_root_present":null,"harnesses":[],"divergent_skill_roots":[],
-        "remediation_hints":[],"readiness_warnings":[],"circuit_breaker":null,
+        "remediation_hints":[],"readiness_warnings":[],"duplicate_skill_ids":[],
+        "circuit_breaker":null,
         "posts_sent":0,"probe":{"status":"not_run","reason":probe_reason(failure)},
     })
 }
@@ -126,6 +127,17 @@ fn report_json(result: DoctorReport, breaker: &str) -> Value {
         .map(|warning| match warning {
             DoctorReadinessWarning::MissingGlobalRoot => "MISSING_GLOBAL_ROOT",
             DoctorReadinessWarning::DivergentSkillRoot => "DIVERGENT_SKILL_ROOT",
+            DoctorReadinessWarning::DuplicateSkillId => "DUPLICATE_SKILL_ID",
+        })
+        .collect();
+    let duplicates: Vec<_> = result
+        .duplicate_skill_ids
+        .iter()
+        .map(|dup| {
+            json!({
+                "code":dup.code,"scope_root_id":dup.scope_root_id,
+                "skill_id":dup.skill_id,"paths":dup.paths,
+            })
         })
         .collect();
     json!({
@@ -137,7 +149,7 @@ fn report_json(result: DoctorReport, breaker: &str) -> Value {
         "probe":probe_json(result.probe_status),"circuit_breaker":breaker,
         "global_root_present":result.global_root_present,"harnesses":harnesses,
         "divergent_skill_roots":result.divergent_skill_roots,"remediation_hints":result.remediation_hints,
-        "readiness_warnings":warnings,
+        "readiness_warnings":warnings,"duplicate_skill_ids":duplicates,
     })
 }
 

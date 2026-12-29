@@ -1,8 +1,14 @@
 use std::{
-    io::ErrorKind,
+    io::{ErrorKind, Read, Write},
     net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -186,5 +192,191 @@ fn replay_jsonl_finishes_with_one_error_and_no_summary_after_a_passed_case() -> 
     assert_eq!(case["passed"], true);
     assert_eq!(failure["schema_version"], "1");
     assert_eq!(failure["error"]["code"], "INVALID_ARGS");
+    Ok(())
+}
+
+struct CountingServer {
+    url: String,
+    hits: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CountingServer {
+    fn start_http_500() -> TestResult<Self> {
+        let listener = listener()?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let count = Arc::clone(&hits);
+        let done = Arc::clone(&stop);
+        let handle = thread::spawn(move || serve_500(listener, count, done));
+        Ok(Self {
+            url,
+            hits,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn finish(mut self) -> usize {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            return usize::MAX;
+        }
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+fn serve_500(listener: TcpListener, hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let mut buf = [0_u8; 4096];
+                if stream.set_nonblocking(false).is_ok()
+                    && stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .is_ok()
+                    && stream.read(&mut buf).is_ok()
+                {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let reply = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    if stream.write_all(reply).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn r14a_case() -> TestResult<&'static str> {
+    REPLAY_CASES
+        .lines()
+        .find(|line| line.contains("\"scenario_id\":\"R14a\""))
+        .ok_or_else(|| "Missing R14a replay case".into())
+}
+
+fn run_online_r14a(
+    sandbox: &Sandbox,
+    url: &str,
+    mode: &str,
+) -> TestResult<(std::process::Output, Vec<Value>)> {
+    let fixtures = sandbox.write("r14a.jsonl", format!("{}\n", r14a_case()?))?;
+    let mut command = sandbox.command();
+    command
+        .env("SYSTEMONE_MODEL_URL", url)
+        .args(["eval", "--cases"])
+        .arg(fixtures)
+        .args(["--mode", mode, "--jsonl"]);
+    let output = command.output()?;
+    let lines = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((output, lines))
+}
+
+#[test]
+fn online_eval_historical_r14a_sends_real_posts_and_isolates_arm_breakers() -> TestResult {
+    // Arrange
+    let baseline_sandbox = Sandbox::new()?;
+    let hybrid_sandbox = Sandbox::new()?;
+    let baseline_server = CountingServer::start_http_500()?;
+    let hybrid_server = CountingServer::start_http_500()?;
+
+    // Act
+    let (base_out, base_lines) =
+        run_online_r14a(&baseline_sandbox, &baseline_server.url, "baseline_push")?;
+    let base_hits = baseline_server.finish();
+    let (hyb_out, hyb_lines) = run_online_r14a(&hybrid_sandbox, &hybrid_server.url, "hybrid")?;
+    let hyb_hits = hybrid_server.finish();
+    let base_case = base_lines.first().ok_or("Missing baseline_push case")?;
+    let hyb_case = hyb_lines.first().ok_or("Missing hybrid case")?;
+    let reported_hybrid: u64 = ["E1", "E2", "E3", "E5"]
+        .iter()
+        .flat_map(|arm| {
+            [
+                hyb_case["events"][0][arm]["scorer_calls_delta"].as_u64(),
+                hyb_case["events"][1][arm]["scorer_calls_delta"].as_u64(),
+            ]
+        })
+        .flatten()
+        .sum();
+
+    // Assert
+    assert_eq!(base_out.status.code(), Some(0));
+    assert_eq!(base_hits, 2);
+    assert_eq!(base_case["events"][0]["E1"]["scorer_calls_delta"], 1);
+    assert_eq!(base_case["events"][1]["E1"]["scorer_calls_delta"], 1);
+    assert_eq!(
+        base_case["events"][1]["E1"]["call_sequence"],
+        json!(["noul_500"])
+    );
+    assert_eq!(base_case["events"][0]["E1"]["breaker_open"], false);
+    assert_eq!(
+        base_case["events"][1]["E1"]["degraded_reason"],
+        "bad_response"
+    );
+    assert_eq!(hyb_out.status.code(), Some(0));
+    assert_eq!(hyb_hits, 7);
+    assert_eq!(reported_hybrid, 7);
+    assert_eq!(hyb_case["events"][0]["E1"]["breaker_open"], false);
+    assert_eq!(hyb_case["events"][1]["E1"]["scorer_calls_delta"], 1);
+    assert_eq!(
+        hyb_case["events"][1]["E1"]["call_sequence"],
+        json!(["noul_500"])
+    );
+    assert_eq!(hyb_case["events"][0]["E5"]["degraded_reason"], "http_5xx");
+    assert_eq!(hyb_case["events"][0]["E5"]["breaker_open"], true);
+    assert_eq!(hyb_case["events"][0]["E5"]["scorer_calls_delta"], 1);
+    assert_eq!(
+        hyb_case["events"][1]["E5"]["degraded_reason"],
+        "breaker_open"
+    );
+    assert_eq!(hyb_case["events"][1]["E5"]["scorer_calls_delta"], 0);
+    Ok(())
+}
+
+#[test]
+fn online_eval_rejects_tight_budget_and_offline_only_cases_before_sending() -> TestResult {
+    // Arrange
+    let budget_sandbox = Sandbox::new()?;
+    budget_sandbox.write(
+        "config/skill-issue/config.toml",
+        "[scorer.invocation]\nmax_posts_per_session=3\n",
+    )?;
+    let offline_sandbox = Sandbox::new()?;
+    let r12 = REPLAY_CASES
+        .lines()
+        .find(|line| line.contains("\"scenario_id\":\"R12\""))
+        .ok_or("Missing R12 replay case")?;
+    let r12_path = offline_sandbox.write("r12.jsonl", format!("{r12}\n"))?;
+    let server = CountingServer::start_http_500()?;
+
+    // Act
+    let (budget_out, budget_lines) = run_online_r14a(&budget_sandbox, &server.url, "hybrid")?;
+    let offline_out = offline_sandbox
+        .command()
+        .env("SYSTEMONE_MODEL_URL", &server.url)
+        .args(["eval", "--cases"])
+        .arg(r12_path)
+        .args(["--mode", "hybrid"])
+        .output()?;
+    let hits = server.finish();
+    let budget_err = budget_lines.first().ok_or("Missing budget error JSON")?;
+
+    // Assert
+    assert_eq!(hits, 0);
+    assert_eq!(budget_out.status.code(), Some(7));
+    assert_eq!(budget_err["error"]["code"], "SCORER_UNAVAILABLE");
+    assert_eq!(offline_out.status.code(), Some(2));
+    assert!(String::from_utf8(offline_out.stderr)?.contains("INVALID_ARGS"));
     Ok(())
 }

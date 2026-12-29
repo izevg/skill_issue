@@ -31,6 +31,36 @@ pub(super) fn run(args: Eval, carrier: Carrier) -> Result<(), Failure> {
     finish(mode, args.offline, &cases)
 }
 
+fn verify_row<'a>(row: &'a Value, ids: &mut BTreeSet<&'a str>) -> Result<(), Failure> {
+    if !ids.insert(field(row, "scenario_id")?) {
+        return Err(Failure::usage("Duplicate replay scenario identifier"));
+    }
+    validation::verify(row)
+}
+
+fn verify_rows(rows: &[Value]) -> Result<(), Failure> {
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        verify_row(row, &mut ids)?;
+    }
+    Ok(())
+}
+
+fn prepare_budget(
+    rows: &[Value],
+    local: &Local,
+    mode: ReplayMode,
+    offline: bool,
+) -> Result<Option<std::sync::Arc<engine::OnlineBudget>>, Failure> {
+    if offline {
+        return Ok(None);
+    }
+    verify_rows(rows)?;
+    Ok(Some(std::sync::Arc::new(engine::OnlineBudget::preflight(
+        local, rows, mode,
+    )?)))
+}
+
 fn replay_cases(
     rows: &[Value],
     local: &Local,
@@ -38,15 +68,14 @@ fn replay_cases(
     offline: bool,
     carrier: Carrier,
 ) -> Result<Vec<Value>, Failure> {
+    let budget = prepare_budget(rows, local, mode, offline)?;
     let mut ids = BTreeSet::new();
-    let mut cases = Vec::new();
+    let mut cases = Vec::with_capacity(rows.len());
     for row in rows {
-        let case_id = field(row, "scenario_id")?;
-        if !ids.insert(case_id) {
-            return Err(Failure::usage("Duplicate replay scenario identifier"));
+        if offline {
+            verify_row(row, &mut ids)?;
         }
-        validation::verify(row)?;
-        let result = engine::replay(row, local, mode, offline)?;
+        let result = engine::replay(row, local, mode, budget.clone())?;
         let case = assertions::report(row, mode, &result)?;
         if carrier == Carrier::EvalJsonl {
             write_json(io::stdout().lock(), &case)?;

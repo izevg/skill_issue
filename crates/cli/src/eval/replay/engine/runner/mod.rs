@@ -165,7 +165,7 @@ impl Engine<'_> {
 
     fn prompt(&mut self, event: &Value, mode: ReplayMode) -> Result<Value, Failure> {
         let turn = field(event, "turn_id")?;
-        self.stub.begin(turn);
+        self.begin_turn(turn);
         if matches!(mode, ReplayMode::BaselineSearch) {
             return self.lookup(event);
         }
@@ -187,7 +187,7 @@ impl Engine<'_> {
                 reset_covered: false,
             },
         );
-        let trace = self.stub.trace();
+        let trace = self.take_trace();
         let mut result = outcome(actual);
         trace.report(&mut result);
         result["noul_replay_scores"] = json!(

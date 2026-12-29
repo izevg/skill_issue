@@ -14,8 +14,8 @@ async function multiRoot(cleanup, page) {
   const second = join(fixture.home, 'second');
   await mkdir(second);
   await fixture.run(['index', 'refresh']);
-  const firstSession = seedSession(fixture, { host: 'first-session' });
-  const secondSession = seedSession(fixture, { cwd: second, host: 'second-session' });
+  const firstSession = await seedSession(fixture, { host: 'first-session' });
+  const secondSession = await seedSession(fixture, { cwd: second, host: 'second-session' });
   let html;
   const host = editorHost({
     folders: [fixture.project, second], binary: binary(), env: fixture.env, cleanup,
@@ -84,7 +84,7 @@ test.each(['override', 'xdg'])('Orca attaches to the real UI with %s cache disco
   const cleanup = cleanupStack();
   const fixture = await sandbox(cleanup, { cache });
   await fixture.run(['index', 'refresh']);
-  const session = seedSession(fixture, {});
+  const session = await seedSession(fixture, {});
   const starting = start(fixture, cleanup, ['ui'], 3);
   await starting.output;
   vi.stubEnv('SKILL_ISSUE_CACHE_DIR', fixture.env.SKILL_ISSUE_CACHE_DIR);

@@ -11,6 +11,33 @@ pub use repair::{
 };
 pub use validate::{ValidateDeps, ValidateSummary, validate_library};
 
+use std::collections::BTreeSet;
+
+use skill_issue_domain::safety::{
+    SkillValidationReport, WalkOutcome, find_missing_resource_refs, parse_and_validate_skill_md,
+    walk_observations,
+};
+
+use crate::ports::RawSkillFile;
+
+pub(crate) fn validate_raw_skill(raw: &RawSkillFile) -> Option<SkillValidationReport> {
+    let walk = walk_observations(
+        raw.root_obj_id,
+        &raw.root_name,
+        &raw.rel_path,
+        &raw.observations,
+    );
+    if !matches!(walk, WalkOutcome::Ok { .. }) {
+        return None;
+    }
+    let mut report = parse_and_validate_skill_md(&raw.content, &raw.dir_slug);
+    let existing: BTreeSet<&str> = raw.resources.iter().map(|r| r.rel_path.as_str()).collect();
+    report
+        .diagnostics
+        .extend(find_missing_resource_refs(&raw.content, &existing));
+    Some(report)
+}
+
 fn duplicate_indices<'a>(
     entries: impl Iterator<Item = (usize, &'a str, &'a str, &'a str)>,
 ) -> Vec<(usize, usize)> {

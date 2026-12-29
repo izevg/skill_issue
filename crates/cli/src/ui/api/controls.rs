@@ -87,14 +87,16 @@ struct Rollback {
     confirm_maintenance: bool,
 }
 
+fn plan_repair(runtime: &Runtime, request: &Request) -> Result<Response, Failure> {
+    let input: RepairPlan = request.json()?;
+    let fresh = runtime.refresh()?;
+    let plan = repair(&fresh, plan_args(input.scope_root_id, input.skill_id))?;
+    Ok(Response::json(200, plan))
+}
+
 pub(super) fn submit(server: &Server, request: &Request) -> Result<Response, Failure> {
     if request.path == "/api/v1/library/repair/plan" {
-        let input: RepairPlan = request.json()?;
-        let plan = repair(
-            &server.runtime,
-            plan_args(input.scope_root_id, input.skill_id),
-        )?;
-        return Ok(Response::json(200, plan));
+        return plan_repair(&server.runtime, request);
     }
     let action = match action(request)? {
         Some(action) => action,
@@ -127,7 +129,8 @@ fn reject_unconfirmed_apply(runtime: &Runtime, action: &ControlAction) -> Result
         ..
     } = action
     {
-        execute(runtime, job.clone())?;
+        let fresh = runtime.refresh()?;
+        execute(&fresh, job.clone())?;
     }
     Ok(())
 }
@@ -343,7 +346,10 @@ fn work_one(runtime: &Runtime, principal: &str) -> Result<bool, Failure> {
     let Some(job) = runtime.store.claim_ui_operation(principal)? else {
         return Ok(false);
     };
-    let response = match execute(runtime, job.kind.clone()) {
+    let response = match runtime
+        .refresh()
+        .and_then(|fresh| execute(&fresh, job.kind.clone()))
+    {
         Ok(body) => ControlResponse { status: 200, body },
         Err(error) => ControlResponse {
             status: failure_status(&error),

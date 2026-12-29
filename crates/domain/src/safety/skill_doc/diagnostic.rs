@@ -30,6 +30,10 @@ pub enum SkillIssueCode {
     OversizedBody,
     /// Mixed LF/CRLF line endings inside frontmatter (requires manual resolution).
     MixedLineEndings,
+    /// Skill subdirectory contains resources or files without `SKILL.md`.
+    MissingSkillMd,
+    /// Relative markdown link in `SKILL.md` targets a missing local resource.
+    ResourceMissingRef,
 }
 
 macro_rules! wire_codes {
@@ -64,6 +68,8 @@ wire_codes! {
     MissingKeywords => "MISSING_KEYWORDS",
     OversizedBody => "OVERSIZED_BODY",
     MixedLineEndings => "MIXED_LINE_ENDINGS",
+    MissingSkillMd => "MISSING_SKILL_MD",
+    ResourceMissingRef => "RESOURCE_MISSING_REF",
 }
 
 /// Single structured validation diagnostic.

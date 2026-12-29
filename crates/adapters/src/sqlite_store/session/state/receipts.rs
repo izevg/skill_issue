@@ -35,6 +35,10 @@ enum Receipt {
         generation: u64,
         source_id: String,
     },
+    Resume {
+        generation: u64,
+        source_id: String,
+    },
     TurnSkipped {
         generation: u64,
         turn_seq: u64,

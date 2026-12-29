@@ -17,7 +17,7 @@ use skill_issue_application::{
     library::resolve_repair_skill,
     ports::{
         ArtifactStat, BackupCreateRequest, GuardedReplaceRequest, LibraryFsPort, RawSkillFile,
-        ReadFileResult, ScopedSkillRoot, SkillResourceReadRequest,
+        ReadFileResult, ScopedSkillRoot, SkillIssueRecord, SkillResourceReadRequest,
     },
 };
 use skill_issue_domain::safety::{
@@ -132,7 +132,14 @@ impl ContainedLibraryFs {
 
 impl LibraryFsPort for ContainedLibraryFs {
     fn scan_root(&self, root: &ScopedSkillRoot) -> Result<Vec<RawSkillFile>, ApplicationError> {
-        scan::skills(self.registered(root)?, &root.scope_root_id)
+        Ok(self.scan_root_with_issues(root)?.0)
+    }
+
+    fn scan_root_with_issues(
+        &self,
+        root: &ScopedSkillRoot,
+    ) -> Result<(Vec<RawSkillFile>, Vec<SkillIssueRecord>), ApplicationError> {
+        scan::skills_and_issues(self.registered(root)?, &root.scope_root_id)
     }
 
     fn read_contained_file(

@@ -119,6 +119,27 @@ impl Dashboard {
         Ok(BufReader::new(socket))
     }
 
+    fn wait_operation(&self, accepted: &Http) -> TestResult<Value> {
+        let body = accepted.json()?;
+        let id = body["operation_id"]
+            .as_str()
+            .ok_or("Expected a queued operation ID")?;
+        let path = format!("/api/v1/operations/{id}");
+        (0..80)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                self.get(&path).and_then(|http| http.json())
+            })
+            .find(|result| {
+                result.as_ref().map_or(true, |body| {
+                    ["succeeded", "failed", "needs_confirmation"]
+                        .iter()
+                        .any(|status| body["status"] == *status)
+                })
+            })
+            .ok_or("Operation did not reach a terminal state")?
+    }
+
     fn complete(&self, request: &str) -> TestResult<Http> {
         let mut socket = self.raw(request)?;
         let mut bytes = Vec::new();

@@ -117,3 +117,55 @@ pub struct SkippedTurn<'a> {
     /// Independent trusted commit timestamp in milliseconds.
     pub now_ms: i64,
 }
+
+/// Redacted, allowlisted routing reason persisted for UI/CLI observability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingReason {
+    /// Recommended in the required tier.
+    RequiredMatch,
+    /// Recommended in the optional tier.
+    OptionalMatch,
+    /// Pinned by operator control.
+    Pinned,
+    /// Muted by operator control.
+    Muted,
+    /// Scored eligible but suppressed by cooldown or active delivery state.
+    CooldownSuppressed,
+    /// Scored eligible but suppressed by a higher-priority conflicting skill.
+    ConflictSuppressed,
+    /// Scored below activation threshold or turn abstained.
+    Abstain,
+    /// Confirmed delivered into active context.
+    Delivered,
+}
+
+impl BindingReason {
+    /// Returns the stable redacted wire identifier persisted in `session_skill_states.last_reason`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::RequiredMatch => "required_match",
+            Self::OptionalMatch => "optional_match",
+            Self::Pinned => "pinned",
+            Self::Muted => "muted",
+            Self::CooldownSuppressed => "cooldown_suppressed",
+            Self::ConflictSuppressed => "conflict_suppressed",
+            Self::Abstain => "abstain",
+            Self::Delivered => "delivered",
+        }
+    }
+
+    /// Parses a persisted allowlisted routing reason string.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "required_match" => Some(Self::RequiredMatch),
+            "optional_match" => Some(Self::OptionalMatch),
+            "pinned" => Some(Self::Pinned),
+            "muted" => Some(Self::Muted),
+            "cooldown_suppressed" => Some(Self::CooldownSuppressed),
+            "conflict_suppressed" => Some(Self::ConflictSuppressed),
+            "abstain" => Some(Self::Abstain),
+            "delivered" => Some(Self::Delivered),
+            _ => None,
+        }
+    }
+}

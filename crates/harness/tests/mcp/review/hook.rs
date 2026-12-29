@@ -203,6 +203,28 @@ fn stop_ignores_even_a_missing_launcher_binding() -> Result<(), Error> {
 }
 
 #[test]
+fn resume_advances_context_generation_instead_of_starting_again() -> Result<(), Error> {
+    // Arrange
+    let fixture = Fixture::new()?;
+    let binding = fixture.binding()?;
+    let resume = r#"{"hook_event_name":"SessionStart","session_id":"root","source":"resume"}"#;
+
+    // Act
+    let response = fixture.run_start(resume, binding);
+
+    // Assert
+    assert_eq!(response.stderr, "");
+    assert!(matches!(
+        fixture.lifecycle().as_slice(),
+        [LifecycleTransition::Resume {
+            expected_gen: 1,
+            ..
+        }]
+    ));
+    Ok(())
+}
+
+#[test]
 fn clear_advances_context_generation_instead_of_starting_again() -> Result<(), Error> {
     // Arrange
     let fixture = Fixture::new()?;

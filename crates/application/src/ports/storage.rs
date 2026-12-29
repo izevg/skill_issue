@@ -25,7 +25,9 @@ pub use admission::{
     BreakerFence, BreakerFinalizeRequest, ClaimProbeRequest, ClaimedProbe, DebitSessionFence,
     PermitAdmission, PostDebitRequest,
 };
-pub use lifecycle::SkippedTurnCommit;
+pub use lifecycle::{
+    LifecycleCommitOutcome, LifecycleTransition, SessionEventMeta, SkippedTurnCommit,
+};
 pub use load::{LoadStageCommit, LoadStageOutcome};
 pub use telemetry::RuntimeTelemetry;
 
@@ -408,53 +410,6 @@ pub struct NativeReadCommit {
     pub event_ts_ms: i64,
 }
 
-/// Shared metadata for session-scoped lifecycle commands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionEventMeta {
-    /// Target session reference.
-    pub session: SessionRef,
-    /// Immutable host event identifier.
-    pub source_id: String,
-    /// Authenticated event timestamp in milliseconds.
-    pub event_ts_ms: i64,
-}
-
-/// Atomic lifecycle transition command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LifecycleTransition {
-    /// Start root session at generation 1.
-    Start(SessionEventMeta),
-    /// Increment context generation and clear focus.
-    Compact {
-        /// Target session and immutable event metadata.
-        meta: SessionEventMeta,
-        /// Expected current generation.
-        expected_gen: u64,
-    },
-    /// Fork fresh child session at generation 1.
-    Fork {
-        /// Existing live parent session.
-        parent: SessionRef,
-        /// New child session.
-        child: SessionRef,
-        /// Event timestamp in milliseconds.
-        event_ts_ms: i64,
-    },
-    /// Permanently tombstone session preserving rolling-minute debits.
-    Retire(SessionEventMeta),
-}
-
-/// Durable result of applying an authenticated lifecycle occurrence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LifecycleCommitOutcome {
-    /// The transition committed during this call.
-    Applied,
-    /// The exact authenticated occurrence was committed earlier.
-    CommittedReplay,
-    /// The transition was rejected.
-    Rejected,
-}
-
 /// Atomic catalog publish bundle (revision + rows + diagnostics + registry update).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogPublishRequest {
@@ -598,6 +553,13 @@ pub trait StateStorePort {
     }
     /// Lists all registered skill roots (global, project, and configured extra roots) (`M05`).
     fn list_skill_roots(&self) -> Result<Vec<ScopedSkillRoot>, ApplicationError> {
+        Ok(Vec::new())
+    }
+    /// Lists persisted library validation issues across all roots or one scope root.
+    fn list_skill_issues(
+        &self,
+        _scope_root_id: Option<&str>,
+    ) -> Result<Vec<SkillIssueRecord>, ApplicationError> {
         Ok(Vec::new())
     }
     /// Queries FTS5 lexical candidates and BM25 evidence for `query`.

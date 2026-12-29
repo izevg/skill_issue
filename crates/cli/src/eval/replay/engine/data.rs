@@ -11,14 +11,14 @@ use std::{
 use serde_json::Value;
 use skill_issue_adapters::{
     config::CentralConfig, library_fs::ContainedLibraryFs, scorer_cache::SqliteScorerCache,
-    sqlite_store::SqliteStore, systemone::SystemOneClient,
+    sqlite_store::SqliteStore,
 };
 use skill_issue_application::{
     ApplicationError,
     library::{IndexDeps, index_library},
     ports::{
         ClockPort, ConfigPort, EndpointPrivacyPolicy, GlobalConfig, RootKind, ScopedSkillRoot,
-        SystemOneEndpointConfig,
+        ScoredCandidateItem, ScorerWireOutcome, SystemOneEndpointConfig, SystemOneScorerPort,
     },
     pull::{LoadDeps, SearchDeps},
 };
@@ -36,7 +36,8 @@ use super::{
         super::fixtures::{array, field, text},
         validation::{optional_array, rooted},
     },
-    stub::Stub,
+    live::{LiveScorer, OnlineBudget},
+    stub::{Stub, Trace},
 };
 
 #[derive(Default)]
@@ -100,11 +101,16 @@ pub(super) struct Engine<'a> {
     pub stub: Stub<'a>,
     pub harness_snapshots: &'a [Value],
     cache: SqliteScorerCache,
-    live: SystemOneClient,
+    live: Option<LiveScorer>,
 }
 
 impl<'a> Engine<'a> {
-    pub fn new(local: &Local, row: &'a Value, offline: bool) -> Result<Self, Failure> {
+    pub fn new(
+        local: &Local,
+        row: &'a Value,
+        budget: Option<Arc<OnlineBudget>>,
+    ) -> Result<Self, Failure> {
+        let offline = budget.is_none();
         let dir = tempfile::tempdir()?;
         let (roots, skill_paths) = materialize_catalog(dir.path(), row)?;
         materialize_projects(dir.path(), row)?;
@@ -114,6 +120,7 @@ impl<'a> Engine<'a> {
         let store = SqliteStore::open_with_clock(dir.path().join("state.db"), clock.clone())?;
         let cache = SqliteScorerCache::new(dir.path().join("cache/scores.db"));
         let config = configuration(local, row, offline)?;
+        let live = budget.map(|budget| LiveScorer::new(Arc::clone(&clock), budget));
         let engine = Self {
             dir,
             store,
@@ -126,19 +133,47 @@ impl<'a> Engine<'a> {
             sessions: BTreeMap::new(),
             stub: Stub::new(optional_array(&row["scorer_stub"], "responses")),
             harness_snapshots: optional_array(row, "harness_config_snapshots"),
-            live: SystemOneClient,
+            live,
         };
         engine.index()?;
         Ok(engine)
     }
 
+    pub fn begin_turn(&self, turn: &str) {
+        if let Some(live) = &self.live {
+            live.begin();
+        } else {
+            self.stub.begin(turn);
+        }
+    }
+
+    pub fn take_trace(&self) -> Trace {
+        if let Some(live) = &self.live {
+            live.trace()
+        } else {
+            self.stub.trace()
+        }
+    }
+
+    pub fn send_wire(
+        &self,
+        kind: &str,
+        candidates: &[ScoredCandidateItem],
+        group: u32,
+        body: &str,
+    ) -> ScorerWireOutcome {
+        if let Some(live) = &self.live {
+            live.send(kind, candidates, group, body)
+        } else {
+            self.stub.send(kind, candidates, group, body)
+        }
+    }
+
     pub fn search(&self) -> SearchDeps<'_> {
-        let scorer: &dyn skill_issue_application::ports::SystemOneScorerPort =
-            if self.config.offline {
-                &self.stub
-            } else {
-                &self.live
-            };
+        let scorer: &dyn SystemOneScorerPort = match &self.live {
+            Some(live) => live,
+            None => &self.stub,
+        };
         SearchDeps {
             store: &self.store,
             config: &self.config,

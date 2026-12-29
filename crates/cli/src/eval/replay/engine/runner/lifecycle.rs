@@ -17,17 +17,72 @@ impl Engine<'_> {
         let session_id = field(event, "session_id")?;
         let payload = native_payload(event, session_id)?;
         let (mut observed, source) = match parse_start(&payload, session_id)? {
-            NativeStart::Resume { host } => {
-                // The replay has no verified transcript continuity for this resume.
-                let current = self.sessions.get(&host).cloned().ok_or_else(invalid)?;
-                (self.invalidate_context(event, current)?, "resume")
-            }
+            NativeStart::Resume { host } => (self.native_resume(event, &payload, &host)?, "resume"),
             NativeStart::Fork { host, child } => {
                 (self.native_fork(event, &payload, &host, &child)?, "fork")
             }
         };
         observed["native_session_start_source"] = json!(source);
         Ok(observed)
+    }
+
+    fn run_native_start(
+        &self,
+        event: &Value,
+        payload: &str,
+        binding: HookBinding,
+        parent: Option<SessionRef>,
+    ) -> Result<(), Failure> {
+        let deps = HookDeps {
+            push: self.search(),
+            tool_observe: ToolObserveDeps {
+                store: &self.store,
+                fs: &self.fs,
+                clock: self.clock.as_ref(),
+            },
+            lifecycle: LifecycleDeps {
+                store: &self.store,
+                update: None,
+            },
+        };
+        let evidence = HookEventEvidence {
+            binding,
+            parent,
+            event_id: field(event, "event_id")?.into(),
+            host_turn_id: None,
+            event_ts_ms: self.time(),
+        };
+        let response = run_hook(
+            adapter_for(HarnessId::Codex).as_ref(),
+            payload,
+            &deps,
+            |_| Some(evidence),
+        );
+        if !response.stderr.is_empty() {
+            return Err(Failure::unavailable(&response.stderr));
+        }
+        Ok(())
+    }
+
+    fn native_resume(
+        &mut self,
+        event: &Value,
+        payload: &str,
+        host: &str,
+    ) -> Result<Value, Failure> {
+        let current = self.sessions.get(host).cloned().ok_or_else(invalid)?;
+        let binding = HookBinding::from_verified_launcher(current.clone(), host.into(), None)
+            .ok_or_else(invalid)?;
+        self.run_native_start(event, payload, binding, None)?;
+        let registry = self.store.load_registry()?;
+        let state = registry
+            .sessions
+            .get(&current.key)
+            .filter(|state| state.session_ref().generation == current.generation + 1)
+            .ok_or_else(|| Failure::unavailable("Native resume did not advance generation"))?;
+        self.sessions
+            .insert(host.into(), state.session_ref().clone());
+        Ok(json!({"session_generation": state.session_ref().generation}))
     }
 
     fn native_fork(
@@ -50,34 +105,7 @@ impl Engine<'_> {
         let binding =
             HookBinding::from_verified_launcher(child.clone(), host.into(), Some(child_id.into()))
                 .ok_or_else(invalid)?;
-        let deps = HookDeps {
-            push: self.search(),
-            tool_observe: ToolObserveDeps {
-                store: &self.store,
-                fs: &self.fs,
-                clock: self.clock.as_ref(),
-            },
-            lifecycle: LifecycleDeps {
-                store: &self.store,
-                update: None,
-            },
-        };
-        let evidence = HookEventEvidence {
-            binding,
-            parent: Some(parent.clone()),
-            event_id: field(event, "event_id")?.into(),
-            host_turn_id: None,
-            event_ts_ms: self.time(),
-        };
-        let response = run_hook(
-            adapter_for(HarnessId::Codex).as_ref(),
-            payload,
-            &deps,
-            |_| Some(evidence),
-        );
-        if !response.stderr.is_empty() {
-            return Err(Failure::unavailable(&response.stderr));
-        }
+        self.run_native_start(event, payload, binding, Some(parent.clone()))?;
         let registry = self.store.load_registry()?;
         let state = registry
             .sessions

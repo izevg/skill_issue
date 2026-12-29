@@ -24,6 +24,7 @@ use skill_issue_domain::update::Version;
 
 use crate::{TARGET, VERSION, output::Failure};
 
+#[derive(Clone)]
 pub(crate) struct Local {
     pub paths: AppPaths,
     pub config: CentralConfig,
@@ -111,6 +112,23 @@ impl Runtime {
             project,
             clock: SystemClock,
             scorer: SystemOneClient,
+        })
+    }
+
+    pub fn refresh(&self) -> Result<Self, Failure> {
+        let roots = self.local.roots(&self.global_root)?;
+        let fs = ContainedLibraryFs::new(roots.clone(), &self.local.paths.backups_dir)?
+            .with_cache_dir(&self.local.paths.cache_dir)?;
+        Ok(Self {
+            local: self.local.clone(),
+            store: self.store.clone(),
+            fs,
+            global_root: self.global_root.clone(),
+            roots,
+            cache: SqliteScorerCache::new(self.local.paths.scorer_cache_db()),
+            project: self.project.clone(),
+            clock: self.clock,
+            scorer: self.scorer,
         })
     }
 

@@ -8,7 +8,9 @@ use skill_issue_domain::governor::{CommittedPermit, GrantRequest, OperationScope
 mod readiness;
 mod wire;
 
-pub use readiness::{DoctorReadinessWarning, DoctorReport, HarnessReadinessRecord};
+pub use readiness::{
+    DoctorReadinessWarning, DoctorReport, DuplicateSkillDiagnostic, HarnessReadinessRecord,
+};
 
 use wire::classify_probe_wire;
 
@@ -389,6 +391,11 @@ pub fn run_doctor_diagnostic(
     let (_, endpoint) = validate_startup_config(deps.config)?;
     let cfg = load_scoped_config(deps.config, &req.project_root)?;
     let health = deps.store.health_check()?;
+    let duplicate_skill_ids = if health.wal_and_fts_ok {
+        readiness::collect_duplicate_skill_ids(deps.store, &req.project_root)?
+    } else {
+        Vec::new()
+    };
     let global_root_present = deps.config.global_skill_root_present()?;
     let mut posts_sent = 0;
     let probe = dispatch_doctor_probe(
@@ -424,6 +431,7 @@ pub fn run_doctor_diagnostic(
         divergent_skill_roots: Vec::new(),
         remediation_hints: Vec::new(),
         readiness_warnings: Vec::new(),
+        duplicate_skill_ids,
     };
     report.set_harness_readiness(Vec::new());
     Ok(DoctorDiagnostic { report, failure })

@@ -247,6 +247,14 @@ fn lifecycle(
                 event_ts_ms,
             }
         }
+        SkillEvent::SessionStart { source, .. } if source.as_deref() == Some("resume") => {
+            LifecycleEvent::ResumeSession {
+                expected_gen: session.generation,
+                session,
+                source_id,
+                event_ts_ms,
+            }
+        }
         SkillEvent::SessionStart { source, .. } if source.as_deref() != Some("clear") => {
             LifecycleEvent::SessionStart {
                 session,

@@ -9,6 +9,11 @@ const SCALE: u128 = 1_000_000_000_000_000_000;
 pub struct Probability(u128);
 
 impl Probability {
+    /// Constructs a validated probability from basis points (`0..=10_000`).
+    pub fn from_bps(bps: u16) -> Self {
+        Self(u128::from(bps.min(10_000)) * (SCALE / 10_000))
+    }
+
     pub fn parse(text: &str) -> Result<Self, ApplicationError> {
         let (mantissa, exp) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
         let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));

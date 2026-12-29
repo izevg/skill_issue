@@ -139,16 +139,16 @@ fn score_request(
     )
     .map_err(|error| Failure::usage(&format!("Replay context could not be packed: {error:?}")))?;
     let selected = ordered_candidates(input.catalog, &input.selection.keys, &privacy)?;
-    engine.stub.begin(field(input.event, "turn_id")?);
+    engine.begin_turn(field(input.event, "turn_id")?);
     let reason = WireTurn {
-        stub: &engine.stub,
+        engine,
         model: endpoint.model_pin(),
         state: &state,
         candidates: &selected,
     }
     .score(input.event, breaker)?;
     Ok(ScoredTurn {
-        trace: engine.stub.trace(),
+        trace: engine.take_trace(),
         context: state.to_string(),
         degraded: reason,
     })

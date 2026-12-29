@@ -63,8 +63,10 @@ fn sqlite_stores_and_reads_each_canonical_diagnostic_code() -> TestResult {
         (MissingDescription, "MISSING_DESCRIPTION"),
         (MissingKeywords, "MISSING_KEYWORDS"),
         (MissingName, "MISSING_NAME"),
+        (MissingSkillMd, "MISSING_SKILL_MD"),
         (MixedLineEndings, "MIXED_LINE_ENDINGS"),
         (OversizedBody, "OVERSIZED_BODY"),
+        (ResourceMissingRef, "RESOURCE_MISSING_REF"),
     ];
     let issues = codes.map(|(code, wire)| SkillIssueRecord {
         scope_root_id: root.scope_root_id.clone(),

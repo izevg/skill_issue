@@ -4,7 +4,10 @@ use std::sync::{
 };
 
 use serde_json::json;
-use skill_issue_adapters::{clock::SystemClock, sqlite_store::LatencyPercentiles};
+use skill_issue_adapters::{
+    clock::SystemClock,
+    sqlite_store::{LatencyPercentiles, session_primary_key},
+};
 use skill_issue_application::ports::{
     ClockPort, LoadStageOutcome, ScoredTurnCommit, StateStorePort,
 };
@@ -67,12 +70,24 @@ fn persist_turn(
     env: &CompositionEnv,
     commit: &ScoredTurnCommit,
     latency_ms: u64,
-) -> TestResult<CommittedTurnDecision> {
+) -> TestResult<(CommittedTurnDecision, Option<String>)> {
     let accepted_at = u64::try_from(commit.event_ts_ms)?;
     env.clock.set(accepted_at);
     scored_turn::claim(&env.store, commit)?;
     env.clock.set(accepted_at + latency_ms);
-    scored_turn::accepted(&env.store, commit)
+    let decision = scored_turn::accepted(&env.store, commit)?;
+    let reason = read_reason(env, "global", "format")?;
+    Ok((decision, reason))
+}
+
+fn read_reason(env: &CompositionEnv, root: &str, skill: &str) -> TestResult<Option<String>> {
+    let snapshot = env.store.read_ui_snapshot()?;
+    let pk = session_primary_key(&env.session.key);
+    Ok(snapshot
+        .skill_metadata
+        .get(&pk)
+        .and_then(|rows| rows.get(&(root.to_owned(), skill.to_owned())))
+        .and_then(|meta| meta.last_reason.clone()))
 }
 
 #[test]
@@ -114,13 +129,21 @@ fn stored_metrics_aggregate_production_cache_scoring_and_delivery_observations()
     // Act
     let live = decode_mcp_text(&env.mcp_call("search_skills", query.clone(), true)?)?;
     let cached = decode_mcp_text(&env.mcp_call("search_skills", query, true)?)?;
-    let [recommended, suppressed, abstained] =
-        turns.map(|(turn, ms)| persist_turn(&env, &turn, ms));
-    let [recommended, suppressed, abstained] = [recommended?, suppressed?, abstained?];
+    let [
+        (recommended, rec_reason),
+        (suppressed, sup_reason),
+        (abstained, abs_reason),
+    ] = [
+        persist_turn(&env, &turns[0].0, turns[0].1)?,
+        persist_turn(&env, &turns[1].0, turns[1].1)?,
+        persist_turn(&env, &turns[2].0, turns[2].1)?,
+    ];
     env.clock.set(now + 370);
     let staged = env.store.stage_load_request(&stage)?;
+    let staged_reason = read_reason(&env, "global", "format")?;
     env.clock.set(now + 380);
     let delivered = env.store.apply_load_terminal_report(&terminal)?;
+    let delivered_reason = read_reason(&env, "global", "format")?;
     let posts = server.finish()?;
     let metrics = env.store.ui_metrics(1)?;
     let scorer = wire_bytes.load(Ordering::SeqCst).div_ceil(4) as i64;
@@ -133,6 +156,11 @@ fn stored_metrics_aggregate_production_cache_scoring_and_delivery_observations()
     assert_eq!(recommended.required, [row.key]);
     assert!(suppressed.frame.is_empty());
     assert!(abstained.frame.is_empty());
+    assert_eq!(rec_reason.as_deref(), Some("required_match"));
+    assert_eq!(sup_reason.as_deref(), Some("cooldown_suppressed"));
+    assert_eq!(abs_reason.as_deref(), Some("abstain"));
+    assert_eq!(staged_reason.as_deref(), Some("abstain"));
+    assert_eq!(delivered_reason.as_deref(), Some("abstain"));
     assert_eq!(staged, LoadStageOutcome::Staged);
     assert_eq!(delivered, TransitionOutcome::Applied);
     assert_eq!(

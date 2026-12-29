@@ -9,7 +9,7 @@ use skill_issue_domain::safety::{
 use skill_issue_domain::update::{Event as UpdateEvent, Target, UpdateState, Version};
 
 use super::scorer::{EndpointPrivacyPolicy, SystemOneEndpointConfig};
-use super::storage::ResourceEntry;
+use super::storage::{ResourceEntry, SkillIssueRecord};
 use crate::ApplicationError;
 
 /// Monotonic/wall clock source injected into use cases.
@@ -251,6 +251,13 @@ pub struct GuardedReplaceRequest {
 pub trait LibraryFsPort {
     /// Scans one configured trusted root yielding raw files and containment observations.
     fn scan_root(&self, root: &ScopedSkillRoot) -> Result<Vec<RawSkillFile>, ApplicationError>;
+    /// Scans one configured trusted root yielding both raw skill files and scan-level warnings.
+    fn scan_root_with_issues(
+        &self,
+        root: &ScopedSkillRoot,
+    ) -> Result<(Vec<RawSkillFile>, Vec<SkillIssueRecord>), ApplicationError> {
+        Ok((self.scan_root(root)?, Vec::new()))
+    }
     /// Reads a contained file relative to `root` yielding walk observations.
     fn read_contained_file(
         &self,

@@ -230,6 +230,7 @@ impl SessionRegistry {
         if let Some(previous) = session.bindings.get(&key.slot_id()) {
             record.applied_seq_floor = previous.applied_seq_floor;
             record.score = previous.score;
+            record.last_reason = previous.last_reason;
         }
         record.status = BindingStatus::LoadPending(slot);
         session.bindings.insert(key.slot_id(), record);

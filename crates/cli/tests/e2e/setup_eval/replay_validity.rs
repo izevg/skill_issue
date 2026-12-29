@@ -171,6 +171,7 @@ fn replay_observes_native_resume_before_child_delivery() -> TestResult {
         case["events"][4]["E5"]["native_session_start_source"],
         "resume"
     );
+    assert_eq!(case["events"][4]["E5"]["session_generation"], 3);
     assert_eq!(
         case["events"][4]["E5"]["delivery_state_by_session"],
         json!({"sess-r11":{"sql-migrate":"unknown"}})
@@ -178,6 +179,14 @@ fn replay_observes_native_resume_before_child_delivery() -> TestResult {
     assert_eq!(
         case["events"][5]["E5"]["native_session_start_source"],
         "fork"
+    );
+    assert_eq!(case["events"][5]["E5"]["session_generation"], 1);
+    assert_eq!(
+        case["events"][5]["E5"]["delivery_state_by_session"],
+        json!({
+            "sess-r11":{"sql-migrate":"unknown"},
+            "sess-r11-fork":{"sql-migrate":"unknown"},
+        })
     );
     assert_eq!(
         case["events"][7]["E5"]["delivery_state_by_session"],

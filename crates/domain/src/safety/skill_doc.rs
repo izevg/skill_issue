@@ -1,12 +1,14 @@
 //! Strict `SKILL.md` YAML frontmatter parser, validator, and surgical span repair.
 
 mod diagnostic;
+mod refs;
 mod yaml;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 pub use diagnostic::{SkillDiagnostic, SkillIssueCode, SkillIssueSeverity};
+pub use refs::find_missing_resource_refs;
 pub use yaml::YamlValue;
 
 /// Typed top-level mapping from a YAML parser.

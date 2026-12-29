@@ -363,6 +363,13 @@ impl StateStorePort for SqliteStore {
         self.read(catalog::roots)
     }
 
+    fn list_skill_issues(
+        &self,
+        scope_root_id: Option<&str>,
+    ) -> Result<Vec<SkillIssueRecord>, ApplicationError> {
+        self.list_skill_issues(scope_root_id)
+    }
+
     fn query_lexical_candidates(
         &self,
         project_root: &str,

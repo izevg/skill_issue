@@ -5,8 +5,8 @@ use skill_issue_application::ApplicationError;
 use skill_issue_domain::{
     activation::Tier,
     session::{
-        BindingRecord, BindingStatus, DeliveryChannel, PendingSlot, ScoreObservation, SessionState,
-        SkillKey,
+        BindingReason, BindingRecord, BindingStatus, DeliveryChannel, PendingSlot,
+        ScoreObservation, SessionState, SkillKey,
     },
 };
 
@@ -125,10 +125,12 @@ fn read_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillKey> {
 }
 
 fn base_binding(row: &rusqlite::Row<'_>) -> rusqlite::Result<BindingRecord> {
+    let reason: Option<String> = row.get("last_reason")?;
     Ok(BindingRecord {
         key: read_key(row)?,
         generation: row.get("context_generation")?,
         score: score(row)?,
+        last_reason: reason.as_deref().and_then(BindingReason::parse),
         status: BindingStatus::Fresh,
         delivered_via: None,
         delivered_at_ms: row.get("delivered_at_ms")?,
@@ -197,9 +199,10 @@ pub(in crate::sqlite_store) fn save_bindings(
           context_generation, delivery_state, last_invocation_id, pending_channel, pending_file_sha256,
           pending_total_bytes, pending_is_full, pending_deadline_ms, pending_tool_id, re_entry_armed,
           last_recommended_turn_seq, last_applied_turn_seq, last_probability_bps, ema_probability_bps,
-          last_tier, score_eligible, delivered_via, delivered_at_ms, recommended_count, updated_at_ms)
+          last_tier, score_eligible, last_reason, delivered_via, delivered_at_ms, recommended_count,
+          updated_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-          ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+          ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
     ).map_err(sql_error)?;
     for binding in state.bindings.values() {
         save_row(&mut stmt, &id, binding, at)?;
@@ -243,6 +246,7 @@ fn save_row(
         row.score.map(|score| score.ema_bps),
         row.score.map(|score| tier_name(score.tier)),
         row.score.map(|score| score.eligible),
+        row.last_reason.map(|reason| reason.as_str()),
         row.delivered_via.map(channel_name),
         row.delivered_at_ms,
         row.rec_count,

@@ -25,8 +25,8 @@ export async function capture(cleanup) {
   const cwd = fixture.project;
   await fixture.run(['index', 'refresh']);
   const host = 'browser-session';
-  const parent = seedSession(fixture, { host });
-  const child = seedSession(fixture, { host, child: 'agent', parent });
+  await seedSession(fixture, { host });
+  const child = await seedSession(fixture, { host, child: 'agent' });
   const launching = start(fixture, cleanup, ['ui', '--port', '0', '--json-ready']);
   const [line] = await launching.output;
   const connection = await readReady(line);

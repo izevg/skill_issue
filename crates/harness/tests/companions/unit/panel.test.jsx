@@ -31,8 +31,9 @@ test('Orca panel renders live session counts and pins the explicitly selected ch
   await user.selectOptions(picker, 'session-' + child);
   await user.click(await screen.findByRole('button', { name: 'Pin', exact: true }));
 
+  const expectedSaved = 'Session tokens saved: ' + sessions[child].saved;
   expect(before).toBeNull();
-  expect(screen.getByText('Session tokens saved: 120').textContent).toBe('Session tokens saved: 120');
+  expect(screen.getByText(expectedSaved).textContent).toBe(expectedSaved);
   expect(screen.getByText(/Delivered 0 · Recommended 1/).textContent).toContain('Stale 0');
   expect(requests).toEqual([{ workspaceId: 'workspace', key: sessions[child].key, generation: 1,
     root: 'global', skill: 'pdf-extract', action: 'pin', enabled: true }]);

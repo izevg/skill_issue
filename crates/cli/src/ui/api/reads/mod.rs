@@ -27,8 +27,8 @@ pub(super) fn read(server: &Server, request: &Request) -> Result<Response, Failu
         "/api/v1/snapshot" => {
             snapshot(runtime, request.query.get("session_pk").map(String::as_str))
         }
-        "/api/v1/skills" => catalog::read(runtime, request),
-        "/api/v1/doctor" => doctor(runtime, Doctor::default()),
+        "/api/v1/skills" => catalog::read(&runtime.refresh()?, request),
+        "/api/v1/doctor" => doctor(&runtime.refresh()?, Doctor::default()),
         "/api/v1/setup/t3" => t3_config(),
         "/api/v1/metrics/summary" => metrics(runtime, request),
         _ => return targeted(server, request),
@@ -42,7 +42,7 @@ fn targeted(server: &Server, request: &Request) -> Result<Response, Failure> {
     let value = match parts.as_slice() {
         ["", "api", "v1", "sessions", id] => session_detail(runtime, id),
         ["", "api", "v1", "skills", root, skill, "preview"] => {
-            preview(runtime, request, root, skill)
+            preview(&runtime.refresh()?, request, root, skill)
         }
         ["", "api", "v1", "operations", id] => Ok(runtime
             .store

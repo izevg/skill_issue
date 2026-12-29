@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 
 use skill_issue_application::{
     ApplicationError,
-    ports::{RawSkillFile, ResourceEntry},
+    ports::{RawSkillFile, ResourceEntry, SkillIssueRecord},
 };
-use skill_issue_domain::safety::{ObjId, WalkOutcome};
+use skill_issue_domain::safety::{ObjId, SkillIssueCode, SkillIssueSeverity, WalkOutcome};
 
 use super::{Node, RESOURCE_LIMIT, SKILL_LIMIT, denied, read, walk};
 use crate::digest::sha256_hex;
@@ -14,14 +14,18 @@ struct Scanner<'a> {
     ancestors: BTreeSet<ObjId>,
 }
 
-pub(super) fn skills(root: Node, root_id: &str) -> Result<Vec<RawSkillFile>, ApplicationError> {
+pub(super) fn skills_and_issues(
+    root: Node,
+    root_id: &str,
+) -> Result<(Vec<RawSkillFile>, Vec<SkillIssueRecord>), ApplicationError> {
     let mut scanner = Scanner {
         anchor: &root,
         ancestors: BTreeSet::from([root.id]),
     };
     let mut skills = Vec::new();
-    scanner.scan(&root, "", root_id, &mut skills)?;
-    Ok(skills)
+    let mut issues = Vec::new();
+    scanner.scan(&root, "", root_id, &mut skills, &mut issues)?;
+    Ok((skills, issues))
 }
 
 fn descendant_path(parent: &str, child: &str) -> String {
@@ -32,6 +36,22 @@ fn descendant_path(parent: &str, child: &str) -> String {
     }
 }
 
+fn missing_skill_issue(root_id: &str, rel: &str) -> SkillIssueRecord {
+    SkillIssueRecord {
+        scope_root_id: root_id.to_owned(),
+        path: rel.to_owned(),
+        skill_id: None,
+        severity: SkillIssueSeverity::Warning,
+        code: SkillIssueCode::MissingSkillMd,
+        message: format!("skill directory '{rel}' is missing SKILL.md"),
+        pre_image_sha256: String::new(),
+    }
+}
+
+fn is_resource_dir(name: &str) -> bool {
+    matches!(name, "references" | "scripts" | "assets")
+}
+
 impl Scanner<'_> {
     fn scan(
         &mut self,
@@ -39,23 +59,48 @@ impl Scanner<'_> {
         rel: &str,
         root_id: &str,
         skills: &mut Vec<RawSkillFile>,
-    ) -> Result<(), ApplicationError> {
+        issues: &mut Vec<SkillIssueRecord>,
+    ) -> Result<bool, ApplicationError> {
         let names = walk::list(dir)?;
         if names.iter().any(|name| name == "SKILL.md") {
             skills.push(self.skill(dir, rel, root_id)?);
-            return Ok(());
+            return Ok(true);
         }
+        if !rel.is_empty() && names.iter().any(|name| is_resource_dir(name)) {
+            issues.push(missing_skill_issue(root_id, rel));
+            return Ok(false);
+        }
+        let (found_skill, has_regular_file) =
+            self.scan_children(rel, &names, root_id, skills, issues)?;
+        if !rel.is_empty() && !found_skill && has_regular_file {
+            issues.push(missing_skill_issue(root_id, rel));
+        }
+        Ok(found_skill)
+    }
+
+    fn scan_children(
+        &mut self,
+        rel: &str,
+        names: &[String],
+        root_id: &str,
+        skills: &mut Vec<RawSkillFile>,
+        issues: &mut Vec<SkillIssueRecord>,
+    ) -> Result<(bool, bool), ApplicationError> {
+        let mut found_skill = false;
+        let mut has_regular_file = false;
         for name in names {
-            let path = descendant_path(rel, &name);
-            match self.scan_entry(&path, root_id, skills) {
-                Ok(()) => {}
+            let path = descendant_path(rel, name);
+            match self.scan_entry(&path, root_id, skills, issues) {
+                Ok(EntryKind::SkillTree) => found_skill = true,
+                Ok(EntryKind::RegularFile) => has_regular_file = true,
+                Ok(EntryKind::EmptyDir) => {}
                 Err(error @ ApplicationError::ContainmentDenied { .. }) => {
                     eprintln!("Skipping skill library entry {path:?}: {error}");
                 }
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        Ok((found_skill, has_regular_file))
     }
 
     fn scan_entry(
@@ -63,15 +108,20 @@ impl Scanner<'_> {
         path: &str,
         root_id: &str,
         skills: &mut Vec<RawSkillFile>,
-    ) -> Result<(), ApplicationError> {
+        issues: &mut Vec<SkillIssueRecord>,
+    ) -> Result<EntryKind, ApplicationError> {
         let current = walk::resolve(self.anchor.duplicate()?, path)?.node;
         if !current.is_dir {
-            return Ok(());
+            return Ok(EntryKind::RegularFile);
         }
         self.enter(&current)?;
-        let result = self.scan(&current, path, root_id, skills);
+        let result = self.scan(&current, path, root_id, skills, issues);
         self.ancestors.remove(&current.id);
-        result
+        Ok(if result? {
+            EntryKind::SkillTree
+        } else {
+            EntryKind::EmptyDir
+        })
     }
 
     fn enter(&mut self, dir: &Node) -> Result<(), ApplicationError> {
@@ -179,4 +229,10 @@ fn fingerprint(bytes: &[u8], resources: &[ResourceEntry]) -> Result<String, Appl
     let framed = skill_issue_domain::identity::encode_skill_content_v1(bytes, &entries)
         .map_err(|_| denied(WalkOutcome::InvalidFileType))?;
     Ok(format!("sha256:{}", sha256_hex(&framed)))
+}
+
+enum EntryKind {
+    SkillTree,
+    RegularFile,
+    EmptyDir,
 }

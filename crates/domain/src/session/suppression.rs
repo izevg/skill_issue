@@ -1,8 +1,14 @@
 //! Presence and push-suppression predicates (`THM-SM-03`, `THM-SM-09`, `THM-SM-11`).
 
+use std::collections::BTreeSet;
+
+use crate::activation::{Candidate, Tier};
+
 use super::model::{
-    BindingRecord, BindingStatus, SessionState, SkillKey, SuppressionDecision, SuppressionReason,
+    BindingReason, BindingRecord, BindingStatus, SessionState, SkillKey, SuppressionDecision,
+    SuppressionReason,
 };
+use super::scoring_types::ScoredTurn;
 
 /// True iff `binding` represents verified full delivery for the exact active `key`
 /// and `session.session_ref.generation` (`THM-SM-03`, `THM-SM-09`).
@@ -50,5 +56,73 @@ pub fn should_suppress_reentry(
             }
         }
         _ => SuppressionDecision::Allow,
+    }
+}
+
+fn conflicts_with_emitted(
+    item: &Candidate,
+    required: &[Candidate],
+    optional: &[Candidate],
+) -> bool {
+    let slot = (item.scope_root_id.clone(), item.skill_id.clone());
+    required.iter().chain(optional).any(|winner| {
+        let winner_slot = (winner.scope_root_id.clone(), winner.skill_id.clone());
+        item.conflicts_with.contains(&winner_slot) || winner.conflicts_with.contains(&slot)
+    })
+}
+
+pub(crate) fn record_non_emitted_reasons(
+    session: &mut SessionState,
+    turn_seq: u64,
+    turn: ScoredTurn<'_>,
+    emitted: &BTreeSet<(String, String)>,
+    required: &[Candidate],
+    optional: &[Candidate],
+) {
+    for item in turn.candidates {
+        let slot = item.key.slot_id();
+        if emitted.contains(&slot) {
+            continue;
+        }
+        let reason = if item.candidate.muted {
+            BindingReason::Muted
+        } else if !item.observation.eligible || item.observation.tier == Tier::None {
+            BindingReason::Abstain
+        } else if should_suppress_reentry(session, &item.key, turn_seq, turn.explicit_reask)
+            != SuppressionDecision::Allow
+        {
+            BindingReason::CooldownSuppressed
+        } else if conflicts_with_emitted(&item.candidate, required, optional) {
+            BindingReason::ConflictSuppressed
+        } else {
+            BindingReason::Abstain
+        };
+        if let Some(entry) = session.bindings.get_mut(&slot)
+            && entry.status != BindingStatus::Delivered
+        {
+            entry.last_reason = Some(reason);
+        }
+    }
+}
+
+pub(crate) fn mark_recommended(
+    session: &mut SessionState,
+    key: &SkillKey,
+    turn_seq: u64,
+    tier: Tier,
+) {
+    if let Some(entry) = session.bindings.get_mut(&key.slot_id()) {
+        entry.status = BindingStatus::Recommended;
+        entry.reentry_armed = false;
+        entry.rec_count = entry.rec_count.saturating_add(1);
+        entry.last_recommended_turn = Some(turn_seq);
+        entry.last_reason = Some(if tier == Tier::Required {
+            BindingReason::RequiredMatch
+        } else {
+            BindingReason::OptionalMatch
+        });
+        if let Some(score) = entry.score.as_mut() {
+            score.tier = tier;
+        }
     }
 }

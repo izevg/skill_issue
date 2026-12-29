@@ -1,4 +1,4 @@
-use std::{fs, thread, time::Duration};
+use std::fs;
 
 use serde_json::{Value, json};
 use skill_issue_adapters::{
@@ -219,24 +219,7 @@ fn repair_body(plan: &Value, confirmed: bool) -> Value {
 }
 
 fn completed(dashboard: &Dashboard, accepted: &Http) -> TestResult<Value> {
-    let body = accepted.json()?;
-    let id = body["operation_id"]
-        .as_str()
-        .ok_or("Expected a queued operation ID")?;
-    let path = format!("/api/v1/operations/{id}");
-    (0..80)
-        .map(|_| {
-            thread::sleep(Duration::from_millis(20));
-            dashboard.get(&path).and_then(|http| http.json())
-        })
-        .find(|result| {
-            result.as_ref().map_or(true, |body| {
-                ["succeeded", "failed", "needs_confirmation"]
-                    .iter()
-                    .any(|status| body["status"] == *status)
-            })
-        })
-        .ok_or("Operation did not reach a terminal state")?
+    dashboard.wait_operation(accepted)
 }
 
 #[test]

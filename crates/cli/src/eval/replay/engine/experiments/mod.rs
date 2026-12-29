@@ -5,7 +5,7 @@ mod turn;
 
 pub(super) use turn::read_only;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use serde_json::{Value, json};
 use skill_issue_application::ports::{ConfigPort, IndexedSkillRecord, StateStorePort};
@@ -15,6 +15,7 @@ use crate::{args::ReplayMode, output::Failure, runtime::Local};
 
 use super::super::{super::fixtures::field, validation::optional_array};
 use super::data::{Engine, project};
+use super::live::OnlineBudget;
 use scoring::TransportBreaker;
 
 pub(super) fn run(
@@ -22,8 +23,9 @@ pub(super) fn run(
     row: &Value,
     events: &[Value],
     arm: &str,
+    budget: Option<Arc<OnlineBudget>>,
 ) -> Result<Vec<Value>, Failure> {
-    let mut engine = Engine::new(local, row, true)?;
+    let mut engine = Engine::new(local, row, budget)?;
     if arm == "E5" {
         return production(&mut engine, row, events);
     }

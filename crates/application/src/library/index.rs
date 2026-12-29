@@ -2,13 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use skill_issue_domain::safety::{
-    SkillFrontmatter, SkillIssueCode, SkillIssueSeverity, WalkOutcome, parse_and_validate_skill_md,
-    walk_observations,
-};
+use skill_issue_domain::safety::{SkillFrontmatter, SkillIssueCode, SkillIssueSeverity};
 use skill_issue_domain::session::{ActiveCatalog, CatalogEntry, SkillKey};
 
-use super::{duplicate_indices, duplicate_message};
+use super::{duplicate_indices, duplicate_message, validate_raw_skill};
 use crate::ApplicationError;
 use crate::ports::{
     CatalogPublishOutcome, CatalogPublishRequest, IndexedSkillRecord, LibraryFsPort, RawSkillFile,
@@ -114,18 +111,16 @@ fn scan_one_root(
     issues_map: &mut BTreeMap<String, Vec<SkillIssueRecord>>,
 ) -> Result<usize, ApplicationError> {
     let mut rejected = 0_usize;
-    for raw in fs.scan_root(root)? {
-        let walk = walk_observations(
-            raw.root_obj_id,
-            &raw.root_name,
-            &raw.rel_path,
-            &raw.observations,
-        );
-        if !matches!(walk, WalkOutcome::Ok { .. }) {
+    let (raw_files, scan_issues) = fs.scan_root_with_issues(root)?;
+    issues_map
+        .entry(root.scope_root_id.clone())
+        .or_default()
+        .extend(scan_issues);
+    for raw in raw_files {
+        let Some(report) = validate_raw_skill(&raw) else {
             rejected += 1;
             continue;
-        }
-        let report = parse_and_validate_skill_md(&raw.content, &raw.dir_slug);
+        };
         let root_issues = issues_map.entry(root.scope_root_id.clone()).or_default();
         for diag in &report.diagnostics {
             root_issues.push(SkillIssueRecord {

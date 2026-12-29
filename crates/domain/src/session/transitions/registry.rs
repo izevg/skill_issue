@@ -75,17 +75,30 @@ impl SessionRegistry {
         event_ts_ms: i64,
         now_ms: i64,
     ) -> Result<TransitionOutcome, DomainError> {
+        let valid = matches!(&receipt, EventReceipt::Start { source_id } if !source_id.is_empty());
+        if !valid {
+            return Ok(TransitionOutcome::NoOp);
+        }
+        self.start_root_session(target, receipt, event_ts_ms, now_ms)
+    }
+
+    fn start_root_session(
+        &mut self,
+        target: SessionRef,
+        receipt: EventReceipt,
+        event_ts_ms: i64,
+        now_ms: i64,
+    ) -> Result<TransitionOutcome, DomainError> {
         let mut state = SessionState::new(target.clone())?;
-        if !matches!(target.key.host, HostIdentity::Root(_))
-            || !matches!(&receipt, EventReceipt::Start { source_id } if !source_id.is_empty())
-            || !valid_event_time(event_ts_ms, now_ms)
-            || target.generation != 1
-            || self.tombstones.contains(&target.key)
-            || self.sessions.contains_key(&target.key)
-            || self
+        let admitted = matches!(target.key.host, HostIdentity::Root(_))
+            && target.generation == 1
+            && valid_event_time(event_ts_ms, now_ms)
+            && !self.tombstones.contains(&target.key)
+            && !self.sessions.contains_key(&target.key)
+            && !self
                 .receipts
-                .contains_key(&(target.key.clone(), receipt.clone()))
-        {
+                .contains_key(&(target.key.clone(), receipt.clone()));
+        if !admitted {
             return Ok(TransitionOutcome::NoOp);
         }
         state.last_activity_ms = now_ms.max(event_ts_ms);
@@ -167,8 +180,60 @@ impl SessionRegistry {
     ) -> Result<TransitionOutcome, DomainError> {
         let expected_receipt = matches!(&receipt, EventReceipt::Invalidate { generation, source_id }
             if *generation == expected_gen && !source_id.is_empty());
-        if !expected_receipt
-            || target.generation != expected_gen
+        if !expected_receipt {
+            return Ok(TransitionOutcome::NoOp);
+        }
+        self.advance_generation(
+            target,
+            expected_gen,
+            receipt,
+            event_ts_ms,
+            now_ms,
+            BindingStatus::Deactivated,
+        )
+    }
+
+    /// Resumes a root session across unverified transcript continuity, advancing generation
+    /// and marking prior non-fresh bindings as `LoadUnknown` (`THM-SM-12`).
+    pub fn resume_session(
+        &mut self,
+        target: &SessionRef,
+        expected_gen: u64,
+        receipt: EventReceipt,
+        event_ts_ms: i64,
+        now_ms: i64,
+    ) -> Result<TransitionOutcome, DomainError> {
+        let valid = matches!(&receipt, EventReceipt::Resume { generation, source_id }
+            if *generation == expected_gen && !source_id.is_empty());
+        if !valid || !matches!(target.key.host, HostIdentity::Root(_)) {
+            return Ok(TransitionOutcome::NoOp);
+        }
+        if self.sessions.contains_key(&target.key) {
+            return self.advance_generation(
+                target,
+                expected_gen,
+                receipt,
+                event_ts_ms,
+                now_ms,
+                BindingStatus::LoadUnknown,
+            );
+        }
+        if expected_gen != 1 {
+            return Ok(TransitionOutcome::NoOp);
+        }
+        self.start_root_session(target.clone(), receipt, event_ts_ms, now_ms)
+    }
+
+    fn advance_generation(
+        &mut self,
+        target: &SessionRef,
+        expected_gen: u64,
+        receipt: EventReceipt,
+        event_ts_ms: i64,
+        now_ms: i64,
+        non_fresh_status: BindingStatus,
+    ) -> Result<TransitionOutcome, DomainError> {
+        if target.generation != expected_gen
             || !self.can_admit(target, &receipt, event_ts_ms, now_ms)
         {
             return Ok(TransitionOutcome::NoOp);
@@ -191,7 +256,7 @@ impl SessionRegistry {
             let next_status = if entry.status == BindingStatus::Fresh {
                 BindingStatus::Fresh
             } else {
-                BindingStatus::Deactivated
+                non_fresh_status.clone()
             };
             let mut reset = BindingRecord::fresh(entry.key.clone(), next_gen);
             reset.status = next_status;

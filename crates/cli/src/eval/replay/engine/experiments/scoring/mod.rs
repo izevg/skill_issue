@@ -14,14 +14,14 @@ use skill_issue_domain::breaker::{
     record_success,
 };
 
-use super::super::stub::{Stub, Trace};
+use super::super::{data::Engine, stub::Trace};
 use super::{Failure, field};
 
 pub(super) use observations::{ranked_metrics, record_partition, thresholds};
 pub(in crate::eval::replay::engine) use paired::observe_pair;
 
 pub(super) struct WireTurn<'a> {
-    pub stub: &'a Stub<'a>,
+    pub engine: &'a Engine<'a>,
     pub model: &'a str,
     pub state: &'a str,
     pub candidates: &'a [ScoredCandidateItem],
@@ -52,7 +52,7 @@ impl WireTurn<'_> {
     fn noul(&self) -> Option<&'static str> {
         for chunk in self.candidates.chunks(NOUL_CHUNK_SIZE) {
             let body = encode_noul_wire_body(self.model, self.state, chunk);
-            match self.stub.send("noul", chunk, 0, &body) {
+            match self.engine.send_wire("noul", chunk, 0, &body) {
                 ScorerWireOutcome::Scores(_) => {}
                 ScorerWireOutcome::Unsupported { .. } => return self.choice_fallback(),
                 failure => return wire_failure(failure),
@@ -64,7 +64,7 @@ impl WireTurn<'_> {
     fn choice_fallback(&self) -> Option<&'static str> {
         for (group, chunk) in self.candidates.chunks(CHOICE_GROUP_SIZE).enumerate() {
             let body = encode_choice_wire_body(self.model, self.state, chunk);
-            let reply = self.stub.send("choice", chunk, group as u32, &body);
+            let reply = self.engine.send_wire("choice", chunk, group as u32, &body);
             if let Some(reason) = wire_failure(reply) {
                 return Some(reason);
             }
@@ -92,12 +92,12 @@ impl WireTurn<'_> {
                 }
             }
             let body = serde_json::json!({"model":self.model, "state":self.state,"questions":{group:question}});
-            if let Some(reason) =
-                wire_failure(
-                    self.stub
-                        .send("choice", &chunk, index as u32, &body.to_string()),
-                )
-            {
+            if let Some(reason) = wire_failure(self.engine.send_wire(
+                "choice",
+                &chunk,
+                index as u32,
+                &body.to_string(),
+            )) {
                 return Ok(Some(reason));
             }
         }

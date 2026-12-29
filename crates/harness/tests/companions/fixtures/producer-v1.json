@@ -10,10 +10,10 @@
       "wal_and_fts_ok": true,
       "db_size_bytes": 1,
       "version": "<version>",
-      "p50_ms": null,
-      "p95_ms": null,
-      "latency_p50_ms": null,
-      "latency_p95_ms": null,
+      "p50_ms": 1,
+      "p95_ms": 1,
+      "latency_p50_ms": 1,
+      "latency_p95_ms": 1,
       "model_pin": "fixture@1.0.0",
       "scorer_host": "127.0.0.1:1",
       "probe_epoch": 0,
@@ -40,8 +40,8 @@
             "unknown": 0,
             "stale": 0
           },
-          "net_tokens_saved_est": 120,
-          "tokens_saved_est": 120,
+          "net_tokens_saved_est": -96,
+          "tokens_saved_est": -96,
           "last_event_at_ms": 1,
           "is_pinned": false,
           "skills": [
@@ -51,10 +51,10 @@
               "delivery_state": "recommended",
               "delivered_via": null,
               "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
-              "last_probability_bps": 8950,
-              "ema_probability_bps": 8700,
-              "last_tier": "optional",
-              "last_reason": "fixture",
+              "last_probability_bps": 8000,
+              "ema_probability_bps": 8000,
+              "last_tier": "required",
+              "last_reason": "required_match",
               "recommended_count": 1,
               "updated_at_ms": 1,
               "pinned": false,
@@ -82,8 +82,8 @@
             "unknown": 0,
             "stale": 0
           },
-          "net_tokens_saved_est": 120,
-          "tokens_saved_est": 120,
+          "net_tokens_saved_est": -96,
+          "tokens_saved_est": -96,
           "last_event_at_ms": 1,
           "is_pinned": false,
           "skills": [
@@ -93,10 +93,10 @@
               "delivery_state": "recommended",
               "delivered_via": null,
               "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
-              "last_probability_bps": 8950,
-              "ema_probability_bps": 8700,
-              "last_tier": "optional",
-              "last_reason": "fixture",
+              "last_probability_bps": 8000,
+              "ema_probability_bps": 8000,
+              "last_tier": "required",
+              "last_reason": "required_match",
               "recommended_count": 1,
               "updated_at_ms": 1,
               "pinned": false,
@@ -108,7 +108,7 @@
           "muted_skills": []
         }
       ],
-      "snapshot_event_seq": 3,
+      "snapshot_event_seq": 7,
       "schema_version": "1",
       "generated_at_ms": 1
     },
@@ -131,8 +131,8 @@
             "unknown": 0,
             "stale": 0
           },
-          "net_tokens_saved_est": 120,
-          "tokens_saved_est": 120,
+          "net_tokens_saved_est": -96,
+          "tokens_saved_est": -96,
           "last_event_at_ms": 1,
           "is_pinned": false,
           "skills": [
@@ -142,10 +142,10 @@
               "delivery_state": "recommended",
               "delivered_via": null,
               "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
-              "last_probability_bps": 8950,
-              "ema_probability_bps": 8700,
-              "last_tier": "optional",
-              "last_reason": "fixture",
+              "last_probability_bps": 8000,
+              "ema_probability_bps": 8000,
+              "last_tier": "required",
+              "last_reason": "required_match",
               "recommended_count": 1,
               "updated_at_ms": 1,
               "pinned": false,
@@ -173,8 +173,8 @@
             "unknown": 0,
             "stale": 0
           },
-          "net_tokens_saved_est": 120,
-          "tokens_saved_est": 120,
+          "net_tokens_saved_est": -96,
+          "tokens_saved_est": -96,
           "last_event_at_ms": 1,
           "is_pinned": false,
           "skills": [
@@ -184,10 +184,10 @@
               "delivery_state": "recommended",
               "delivered_via": null,
               "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
-              "last_probability_bps": 8950,
-              "ema_probability_bps": 8700,
-              "last_tier": "optional",
-              "last_reason": "fixture",
+              "last_probability_bps": 8000,
+              "ema_probability_bps": 8000,
+              "last_tier": "required",
+              "last_reason": "required_match",
               "recommended_count": 1,
               "updated_at_ms": 1,
               "pinned": false,
@@ -199,7 +199,7 @@
           "muted_skills": []
         }
       ],
-      "snapshot_event_seq": 3,
+      "snapshot_event_seq": 7,
       "pruned_through": 0,
       "catalog_revision": 1,
       "library": [
@@ -213,23 +213,23 @@
       ],
       "metrics": {
         "window_hours": 24,
-        "scorer_calls": 0,
-        "abstention_rate": null,
-        "latency_p50_ms": null,
-        "latency_p95_ms": null,
-        "cache_hit_rate": null,
+        "scorer_calls": 2,
+        "abstention_rate": 0,
+        "latency_p50_ms": 1,
+        "latency_p95_ms": 1,
+        "cache_hit_rate": 0,
         "duplicate_suppressions": 0,
-        "static_baseline_est": 240,
-        "runtime_recommendations_est": null,
+        "static_baseline_est": 20,
+        "runtime_recommendations_est": 46,
         "loaded_skills_est": null,
-        "scorer_tokens_est": null,
-        "net_tokens_saved_est": 240,
-        "p50_ms": null,
-        "p95_ms": null
+        "scorer_tokens_est": 166,
+        "net_tokens_saved_est": -192,
+        "p50_ms": 1,
+        "p95_ms": 1
       },
       "health": {
-        "p50_ms": null,
-        "p95_ms": null,
+        "p50_ms": 1,
+        "p95_ms": 1,
         "wal_and_fts_ok": true,
         "indexed_skills": 1,
         "issue_count": 0
@@ -361,6 +361,7 @@
       "readiness_warnings": [
         "DIVERGENT_SKILL_ROOT"
       ],
+      "duplicate_skill_ids": [],
       "generated_at_ms": 1
     },
     "library": {
@@ -388,19 +389,19 @@
     },
     "metrics": {
       "window_hours": 24,
-      "scorer_calls": 0,
-      "abstention_rate": null,
-      "latency_p50_ms": null,
-      "latency_p95_ms": null,
-      "cache_hit_rate": null,
+      "scorer_calls": 2,
+      "abstention_rate": 0,
+      "latency_p50_ms": 1,
+      "latency_p95_ms": 1,
+      "cache_hit_rate": 0,
       "duplicate_suppressions": 0,
-      "static_baseline_est": 240,
-      "runtime_recommendations_est": null,
+      "static_baseline_est": 20,
+      "runtime_recommendations_est": 46,
       "loaded_skills_est": null,
-      "scorer_tokens_est": null,
-      "net_tokens_saved_est": 240,
-      "p50_ms": null,
-      "p95_ms": null,
+      "scorer_tokens_est": 166,
+      "net_tokens_saved_est": -192,
+      "p50_ms": 1,
+      "p95_ms": 1,
       "schema_version": "1",
       "generated_at_ms": 1
     },
@@ -421,8 +422,8 @@
         "unknown": 0,
         "stale": 0
       },
-      "net_tokens_saved_est": 120,
-      "tokens_saved_est": 120,
+      "net_tokens_saved_est": -96,
+      "tokens_saved_est": -96,
       "last_event_at_ms": 1,
       "is_pinned": false,
       "skills": [
@@ -432,10 +433,10 @@
           "delivery_state": "recommended",
           "delivered_via": null,
           "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
-          "last_probability_bps": 8950,
-          "ema_probability_bps": 8700,
-          "last_tier": "optional",
-          "last_reason": "fixture",
+          "last_probability_bps": 8000,
+          "ema_probability_bps": 8000,
+          "last_tier": "required",
+          "last_reason": "required_match",
           "recommended_count": 1,
           "updated_at_ms": 1,
           "pinned": false,
@@ -445,7 +446,7 @@
       "updated_at_ms": 1,
       "pinned_skills": [],
       "muted_skills": [],
-      "snapshot_event_seq": 3,
+      "snapshot_event_seq": 7,
       "schema_version": "1",
       "generated_at_ms": 1
     },
@@ -600,7 +601,8 @@
         ],
         "readiness_warnings": [
           "DIVERGENT_SKILL_ROOT"
-        ]
+        ],
+        "duplicate_skill_ids": []
       },
       "schema_version": "1",
       "generated_at_ms": 1
@@ -730,7 +732,8 @@
       ],
       "readiness_warnings": [
         "DIVERGENT_SKILL_ROOT"
-      ]
+      ],
+      "duplicate_skill_ids": []
     },
     "ok": {
       "schema_version": "1",
@@ -856,7 +859,8 @@
       ],
       "readiness_warnings": [
         "DIVERGENT_SKILL_ROOT"
-      ]
+      ],
+      "duplicate_skill_ids": []
     },
     "skipped": {
       "schema_version": "1",
@@ -982,7 +986,8 @@
       ],
       "readiness_warnings": [
         "DIVERGENT_SKILL_ROOT"
-      ]
+      ],
+      "duplicate_skill_ids": []
     },
     "degraded": {
       "schema_version": "1",
@@ -1109,7 +1114,8 @@
       ],
       "readiness_warnings": [
         "DIVERGENT_SKILL_ROOT"
-      ]
+      ],
+      "duplicate_skill_ids": []
     }
   }
 }

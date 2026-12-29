@@ -39,6 +39,17 @@ pub enum LifecycleEvent {
         /// Authenticated event timestamp in milliseconds.
         event_ts_ms: i64,
     },
+    /// Resume an existing root session with unverified continuity (`source = "resume"`).
+    ResumeSession {
+        /// Target session reference carrying `expected_gen`.
+        session: SessionRef,
+        /// Expected current generation before increment (or 1 when absent).
+        expected_gen: u64,
+        /// Immutable resume occurrence identifier.
+        source_id: String,
+        /// Authenticated event timestamp in milliseconds.
+        event_ts_ms: i64,
+    },
     /// Fork a fresh child session with empty bindings and empty focus.
     ForkSession {
         /// Existing live parent session reference.
@@ -98,6 +109,22 @@ fn lifecycle_command(event: LifecycleEvent) -> (LifecycleTransition, Option<Stri
             event_ts_ms,
         } => (
             LifecycleTransition::Compact {
+                meta: SessionEventMeta {
+                    session,
+                    source_id,
+                    event_ts_ms,
+                },
+                expected_gen,
+            },
+            None,
+        ),
+        LifecycleEvent::ResumeSession {
+            session,
+            expected_gen,
+            source_id,
+            event_ts_ms,
+        } => (
+            LifecycleTransition::Resume {
                 meta: SessionEventMeta {
                     session,
                     source_id,

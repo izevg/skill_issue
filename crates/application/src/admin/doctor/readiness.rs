@@ -1,4 +1,8 @@
-use skill_issue_domain::governor::InvocationConfig;
+use std::collections::BTreeMap;
+
+use skill_issue_domain::{governor::InvocationConfig, safety::SkillIssueCode};
+
+use crate::{ApplicationError, ports::StateStorePort};
 
 use super::ProbeStatus;
 
@@ -33,6 +37,21 @@ pub struct DoctorReport {
     pub remediation_hints: Vec<String>,
     /// Structured readiness warnings.
     pub readiness_warnings: Vec<DoctorReadinessWarning>,
+    /// Scoped duplicate skill identifier diagnostics persisted in `skill_issues`.
+    pub duplicate_skill_ids: Vec<DuplicateSkillDiagnostic>,
+}
+
+/// Scoped duplicate skill identifier diagnostic surfaced by read-only Doctor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateSkillDiagnostic {
+    /// Stable canonical wire code (`"DUPLICATE_SKILL_ID"`).
+    pub code: &'static str,
+    /// Scope root where the collision occurred.
+    pub scope_root_id: String,
+    /// Conflicting resolved skill identifier.
+    pub skill_id: String,
+    /// Sorted conflicting relative paths inside the scope root.
+    pub paths: Vec<String>,
 }
 
 /// Read-only installation and discovery details for a harness and scope.
@@ -46,11 +65,12 @@ pub struct HarnessReadinessRecord {
     pub remediation_hint: Option<String>,
 }
 
-/// Warnings derived from the global root check and harness detection.
+/// Warnings derived from the global root check, duplicate skill IDs, and harness detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoctorReadinessWarning {
     MissingGlobalRoot,
     DivergentSkillRoot,
+    DuplicateSkillId,
 }
 
 impl DoctorReport {
@@ -77,8 +97,55 @@ impl DoctorReport {
             self.readiness_warnings
                 .push(DoctorReadinessWarning::DivergentSkillRoot);
         }
+        if !self.duplicate_skill_ids.is_empty() {
+            self.readiness_warnings
+                .push(DoctorReadinessWarning::DuplicateSkillId);
+            self.remediation_hints.push(
+                "Resolve duplicate skill IDs within the same scope root and re-run skill-issue index refresh."
+                    .into(),
+            );
+        }
         self.remediation_hints.sort_unstable();
         self.remediation_hints.dedup();
         self.harnesses = harnesses;
     }
+}
+
+pub(super) fn collect_duplicate_skill_ids(
+    store: &dyn StateStorePort,
+    project_root: &str,
+) -> Result<Vec<DuplicateSkillDiagnostic>, ApplicationError> {
+    let mut grouped: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for issue in store.list_skill_issues(None)? {
+        if issue.code != SkillIssueCode::DuplicateSkillId {
+            continue;
+        }
+        let Some(skill_id) = issue.skill_id else {
+            continue;
+        };
+        let entry = grouped
+            .entry((issue.scope_root_id.clone(), skill_id.clone()))
+            .or_default();
+        entry.push(issue.path);
+        if let Some((_, winner)) = issue.message.split_once(" shadowed by ") {
+            entry.push(winner.to_owned());
+        } else if let Some(active) = store.load_skill_record(project_root, &skill_id)?
+            && active.key.scope_root_id == issue.scope_root_id
+        {
+            entry.push(active.rel_path);
+        }
+    }
+    Ok(grouped
+        .into_iter()
+        .map(|((scope_root_id, skill_id), mut paths)| {
+            paths.sort_unstable();
+            paths.dedup();
+            DuplicateSkillDiagnostic {
+                code: SkillIssueCode::DuplicateSkillId.wire_code(),
+                scope_root_id,
+                skill_id,
+                paths,
+            }
+        })
+        .collect())
 }

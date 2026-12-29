@@ -24,6 +24,8 @@ async function installedAction(fixture, cleanup) {
 async function exerciseLibrary(page, session, connection) {
   await page.getByLabel('Session', { exact: true }).selectOption(session);
   await page.getByRole('heading', { name: 'Session activity' }).waitFor();
+  const activityRow = page.getByRole('row').filter({ hasText: skill });
+  const routingReason = await activityRow.getByRole('cell', { name: 'required_match', exact: true }).textContent();
   await page.getByRole('button', { name: 'Library', exact: true }).click();
   const row = page.getByRole('row').filter({ hasText: skill });
   const path = 'sessions/' + session;
@@ -37,7 +39,7 @@ async function exerciseLibrary(page, session, connection) {
   await row.getByRole('button', { name: 'Mute', exact: true }).click();
   await row.getByRole('button', { name: 'Unmute', exact: true }).waitFor();
   const afterControls = await api(connection, path);
-  return { before, preview, afterPreview, afterControls };
+  return { before, preview, afterPreview, afterControls, routingReason };
 }
 
 async function performDoctor(page) {
@@ -65,7 +67,7 @@ test('installed T3 preview hands off once and controls a real session from Chrom
   const { page, diagnostics } = await browserPage(cleanup);
   const fixture = await sandbox(cleanup);
   await fixture.run(['index', 'refresh']);
-  const session = seedSession(fixture, {});
+  const session = await seedSession(fixture, {});
   const { action, capability, url } = await installedAction(fixture, cleanup);
   const { token } = JSON.parse(await readFile(join(fixture.cacheDir, 'ui-session.json'), 'utf8'));
   const dashboard = page.locator('#dashboard');
@@ -88,9 +90,12 @@ test('installed T3 preview hands off once and controls a real session from Chrom
   expect(beforeConnect).toEqual({ visible: false, requests: [] });
   expect(unauthenticated.status()).toBe(401);
   expect(Object.hasOwn(denied, 'sessions')).toBe(false);
+  expect(library.routingReason).toBe('required_match');
   expect(library.preview).toBe(skillSource);
   expect(sessionState(library.afterPreview)).toEqual(sessionState(library.before));
-  expect(library.afterControls.skills[0]).toMatchObject({ skill_id: skill, delivery_state: 'recommended', pinned: true, muted: true });
+  expect(library.afterControls.skills[0]).toMatchObject({
+    skill_id: skill, delivery_state: 'recommended', last_reason: 'required_match', pinned: true, muted: true,
+  });
   expect(library.afterControls.counts.delivered).toBe(0);
   expect(result).toBe('fixture@1.0.0 · Reachable at last probe');
   expect(replay.status()).toBe(401);

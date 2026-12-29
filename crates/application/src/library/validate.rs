@@ -1,11 +1,8 @@
 //! Read-only `SKILL.md` validation emitting diagnostics, duplicates, and proposed surgical patches.
 
-use skill_issue_domain::safety::{
-    SkillDiagnostic, SkillIssueCode, SkillIssueSeverity, WalkOutcome, parse_and_validate_skill_md,
-    walk_observations,
-};
+use skill_issue_domain::safety::{SkillDiagnostic, SkillIssueCode, SkillIssueSeverity};
 
-use super::{duplicate_indices, duplicate_message};
+use super::{duplicate_indices, duplicate_message, validate_raw_skill};
 use crate::ApplicationError;
 use crate::ports::{LibraryFsPort, ScopedSkillRoot};
 
@@ -90,18 +87,30 @@ pub fn validate_library(
     let mut rejected_paths = 0_usize;
     let mut total_diagnostics = 0_usize;
     for root in roots {
-        for raw in deps.fs.scan_root(root)? {
-            let walk = walk_observations(
-                raw.root_obj_id,
-                &raw.root_name,
-                &raw.rel_path,
-                &raw.observations,
-            );
-            if !matches!(walk, WalkOutcome::Ok { .. }) {
+        let (raw_files, scan_issues) = deps.fs.scan_root_with_issues(root)?;
+        for issue in scan_issues {
+            total_diagnostics += 1;
+            entries.push(ValidatedSkillEntry {
+                scope_root_id: root.scope_root_id.clone(),
+                rel_path: issue.path,
+                skill_id: issue.skill_id.unwrap_or_default(),
+                scope_priority: root.priority,
+                diagnostics: vec![SkillDiagnostic {
+                    code: issue.code,
+                    severity: issue.severity,
+                    message: issue.message,
+                }],
+                proposed_repair: None,
+                manual_resolution_required: false,
+                recommendable: false,
+                pre_image_sha256: issue.pre_image_sha256,
+            });
+        }
+        for raw in raw_files {
+            let Some(report) = validate_raw_skill(&raw) else {
                 rejected_paths += 1;
                 continue;
-            }
-            let report = parse_and_validate_skill_md(&raw.content, &raw.dir_slug);
+            };
             total_diagnostics += report.diagnostics.len();
             entries.push(ValidatedSkillEntry {
                 scope_root_id: root.scope_root_id.clone(),

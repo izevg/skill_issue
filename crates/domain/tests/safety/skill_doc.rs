@@ -1,4 +1,8 @@
-use skill_issue_domain::safety::{SkillIssueCode, parse_and_validate_skill_md};
+use std::collections::BTreeSet;
+
+use skill_issue_domain::safety::{
+    SkillIssueCode, SkillIssueSeverity, find_missing_resource_refs, parse_and_validate_skill_md,
+};
 
 #[test]
 fn library_diagnostic_wire_codes_round_trip_as_canonical_uppercase() {
@@ -15,6 +19,8 @@ fn library_diagnostic_wire_codes_round_trip_as_canonical_uppercase() {
         (MissingKeywords, "MISSING_KEYWORDS"),
         (OversizedBody, "OVERSIZED_BODY"),
         (MixedLineEndings, "MIXED_LINE_ENDINGS"),
+        (MissingSkillMd, "MISSING_SKILL_MD"),
+        (ResourceMissingRef, "RESOURCE_MISSING_REF"),
     ];
 
     // Act
@@ -227,4 +233,20 @@ fn numeric_description_is_rejected_by_typed_validation() {
 
     // Assert
     assert_eq!(result, Err(SkillIssueCode::InvalidFrontmatter));
+}
+
+#[test]
+fn find_missing_resource_refs_flags_unresolved_relative_links_and_ignores_external_or_fenced() {
+    // Arrange
+    let md = "---\nname: demo\ndescription: Demo.\n---\n\nSee [ok](references/present.md), [broken](references/not-found.md), [ext](https://example.com), [mail](mailto:a@b.c), and [sec](#heading).\n```md\n[ignored](references/in-code.md)\n```\n";
+    let existing = BTreeSet::from(["references/present.md"]);
+
+    // Act
+    let diagnostics = find_missing_resource_refs(md, &existing);
+
+    // Assert
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, SkillIssueCode::ResourceMissingRef);
+    assert_eq!(diagnostics[0].severity, SkillIssueSeverity::Warning);
+    assert!(diagnostics[0].message.contains("references/not-found.md"));
 }

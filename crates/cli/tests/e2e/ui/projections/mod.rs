@@ -1,3 +1,4 @@
+mod diagnostics;
 mod telemetry;
 
 use std::collections::BTreeSet;
@@ -188,5 +189,46 @@ fn duplicate_identity_and_warning_codes_match_across_index_validate_and_ui() -> 
     );
     assert_eq!(index["issues"], validation["issues"]);
     assert_eq!(codes, expected);
+    Ok(())
+}
+
+#[test]
+fn running_ui_refreshes_roots_for_repair_and_reindex_after_global_root_is_created() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let dashboard = Dashboard::start(&sandbox)?;
+    let skill = "---\nid: public-id\ndescription: Added after dashboard start.\n---\n\n# Body\n";
+
+    // Act
+    let doctor_before = dashboard.get("/api/v1/doctor")?.json()?;
+    sandbox.write(".agents/custom-dir/SKILL.md", skill)?;
+    let doctor_after = dashboard.get("/api/v1/doctor")?.json()?;
+    let cli_refresh = json_response(&sandbox.run(&["index", "refresh", "--json"])?)?;
+    let plan_http = dashboard.post_json(
+        "/api/v1/library/repair/plan",
+        1,
+        json!({"scope_root_id":"global","skill_id":"public-id"}),
+        "application/json",
+    )?;
+    let plan = plan_http.json()?;
+    let reindex_accepted = dashboard.post_json(
+        "/api/v1/library/reindex",
+        2,
+        json!({"full":true}),
+        "application/json",
+    )?;
+    let reindex_done = dashboard.wait_operation(&reindex_accepted)?;
+    let cli_status = json_response(&sandbox.run(&["index", "status", "--json"])?)?;
+
+    // Assert
+    assert_eq!(doctor_before["global_root_present"], false);
+    assert_eq!(doctor_after["global_root_present"], true);
+    assert_eq!(cli_refresh["indexed_skills"], 1);
+    assert_eq!(plan_http.status, 200);
+    assert_eq!(plan["status"], "planned");
+    assert_eq!(plan["target"]["skill_id"], "public-id");
+    assert_eq!(reindex_done["status"], "succeeded");
+    assert_eq!(reindex_done["result"]["indexed_skills"], 1);
+    assert_eq!(cli_status["indexed_skills"], 1);
     Ok(())
 }

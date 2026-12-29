@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+pub use super::scoring_types::BindingReason;
 use crate::DomainError;
 use crate::activation::Tier;
 use crate::governor::touch_set::TouchFocus;
@@ -146,6 +147,8 @@ pub enum EventReceipt {
     Fork { generation: u64, child: SessionKey },
     /// Context invalidation advancing generation.
     Invalidate { generation: u64, source_id: String },
+    /// Session resume advancing generation with unverified prior delivery continuity.
+    Resume { generation: u64, source_id: String },
     /// Turn skipped by governor.
     TurnSkipped { generation: u64, turn_seq: u64 },
     /// Turn scored commit.
@@ -277,6 +280,8 @@ pub struct BindingRecord {
     pub applied_seq_floor: u64,
     /// Latest accepted score and eligibility.
     pub score: Option<ScoreObservation>,
+    /// Redacted routing reason for the most recent scoring decision.
+    pub last_reason: Option<BindingReason>,
 }
 
 /// Verified activation result for one catalog binding.
@@ -306,6 +311,7 @@ impl BindingRecord {
             reentry_armed: false,
             applied_seq_floor: 0,
             score: None,
+            last_reason: None,
         }
     }
 }

@@ -255,6 +255,13 @@ fn lifecycle_identity(
             meta.event_ts_ms,
             None,
         ),
+        LifecycleTransition::Resume { meta, expected_gen } => (
+            "resume",
+            &meta.session,
+            encode(&(&meta.source_id, expected_gen))?,
+            meta.event_ts_ms,
+            None,
+        ),
         LifecycleTransition::Fork {
             parent,
             child,
@@ -334,7 +341,9 @@ fn save_lifecycle(
         state::retire(db, &target.key)?;
     }
     match event {
-        LifecycleTransition::Compact { .. } => compact(db, &pk(&target.key)),
+        LifecycleTransition::Compact { .. } | LifecycleTransition::Resume { .. } => {
+            compact(db, &pk(&target.key))
+        }
         LifecycleTransition::Fork { parent, .. } => state::save_receipts(db, registry, &parent.key),
         _ => Ok(()),
     }
