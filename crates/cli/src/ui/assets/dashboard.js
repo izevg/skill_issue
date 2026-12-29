@@ -1,11 +1,41 @@
-export function element(tag, text) {
+export function element(tag, text, className) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
   return node;
 }
 
-function table(columns, records, actions) {
+export function action(label, run, disabled = false, focusKey = label) {
+  const button = element('button', label);
+  button.type = 'button';
+  button.disabled = disabled;
+  button.dataset.focusKey = focusKey;
+  button.addEventListener('click', run);
+  return button;
+}
+
+export function pill(label, tone = '') {
+  return element('span', label, `pill ${tone}`);
+}
+
+function updateCell(cell, value) {
+  if (value instanceof Node) cell.append(value);
+  else cell.textContent = value ?? '—';
+}
+
+export function table(title, columns, records, layout = 'wide') {
+  const frame = element('div', undefined, 'table-frame');
+  if (layout === 'wide') {
+    frame.dataset.wide = '';
+    frame.tabIndex = 0;
+    frame.setAttribute('role', 'region');
+    frame.setAttribute('aria-label', title);
+    frame.dataset.focusKey = title;
+  } else {
+    frame.classList.add('library-table');
+  }
   const grid = element('table');
+  grid.setAttribute('aria-label', title);
   const heading = grid.createTHead().insertRow();
   for (const [label] of columns) {
     const cell = element('th', label);
@@ -15,36 +45,40 @@ function table(columns, records, actions) {
   const body = grid.createTBody();
   for (const record of records) {
     const row = body.insertRow();
-    for (const [, key] of columns) {
-      const value = record[key];
-      const cell = row.insertCell();
-      if (key === 'actions') cell.append(...actions(record));
-      else cell.textContent = value ?? '—';
+    row.classList.toggle('new-event', record.newEvent === true);
+    for (const [, content] of columns) {
+      updateCell(row.insertCell(), typeof content === 'function' ? content(record) : record[content]);
     }
   }
-  return grid;
+  frame.append(grid);
+  return frame;
 }
 
-function section(title, ...contents) {
-  const area = element('section');
-  area.append(element('h2', title), ...contents);
+export function panel(title, content, control) {
+  const area = element('section', undefined, 'panel');
+  const heading = element('div', undefined, 'panel-header');
+  heading.append(element('h2', title));
+  if (control) heading.append(control);
+  area.append(heading, content);
   return area;
 }
 
-function action(label, run, disabled = false) {
-  const button = element('button', label);
-  button.type = 'button';
-  button.disabled = disabled;
-  button.addEventListener('click', run);
-  return button;
+export function emptyState(title, hint) {
+  const area = element('div', undefined, 'empty-state');
+  area.append(element('p', title, 'empty-title'), element('p', hint, 'muted'));
+  return area;
 }
 
-function doctorControl(state, client) {
+export function sessionLabel(session) {
+  return [session.harness_id, session.host_session_id, session.child_id_opt].filter(Boolean).join(' / ');
+}
+
+export function doctorControl(state, client) {
   return action(state.runningDoctor ? 'Running Doctor…' : 'Run Doctor',
-    client.runDoctor, state.runningDoctor);
+    client.runDoctor, state.runningDoctor, 'doctor');
 }
 
-function probeText(doctor, health) {
+export function probeText(doctor, health) {
   if (health.circuit_breaker === 'open') return 'Circuit breaker open';
   const probe = doctor?.probe;
   if (probe?.status === 'ok') return 'Reachable at last probe';
@@ -52,114 +86,124 @@ function probeText(doctor, health) {
   return 'Awaiting a live probe';
 }
 
-function diagnosticDetails(report) {
-  const details = element('details');
-  details.append(element('summary', 'Doctor report'), element('pre', JSON.stringify(report, null, 2)));
-  return details;
+const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
+const displayNumber = value => value == null ? '—' : number.format(value);
+
+function metric(title, ...content) {
+  const card = element('section', undefined, 'metric');
+  card.append(element('h2', title), ...content);
+  return card;
 }
 
-function liveEvents(events) {
+function latency(value) {
+  return value == null ? '—' : `${displayNumber(value)} ms`;
+}
+
+function metrics(state, client) {
+  const { health, doctor } = state;
+  const scorer = health.model_pin ?? 'Model pin unavailable';
+  const issues = health.issue_count === 1 ? 'issue' : 'issues';
+  const strip = element('div', undefined, 'metrics');
+  strip.append(
+    metric('Scorer', element('p', `${scorer} · ${probeText(doctor, health)}`, 'scorer-detail'),
+      doctorControl(state, client)),
+    metric('Library', element('p', displayNumber(health.indexed_skills), 'metric-value metric-number'),
+      element('p', 'Indexed skills', 'metric-description'),
+      pill(`${displayNumber(health.issue_count)} ${issues}`, health.issue_count ? 'issue' : '')),
+    metric('Latency', element('p', latency(health.p50_ms), 'metric-value metric-number'),
+      element('p', `p50 · p95 ${latency(health.p95_ms)}`, 'metric-description metric-number')),
+    metric('Sessions', element('p', displayNumber(state.sessions.length), 'metric-value metric-number'),
+      element('p', 'Recorded sessions', 'metric-description')),
+  );
+  return strip;
+}
+
+function liveEvents(state) {
   const columns = [
     ['Sequence', 'id'], ['Event', 'type'], ['Skill', 'skill'], ['Delivery', 'delivery'],
   ];
-  return section('Live events', events.length
-    ? table(columns, events.slice().reverse())
-    : element('p', 'Waiting for new events.'));
-}
-
-function overview(state, client) {
-  const { session, health, doctor } = state;
-  const scorer = health.model_pin ?? 'Model pin unavailable';
-  const summary = section('Scorer', element('p', `${scorer} · ${probeText(doctor, health)}`),
-    doctorControl(state, client));
-  if (doctor) summary.append(diagnosticDetails(doctor));
-  const events = liveEvents(state.events);
-  if (!session) return [summary, element('p', 'Select a session to see its skills and token savings.'), events];
-
-  const savings = session.net_tokens_saved_est ?? 'Unavailable';
-  const skills = session.skills.length ? table([
-    ['Skill', 'skill_id'], ['Scope', 'scope_root_id'], ['Delivery', 'delivery_state'],
-    ['Delivered via', 'delivered_via'], ['Score (bps)', 'last_probability_bps'],
-    ['Smoothed score (bps)', 'ema_probability_bps'], ['Routing reason', 'last_reason'],
-  ], session.skills) : element('p', 'This session has no tracked skills.');
-  return [summary, section('Session activity',
-    element('p', `Phase: ${session.active_phase} · Estimated net tokens saved: ${savings}`), skills), events];
-}
-
-function setting(session, field, skill) {
-  return session?.[field]?.some(([root, id]) => root === skill.scope_root_id && id === skill.skill_id);
-}
-
-function libraryActions(skill, state, client) {
-  const available = skill.available && !!skill.skill_id;
-  const pinned = !!setting(state.session, 'pinned_skills', skill);
-  const muted = !!setting(state.session, 'muted_skills', skill);
-  const disabled = !available || !state.session;
-  return [
-    action('Preview', () => client.inspect('preview', skill), !available),
-    action(pinned ? 'Unpin' : 'Pin', () => client.toggle(state.session, skill, 'pin', !pinned), disabled),
-    action(muted ? 'Unmute' : 'Mute', () => client.toggle(state.session, skill, 'mute', !muted), disabled),
-    ...(skill.validation_issues.length && skill.skill_id
-      ? [action('Repair plan', () => client.inspect('repair', skill))] : []),
-  ];
-}
-
-function library(state, client) {
-  const records = state.skills.map(skill => ({
-    ...skill,
-    issues: skill.validation_issues.map(issue => `${issue.code} (${issue.severity})`).join(', '),
+  const rows = state.events.slice().reverse().map(event => ({
+    ...event, newEvent: state.newEvents?.has(event.id),
   }));
-  if (!records.length) return [element('p', 'No indexed skills for this project.')];
-  return [table([
-    ['Skill', 'name'], ['ID', 'skill_id'], ['Scope', 'scope_root_id'],
-    ['Path', 'path'], ['Fingerprint', 'content_fingerprint'], ['Validation', 'issues'],
-    ['Actions', 'actions'],
-  ], records, skill => libraryActions(skill, state, client))];
+  const content = rows.length ? table('Live event log', columns, rows) :
+    emptyState('Waiting for new events', 'New recommendations and deliveries appear here as they happen.');
+  return panel('Live events', content);
 }
 
-function worktrees(state) {
+function sessionPicker(sessions, client) {
+  if (!sessions.length) {
+    return emptyState('No recorded sessions',
+      'Start a session in a configured harness. It will appear when skill-issue records activity.');
+  }
+  const empty = emptyState('Choose a recent session',
+    'Inspect its routing decisions, delivery counts, and estimated token savings.');
+  const choices = element('ul', undefined, 'session-cards');
+  const recent = sessions.toSorted((left, right) => right.updated_at_ms - left.updated_at_ms);
+  for (const session of recent.slice(0, 4)) {
+    const item = element('li');
+    item.append(action(sessionLabel(session), () => client.openSession(session.session_pk),
+      false, `session:${session.session_pk}`));
+    choices.append(item);
+  }
+  empty.append(choices);
+  return empty;
+}
+
+const deliveryLabels = {
+  recommended: 'Recommended', load_requested: 'Load requested',
+  delivered: 'Delivered', unknown: 'Unknown delivery', stale: 'Stale',
+};
+
+function sessionSummary(session) {
+  const summary = element('div', undefined, 'session-summary');
+  const deliveries = element('div', undefined, 'delivery-counts');
+  for (const [field, label] of Object.entries(deliveryLabels)) {
+    const count = session.counts?.[field];
+    if (count != null) deliveries.append(pill(`${label} ${displayNumber(count)}`));
+  }
+  summary.append(pill(session.active_phase ?? 'Phase unavailable'),
+    element('p', `Est. net tokens saved ${displayNumber(session.net_tokens_saved_est)}`, 'session-savings'),
+    deliveries);
+  return summary;
+}
+
+function score(value, label, skill) {
+  if (value == null) return '—';
+  const percent = value / 100;
+  const bar = element('progress');
+  bar.max = 100;
+  bar.value = percent;
+  bar.setAttribute('aria-label', `${label} for ${skill}`);
+  const result = element('span', undefined, 'score');
+  result.append(element('span', `${displayNumber(percent)}%`), bar);
+  return result;
+}
+
+function sessionActivity(session) {
+  const activity = element('div');
+  const summary = element('div', undefined, 'panel-body');
+  summary.append(sessionSummary(session));
   const columns = [
-    ['Worktree', 'worktree_path'], ['Harness', 'harness_id'], ['Session', 'host_session_id'],
-    ['Child', 'child_id_opt'], ['Phase', 'active_phase'], ['Generation', 'context_generation'],
+    ['Skill', 'skill_id'], ['Scope', 'scope_root_id'], ['Delivery', 'delivery_state'],
+    ['Delivered via', 'delivered_via'],
+    ['Score', row => score(row.last_probability_bps, 'Score', row.skill_id)],
+    ['Smoothed score', row => score(row.ema_probability_bps, 'Smoothed score', row.skill_id)],
+    ['Routing reason', 'last_reason'],
   ];
-  return [state.sessions.length ? table(columns, state.sessions) : element('p', 'No worktree sessions yet.')];
+  const rows = session.skills.length ? table('Session skills', columns, session.skills) :
+    emptyState('No tracked skills', 'Routing decisions will appear here when this session evaluates skills.');
+  activity.append(summary, rows);
+  return activity;
 }
 
-function readiness(report) {
-  if (!report) return element('p', 'Doctor report unavailable.');
-  const contents = [element('p', report.global_root_present ? 'Global skill root available' : 'Global skill root missing')];
-  if (report.harnesses?.length) {
-    const rows = report.harnesses.map(item => ({
-      ...item, detected: item.detected ? 'Yes' : 'No', installed: item.installed ? 'Yes' : 'No',
-      roots: item.divergent_skill_roots.join(', '),
-    }));
-    contents.push(table([
-      ['Harness', 'harness_id'], ['Scope', 'scope'], ['Detected', 'detected'],
-      ['Installed', 'installed'], ['Divergent roots', 'roots'],
-    ], rows));
+function activityContent(state, client) {
+  if (state.session) return sessionActivity(state.session);
+  if (state.loading && !state.sessions.length) {
+    return emptyState('Loading sessions', 'Reading activity from the local session store.');
   }
-  if (report.remediation_hints?.length) {
-    const list = element('ul');
-    list.append(...report.remediation_hints.map(hint => element('li', hint)));
-    contents.push(list);
-  }
-  const fragment = document.createDocumentFragment();
-  fragment.append(...contents);
-  return fragment;
+  return sessionPicker(state.sessions, client);
 }
 
-function setup(state, client) {
-  const { doctor, health, snippet } = state;
-  return [
-    section('Doctor', element('p', probeText(doctor, health)), doctorControl(state, client),
-      readiness(doctor), ...(doctor ? [diagnosticDetails(doctor)] : [])),
-    section('t3.json', element('pre', snippet),
-      action('Copy t3.json', () => client.copy(snippet), !snippet)),
-  ];
-}
-
-const views = { overview, library, worktrees, setup };
-
-export function render(page, state, client) {
-  return views[page](state, client);
+export function overview(state, client) {
+  return [metrics(state, client), panel('Session activity', activityContent(state, client)), liveEvents(state)];
 }

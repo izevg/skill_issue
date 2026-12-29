@@ -6,35 +6,70 @@
   <title>skill-issue</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/views/panels.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header>
-    <img src="/favicon.svg" alt="" width="32" height="32">
-    <h1>skill-issue</h1>
-    <span id="status" role="status"></span>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <img class="brand-mark" src="/favicon.svg" alt="" width="40" height="40">
+      <h1>skill-issue</h1>
+      <div class="topbar-controls">
+        <span id="status" role="status">Awaiting connection</span>
+        <button id="theme" type="button" aria-label="Dark theme" aria-pressed="false">Dark theme</button>
+      </div>
+    </div>
   </header>
-  <main>
-    <form id="handoff" hidden>
-      <label for="capability">Bootstrap capability</label>
-      <input id="capability" type="password" required autocomplete="off" spellcheck="false"
-        aria-describedby="handoff-help">
-      <button type="submit">Connect</button>
-      <p id="handoff-help">Paste the one-use capability printed by the dashboard command.</p>
-    </form>
-    <nav aria-label="Dashboard sections" hidden>
-      <button data-page="overview" aria-current="page">Overview</button>
-      <button data-page="library">Library</button>
-      <button data-page="worktrees">Worktrees</button>
-      <button data-page="setup">Setup &amp; Config</button>
+  <div class="navigation" hidden>
+    <nav class="shell" aria-label="Dashboard sections">
+      <button type="button" data-page="overview" aria-current="page">Overview</button>
+      <button type="button" data-page="library">Library</button>
+      <button type="button" data-page="worktrees">Worktrees</button>
+      <button type="button" data-page="setup">Setup &amp; Config</button>
     </nav>
+  </div>
+  <main class="shell">
+    <div id="welcome" class="welcome" hidden>
+      <form id="handoff" class="handoff" aria-labelledby="handoff-title">
+        <img class="brand-mark" src="/favicon.svg" alt="" width="52" height="52">
+        <h2 id="handoff-title">Connect to the dashboard</h2>
+        <p id="handoff-help">Paste the one-use capability printed by the dashboard command.</p>
+        <label for="capability">Bootstrap capability</label>
+        <input id="capability" type="password" required autocomplete="off" spellcheck="false"
+          placeholder="Paste capability" aria-describedby="handoff-help handoff-error">
+        <p id="handoff-error" role="alert"></p>
+        <button class="primary" type="submit">Connect</button>
+      </form>
+      <div class="welcome-art">
+        <img src="/banner.svg" alt="" width="1774" height="887" fetchpriority="high">
+      </div>
+    </div>
     <section id="dashboard" aria-label="Dashboard data" hidden>
-      <label for="session">Session</label>
-      <select id="session">
-        <option value="">Select a session</option>
-      </select>
-      <div id="details"></div>
-      <section id="inspection" aria-label="Skill inspection" aria-live="polite"></section>
+      <div class="view-header">
+        <h2 id="view-title" tabindex="-1">Overview</h2>
+        <div class="session-control">
+          <label for="session">Session</label>
+          <select id="session">
+            <option value="">Select a session</option>
+          </select>
+        </div>
+      </div>
+      <div id="library-tools" class="library-tools" hidden>
+        <label class="search-field">
+          <span class="visually-hidden">Filter skills</span>
+          <input id="skill-search" type="search" placeholder="Filter skills…" autocomplete="off">
+        </label>
+        <div class="filters" role="group" aria-label="Skill filters">
+          <button type="button" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" data-filter="issues" aria-pressed="false">Issues</button>
+          <button type="button" data-filter="pinned" aria-pressed="false">Pinned</button>
+          <button type="button" data-filter="muted" aria-pressed="false">Muted</button>
+        </div>
+      </div>
+      <div class="workspace">
+        <section id="inspection" aria-label="Skill inspection" aria-live="polite" hidden></section>
+        <div id="details"></div>
+      </div>
       <p id="feedback" role="status"></p>
     </section>
   </main>

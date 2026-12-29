@@ -209,29 +209,54 @@ fn handle(server: &Server, mut stream: TcpStream) -> io::Result<()> {
 }
 
 fn static_content(request: &Request) -> Option<Response> {
+    const HTML: &str = "text/html; charset=utf-8";
+    const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
+    const CSS: &str = "text/css; charset=utf-8";
+    const SVG: &str = "image/svg+xml";
+    const ASSETS: &[(&str, &str, &[u8])] = &[
+        ("/", HTML, include_bytes!("assets/index.html")),
+        ("/app.js", JAVASCRIPT, include_bytes!("assets/app.js")),
+        (
+            "/dashboard.js",
+            JAVASCRIPT,
+            include_bytes!("assets/dashboard.js"),
+        ),
+        ("/app.css", CSS, include_bytes!("assets/app.css")),
+        (
+            "/views/chrome.js",
+            JAVASCRIPT,
+            include_bytes!("assets/views/chrome.js"),
+        ),
+        (
+            "/views/library.js",
+            JAVASCRIPT,
+            include_bytes!("assets/views/library.js"),
+        ),
+        (
+            "/views/operations.js",
+            JAVASCRIPT,
+            include_bytes!("assets/views/operations.js"),
+        ),
+        (
+            "/views/panels.css",
+            CSS,
+            include_bytes!("assets/views/panels.css"),
+        ),
+        (
+            "/favicon.svg",
+            SVG,
+            include_bytes!("../../../../docs/assets/icon.svg"),
+        ),
+        (
+            "/banner.svg",
+            SVG,
+            include_bytes!("../../../../docs/assets/banner.svg"),
+        ),
+    ];
     if request.method != "GET" {
         return None;
     }
-    let (mime, bytes): (&str, &[u8]) = match request.path.as_str() {
-        "/" => (
-            "text/html; charset=utf-8",
-            include_bytes!("assets/index.html"),
-        ),
-        "/app.js" => (
-            "text/javascript; charset=utf-8",
-            include_bytes!("assets/app.js"),
-        ),
-        "/dashboard.js" => (
-            "text/javascript; charset=utf-8",
-            include_bytes!("assets/dashboard.js"),
-        ),
-        "/app.css" => ("text/css; charset=utf-8", include_bytes!("assets/app.css")),
-        "/favicon.svg" => (
-            "image/svg+xml",
-            include_bytes!("../../../../docs/assets/icon.svg"),
-        ),
-        _ => return None,
-    };
+    let &(_, mime, bytes) = ASSETS.iter().find(|(path, _, _)| *path == request.path)?;
     Some(Response {
         status: 200,
         mime,

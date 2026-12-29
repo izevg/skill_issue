@@ -49,6 +49,59 @@ async function performDoctor(page) {
   return page.getByText('fixture@1.0.0 · Reachable at last probe', { exact: true }).textContent();
 }
 
+async function exerciseResponsiveLibrary(page) {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
+  await page.getByRole('button', { name: 'Worktrees', exact: true }).click();
+  await page.getByRole('button', { name: 'Inspect session' }).click();
+  const overview = page.getByRole('button', { name: 'Overview', exact: true });
+  const activeTab = await overview.getAttribute('aria-current');
+  const selected = await page.getByLabel('Session', { exact: true }).inputValue();
+  await page.getByRole('table', { name: 'Session skills' }).getByRole('progressbar').first().waitFor();
+
+  await page.getByRole('button', { name: 'Library', exact: true }).click();
+  const search = page.getByRole('searchbox', { name: 'Filter skills' });
+  await search.fill('no-such-skill');
+  await page.getByText('No matching skills', { exact: true }).waitFor();
+  await search.fill(skill);
+  await page.getByRole('button', { name: 'Issues', exact: true }).click();
+  await page.getByText('No matching skills', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Pinned', exact: true }).click();
+  const preview = page.getByRole('row').filter({ hasText: skill }).getByRole('button', { name: 'Preview', exact: true });
+  await preview.click();
+  const close = page.getByRole('region', { name: 'Skill inspection' }).getByRole('button', { name: 'Close', exact: true });
+  await close.waitFor();
+  const inspector = page.getByRole('region', { name: 'Skill inspection' });
+  const duration = await inspector.evaluate(node => getComputedStyle(node).transitionDuration);
+  await close.press('Escape');
+  await inspector.waitFor({ state: 'hidden' });
+  const restoredFocus = await preview.evaluate(button => button === document.activeElement);
+  await page.getByRole('button', { name: 'Muted', exact: true }).click();
+  await preview.waitFor();
+  const fitsViewport = await page.evaluate(() => document.documentElement.scrollWidth === innerWidth);
+  return { activeTab, selected, duration, restoredFocus, fitsViewport };
+}
+
+async function exerciseConfigAndTheme(page, url) {
+  await page.getByRole('button', { name: 'Setup & Config', exact: true }).click();
+  const snippet = page.getByRole('heading', { name: 't3.json' }).locator('../..').locator('pre');
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: url });
+  await page.getByRole('button', { name: 'Copy t3.json', exact: true }).click();
+  await page.getByText('Copied t3.json', { exact: true }).waitFor();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  const configText = await snippet.textContent();
+
+  const theme = page.getByRole('button', { name: 'Dark theme' });
+  const before = await theme.getAttribute('aria-pressed');
+  await theme.click();
+  const changed = await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme);
+  await page.reload();
+  await page.getByLabel('Bootstrap capability').waitFor();
+  const persisted = await theme.getAttribute('aria-pressed');
+  const reloaded = await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme);
+  return { copied, configText, before, changed, persisted, reloaded };
+}
+
 function sessionState(value) {
   const { generated_at_ms: _, ...state } = value;
   return state;
@@ -84,6 +137,8 @@ test('installed T3 preview hands off once and controls a real session from Chrom
   await page.getByRole('option', { name: 'codex / browser-session' }).waitFor({ state: 'attached' });
   const library = await exerciseLibrary(page, session, { url, token });
   const result = await performDoctor(page);
+  const responsive = await exerciseResponsiveLibrary(page);
+  const config = await exerciseConfigAndTheme(page, url);
   const replay = await page.request.post(url + '/bootstrap', { headers: { Origin: url }, data: { capability } });
   const replayBody = await replay.json();
 
@@ -98,6 +153,11 @@ test('installed T3 preview hands off once and controls a real session from Chrom
   });
   expect(library.afterControls.counts.delivered).toBe(0);
   expect(result).toBe('fixture@1.0.0 · Reachable at last probe');
+  expect(responsive).toEqual({
+    activeTab: 'page', selected: session, duration: '0s', restoredFocus: true, fitsViewport: true,
+  });
+  expect(config).toMatchObject({ before: 'false', changed: 'dark', persisted: 'true', reloaded: 'dark' });
+  expect(config.copied).toBe(config.configText);
   expect(replay.status()).toBe(401);
   expect(Object.hasOwn(replayBody, 'token')).toBe(false);
   expect(diagnostics).toEqual([]);
