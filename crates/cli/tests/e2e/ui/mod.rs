@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 mod controls;
+mod launch;
+mod projections;
 mod security;
 
 use std::{
@@ -8,10 +10,8 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
+    path::PathBuf,
+    process::{ChildStdout, Command, Stdio},
     time::Duration,
 };
 
@@ -24,6 +24,7 @@ struct Dashboard {
     host: String,
     token: String,
     discovery: PathBuf,
+    stdout: BufReader<ChildStdout>,
 }
 
 impl Dashboard {
@@ -33,25 +34,38 @@ impl Dashboard {
         Self::from_command(command)
     }
 
-    fn from_command(mut command: Command) -> TestResult<Self> {
-        let child = command
-            .args(["--port", "0", "--json-ready"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut child = Running(child);
-        let stdout = child.0.stdout.as_mut().ok_or("dashboard stdout pipe")?;
+    fn from_command(command: Command) -> TestResult<Self> {
+        Self::read_ready(Self::spawn_ephemeral(command)?)
+    }
+
+    fn spawn_ephemeral(mut command: Command) -> TestResult<(Running, BufReader<ChildStdout>)> {
+        command.args(["--port", "0", "--json-ready"]);
+        spawn_dashboard(command)
+    }
+
+    fn ready(command: Command) -> TestResult<Self> {
+        Self::read_ready(spawn_dashboard(command)?)
+    }
+
+    fn read_ready((child, mut stdout): (Running, BufReader<ChildStdout>)) -> TestResult<Self> {
         let mut line = String::new();
-        BufReader::new(stdout).read_line(&mut line)?;
+        stdout.read_line(&mut line)?;
         let ready: Value = serde_json::from_str(&line)?;
-        let host = ready["url"]
-            .as_str()
-            .ok_or("dashboard URL")?
-            .strip_prefix("http://")
-            .ok_or("HTTP URL")?
-            .to_owned();
+        if ready["schema_version"] != "1" || ready["pid"] != child.0.id() {
+            return Err("Invalid dashboard ready frame".into());
+        }
+        let url = ready["url"].as_str().ok_or("dashboard URL")?;
         let discovery = PathBuf::from(ready["token_file"].as_str().ok_or("discovery file path")?);
+        Self::from_discovery(child, stdout, url, discovery)
+    }
+
+    fn from_discovery(
+        child: Running,
+        stdout: BufReader<ChildStdout>,
+        url: &str,
+        discovery: PathBuf,
+    ) -> TestResult<Self> {
+        let host = url.strip_prefix("http://").ok_or("HTTP URL")?.to_owned();
         let session: Value = serde_json::from_slice(&fs::read(&discovery)?)?;
         let token = session["token"]
             .as_str()
@@ -62,7 +76,14 @@ impl Dashboard {
             host,
             token,
             discovery,
+            stdout,
         })
+    }
+
+    fn extra_output(&mut self) -> TestResult<String> {
+        let mut remaining = String::new();
+        self.stdout.read_to_string(&mut remaining)?;
+        Ok(remaining)
     }
 
     fn raw(&self, request: &str) -> TestResult<TcpStream> {
@@ -76,11 +97,26 @@ impl Dashboard {
         self.get_with(path, &self.token)
     }
 
+    fn get_unsigned(&self, path: &str) -> TestResult<Http> {
+        self.complete(&format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\n\r\n",
+            self.host
+        ))
+    }
+
     fn get_with(&self, path: &str, token: &str) -> TestResult<Http> {
         self.complete(&format!(
             "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
             self.host, token
         ))
+    }
+
+    fn stream(&self, cursor: &str) -> TestResult<BufReader<TcpStream>> {
+        let socket = self.raw(&format!(
+            "GET /api/v1/events/stream HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nLast-Event-ID: {cursor}\r\n\r\n",
+            self.host, self.token
+        ))?;
+        Ok(BufReader::new(socket))
     }
 
     fn complete(&self, request: &str) -> TestResult<Http> {
@@ -132,43 +168,17 @@ impl Dashboard {
             path, host, token, key, media, length, body
         ))
     }
-
-    fn bootstrap(&self, capability: &str, origin: &str) -> TestResult<Http> {
-        let body = json!({"capability":capability}).to_string();
-        self.complete(&format!(
-            "POST /bootstrap HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            self.host, body.len()
-        ))
-    }
 }
 
-fn browser_launch(sandbox: &Sandbox) -> TestResult<(Command, PathBuf)> {
-    let script =
-        "#!/bin/sh\nprintf '%s' \"$1\" > \"$HANDOFF.tmp\"\n/bin/mv \"$HANDOFF.tmp\" \"$HANDOFF\"\n";
-    let open = sandbox.write("bin/open", script)?;
-    let xdg = sandbox.write("bin/xdg-open", script)?;
-    fs::set_permissions(open, fs::Permissions::from_mode(0o700))?;
-    fs::set_permissions(xdg, fs::Permissions::from_mode(0o700))?;
-    let handoff = sandbox.path().join("browser-url");
-    let mut command = sandbox.command();
-    command
-        .args(["ui", "--open"])
-        .env("PATH", sandbox.path().join("bin"))
-        .env("HANDOFF", &handoff);
-    Ok((command, handoff))
-}
-
-fn browser_url(path: &Path) -> TestResult<String> {
-    (0..100)
-        .find_map(|_| match fs::read_to_string(path) {
-            Ok(url) => Some(Ok(url)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                thread::sleep(Duration::from_millis(10));
-                None
-            }
-            Err(error) => Some(Err(error.into())),
-        })
-        .ok_or("browser launch timeout")?
+fn spawn_dashboard(mut command: Command) -> TestResult<(Running, BufReader<ChildStdout>)> {
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut child = Running(child);
+    let stdout = child.0.stdout.take().ok_or("dashboard stdout pipe")?;
+    Ok((child, BufReader::new(stdout)))
 }
 
 struct Http {
@@ -181,54 +191,6 @@ impl Http {
     fn json(&self) -> TestResult<Value> {
         Ok(serde_json::from_slice(&self.body)?)
     }
-}
-
-#[test]
-fn loopback_discovery_is_private_and_removed_on_graceful_exit() -> TestResult {
-    // Arrange
-    let sandbox = Sandbox::new()?;
-    let mut dashboard = Dashboard::start(&sandbox)?;
-    let mode = fs::metadata(&dashboard.discovery)?.permissions().mode();
-
-    // Act
-    let exit = dashboard.child.stop()?;
-    let removed = !dashboard.discovery.exists();
-
-    // Assert
-    assert_eq!(mode & 0o777, 0o600);
-    assert!(exit.success());
-    assert!(removed);
-    assert!(dashboard.host.starts_with("127.0.0.1:"));
-    Ok(())
-}
-
-#[test]
-fn browser_bootstrap_requires_the_exact_origin_and_is_consumed_once() -> TestResult {
-    // Arrange
-    let sandbox = Sandbox::new()?;
-    let (command, handoff) = browser_launch(&sandbox)?;
-    let dashboard = Dashboard::from_command(command)?;
-    let browser_url = browser_url(&handoff)?;
-    let (url, capability) = browser_url
-        .split_once("/#bootstrap=")
-        .ok_or("fragment handoff")?;
-
-    // Act
-    let wrong_origin = dashboard.bootstrap(capability, "http://localhost")?;
-    let exchange = dashboard.bootstrap(capability, url)?;
-    let browser = exchange.json()?;
-    let bearer = browser["token"].as_str().ok_or("browser bearer")?;
-    let health = dashboard.get_with("/api/v1/health", bearer)?;
-    let replay = dashboard.bootstrap(capability, url)?;
-
-    // Assert
-    assert_eq!(url, format!("http://{}", dashboard.host));
-    assert_eq!(wrong_origin.status, 403);
-    assert_eq!(exchange.status, 200);
-    assert!(bearer != dashboard.token);
-    assert_eq!(health.status, 200);
-    assert_eq!(replay.status, 401);
-    Ok(())
 }
 
 #[test]
@@ -294,33 +256,55 @@ fn dashboard_replays_durable_event_ids_and_detects_a_missing_cursor() -> TestRes
     // Arrange
     let sandbox = Sandbox::new()?;
     sandbox.skill()?;
-    let index = sandbox.run(&["index", "refresh"])?;
+    let index = sandbox.run(&["index", "refresh", "--json"])?;
     let dashboard = Dashboard::start(&sandbox)?;
-    let request = format!(
-        "GET /api/v1/events/stream HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nLast-Event-ID: 0\r\n\r\n",
-        dashboard.host, dashboard.token
-    );
 
     // Act
-    let event = first_durable_id(BufReader::new(dashboard.raw(&request)?))?;
+    let first = first_event(dashboard.stream("0")?)?;
+    let second_index = sandbox.run(&["index", "refresh", "--json"])?;
+    let resumed = first_event(dashboard.stream(&first.0)?)?;
     let resync = dashboard.get("/api/v1/events/stream")?;
     let resync = String::from_utf8(resync.body)?;
 
     // Assert
     assert!(index.status.success());
-    assert_eq!(event.as_deref(), Some("id: 1"));
+    assert!(second_index.status.success());
+    assert_library_event(first, 1);
+    assert_library_event(resumed, 2);
     assert!(resync.starts_with("event: resync_required\n"));
     Ok(())
 }
 
-fn first_durable_id(reader: impl BufRead) -> TestResult<Option<String>> {
-    for line in reader.lines() {
-        let line = line?;
-        if line.starts_with("id: ") {
-            return Ok(Some(line));
-        }
-    }
-    Ok(None)
+fn first_event(reader: impl BufRead) -> TestResult<(String, String, Value)> {
+    let mut lines = reader.lines();
+    lines
+        .by_ref()
+        .find(|line| line.as_ref().is_ok_and(String::is_empty))
+        .ok_or("Missing HTTP header terminator")??;
+    let id = lines.next().ok_or("Missing SSE id")??;
+    let event = lines.next().ok_or("Missing SSE event")??;
+    let data = lines.next().ok_or("Missing SSE data")??;
+    let end = lines.next().ok_or("Missing SSE frame terminator")??;
+    end.is_empty()
+        .then_some(())
+        .ok_or("Invalid SSE frame terminator")?;
+    Ok((
+        id.strip_prefix("id: ").ok_or("Missing id field")?.into(),
+        event,
+        serde_json::from_str(data.strip_prefix("data: ").ok_or("Missing data field")?)?,
+    ))
+}
+
+fn assert_library_event((id, event, data): (String, String, Value), sequence: u64) {
+    assert_eq!(event, "event: library_updated");
+    assert_eq!(id, sequence.to_string());
+    assert_eq!(
+        data,
+        json!({
+            "schema_version":"1","event_type":"library_updated","event_seq":sequence,
+            "catalog_revision":sequence,"session_pk":null,
+        })
+    );
 }
 
 #[test]

@@ -1,8 +1,11 @@
 use serde_json::{Value, json};
 use skill_issue_application::{
     ApplicationError,
-    library::{RepairDeps, RepairMode, RepairOutcome, RepairRequest, repair_skill},
-    ports::{LibraryFsPort, SkillFileTarget},
+    library::{
+        RepairDeps, RepairMode, RepairOutcome, RepairRequest, SkillRepairPlan, plan_skill_repair,
+        repair_skill, resolve_repair_skill,
+    },
+    ports::{ScopedSkillRoot, SkillFileTarget},
     pull::{
         LoadSkillRequest, ReadResourceRequest, SearchRequest, read_skill_resource, search_skills,
         stage_skill_load,
@@ -104,14 +107,30 @@ fn lookup(
     }))
 }
 
-pub(crate) fn load(runtime: &Runtime, skill_id: &str, window: Window) -> Result<Value, Failure> {
+fn load(runtime: &Runtime, skill_id: &str, window: Window) -> Result<Value, Failure> {
+    let project = runtime.project();
+    load_from(
+        runtime,
+        project,
+        runtime.root_for(project, skill_id)?,
+        skill_id,
+        window,
+    )
+}
+
+pub(crate) fn load_from(
+    runtime: &Runtime,
+    project: &str,
+    root: ScopedSkillRoot,
+    skill_id: &str,
+    window: Window,
+) -> Result<Value, Failure> {
     window.validate(262_144)?;
-    let root = runtime.root_for(skill_id)?;
     let output = stage_skill_load(
         &runtime.load(),
         &LoadSkillRequest {
             skill_id: skill_id.into(),
-            project_root: runtime.project().into(),
+            project_root: project.into(),
             root,
             channel: DeliveryChannel::Cli,
             expected_fingerprint: window.expected_fingerprint.clone(),
@@ -153,7 +172,7 @@ fn resource(
     if path.is_none() && section.is_none() {
         return Err(Failure::usage("Specify --path or --section"));
     }
-    let root = runtime.root_for(&skill_id)?;
+    let root = runtime.root_for(runtime.project(), &skill_id)?;
     let result = read_skill_resource(
         &runtime.load(),
         &ReadResourceRequest {
@@ -177,20 +196,29 @@ fn resource(
 }
 
 fn validate(runtime: &Runtime) -> Result<Value, Failure> {
-    let issues: Vec<_> = runtime
+    let issues = collect_issues(runtime)?;
+    Ok(json!({"schema_version":"1","issue_count":issues.len(),"issues":issues}))
+}
+
+pub(super) fn collect_issues(runtime: &Runtime) -> Result<Vec<Value>, Failure> {
+    Ok(runtime
         .store
         .list_skill_issues(None)?
         .iter()
         .map(issue_json)
-        .collect();
-    Ok(json!({"schema_version":"1","issue_count":issues.len(),"issues":issues}))
+        .collect())
 }
 
 pub(crate) fn issue_json(issue: &skill_issue_application::ports::SkillIssueRecord) -> Value {
+    use skill_issue_domain::safety::SkillIssueSeverity;
+    let severity = match issue.severity {
+        SkillIssueSeverity::Error => "error",
+        SkillIssueSeverity::Warning => "warning",
+    };
     json!({
         "scope_root_id":issue.scope_root_id,"path":issue.path,"skill_id":issue.skill_id,
-        "severity":format!("{:?}",issue.severity).to_ascii_lowercase(),
-        "code":format!("{:?}",issue.code),"message":issue.message,"pre_image_sha256":issue.pre_image_sha256,
+        "severity":severity,
+        "code":issue.code.wire_code(),"message":issue.message,"pre_image_sha256":issue.pre_image_sha256,
     })
 }
 
@@ -201,22 +229,35 @@ pub(crate) fn repair(runtime: &Runtime, args: Repair) -> Result<Value, Failure> 
         .find(|candidate| candidate.scope_root_id == args.root)
         .cloned()
         .ok_or_else(|| ApplicationError::SkillNotFound(args.skill.clone()))?;
-    let file = runtime
-        .fs
-        .scan_root(&root)?
-        .into_iter()
-        .find(|file| file.dir_slug == args.skill)
+    let deps = RepairDeps { fs: &runtime.fs };
+    if args.plan || (args.apply && !args.confirm_maintenance) {
+        let plan = plan_skill_repair(&deps, &root, &args.skill)?;
+        if args.apply {
+            return Err(unconfirmed_repair(plan.as_ref()));
+        }
+        return Ok(plan.map_or_else(no_repair, plan_report));
+    }
+    execute_repair(runtime, root, args)
+}
+
+fn execute_repair(
+    runtime: &Runtime,
+    root: ScopedSkillRoot,
+    args: Repair,
+) -> Result<Value, Failure> {
+    let deps = RepairDeps { fs: &runtime.fs };
+    let file = resolve_repair_skill(deps.fs, &root, &args.skill)?
         .ok_or_else(|| ApplicationError::SkillNotFound(args.skill.clone()))?;
     if args.rollback {
         let target = SkillFileTarget {
             scope_root_id: args.root.clone(),
             skill_id: args.skill.clone(),
-            target_rel_path: file.rel_path.clone(),
+            target_rel_path: file.rel_path,
         };
         return rollback(runtime, &args, &target);
     }
     let result = repair_skill(
-        &RepairDeps { fs: &runtime.fs },
+        &deps,
         &RepairRequest {
             root,
             skill_id: args.skill,
@@ -224,27 +265,30 @@ pub(crate) fn repair(runtime: &Runtime, args: Repair) -> Result<Value, Failure> 
             dir_slug: file.dir_slug,
             plan_id: args.plan_id.map(Into::into),
             expected_sha256: args.expect_sha256,
-            mode: if args.apply && args.confirm_maintenance {
-                RepairMode::Apply
-            } else {
-                RepairMode::DryRun
-            },
+            mode: RepairMode::Apply,
         },
     )?;
-    if args.apply && !args.confirm_maintenance {
-        return Err(unconfirmed_repair(&result));
-    }
     repair_report(runtime, result)
 }
 
-fn unconfirmed_repair(result: &RepairOutcome) -> Failure {
-    let RepairOutcome::Planned {
-        plan_id,
-        pre_image_sha256,
-        post_image_sha256,
-        ..
-    } = result
-    else {
+fn plan_report(plan: SkillRepairPlan) -> Value {
+    json!({
+        "schema_version":"1","status":"planned","plan_id":plan.plan_id.as_str(),
+        "pre_image_sha256":plan.pre_image_sha256,"post_image_sha256":plan.post_image_sha256,
+        "proposed_content":plan.proposed_content,"frontmatter_diff":plan.frontmatter_diff,
+        "target":{
+            "scope_root_id":plan.target.scope_root_id,"skill_id":plan.target.skill_id,
+            "rel_path":plan.target.target_rel_path,"canonical_path":plan.canonical_target_path,
+        },
+    })
+}
+
+fn no_repair() -> Value {
+    json!({"schema_version":"1","status":"no_repair_needed"})
+}
+
+fn unconfirmed_repair(plan: Option<&SkillRepairPlan>) -> Failure {
+    let Some(plan) = plan else {
         return Failure::new(
             6,
             "GUARDED_WRITE_REQUIRED",
@@ -255,13 +299,15 @@ fn unconfirmed_repair(result: &RepairOutcome) -> Failure {
         6,
         "GUARDED_WRITE_REQUIRED",
         &format!(
-            "Confirm maintenance before applying repair plan {} (pre-image {pre_image_sha256}, post-image {post_image_sha256})",
-            plan_id.as_str(),
+            "Confirm maintenance before applying repair plan {} (pre-image {}, post-image {})",
+            plan.plan_id.as_str(),
+            plan.pre_image_sha256,
+            plan.post_image_sha256,
         ),
     );
     failure.envelope["error"]["details"] = json!({
-        "plan_id":plan_id.as_str(), "pre_image_sha256":pre_image_sha256,
-        "post_image_sha256":post_image_sha256,
+        "plan_id":plan.plan_id.as_str(),"pre_image_sha256":plan.pre_image_sha256,
+        "post_image_sha256":plan.post_image_sha256,
     });
     failure
 }
@@ -303,17 +349,10 @@ fn rollback(runtime: &Runtime, args: &Repair, target: &SkillFileTarget) -> Resul
 
 fn repair_report(runtime: &Runtime, result: RepairOutcome) -> Result<Value, Failure> {
     Ok(match result {
-        RepairOutcome::NoRepairNeeded => json!({"schema_version":"1","status":"no_repair_needed"}),
-        RepairOutcome::Planned {
-            plan_id,
-            pre_image_sha256,
-            post_image_sha256,
-            proposed_content,
-        } => json!({
-            "schema_version":"1","status":"planned","plan_id":plan_id.as_str(),
-            "pre_image_sha256":pre_image_sha256,"post_image_sha256":post_image_sha256,
-            "proposed_content":proposed_content,
-        }),
+        RepairOutcome::NoRepairNeeded => no_repair(),
+        RepairOutcome::Planned { .. } => {
+            return Err(Failure::unavailable("Unexpected repair plan during apply"));
+        }
         RepairOutcome::Applied {
             plan_id,
             backup_id,

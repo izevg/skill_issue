@@ -14,14 +14,15 @@ use skill_issue_domain::session::{
     DeliveryChannel, HarnessNamespace, PendingSlot, ScopeKey, SessionRef,
 };
 
-use crate::support::loopback_probe;
+use crate::support::{json_response, loopback_probe};
 
-use super::{Dashboard, Http, Sandbox, TestResult};
+use super::{Dashboard, Http, Sandbox, TestResult, launch::available_port};
 
-const REPAIR_PATH: &str = ".agents/skills/repair-fixture/SKILL.md";
-const ORIGINAL: &str = "---\ndescription: Test dashboard repair.\n---\n\n# Repair fixture\n";
+const REPAIR_PATH: &str = ".agents/custom-dir/SKILL.md";
+const ORIGINAL: &str =
+    "---\nid: public-id\ndescription: Test dashboard repair.\n---\n\n# Repair fixture\n";
 
-fn tracked_session(sandbox: &Sandbox) -> TestResult<(SqliteStore, String)> {
+pub(super) fn tracked_session(sandbox: &Sandbox) -> TestResult<(SqliteStore, SessionRef)> {
     let project = dunce::canonicalize(sandbox.project())?
         .to_string_lossy()
         .into_owned();
@@ -62,7 +63,7 @@ fn tracked_session(sandbox: &Sandbox) -> TestResult<(SqliteStore, String)> {
             tool_id: None,
         },
     })?;
-    Ok((store, session_primary_key(&session.key)))
+    Ok((store, session))
 }
 
 #[test]
@@ -71,7 +72,8 @@ fn session_controls_update_both_projections_and_fence_stale_requests() -> TestRe
     let sandbox = Sandbox::new()?;
     sandbox.skill()?;
     sandbox.run(&["index", "refresh"])?;
-    let (_, pk) = tracked_session(&sandbox)?;
+    let (_, session) = tracked_session(&sandbox)?;
+    let pk = session_primary_key(&session.key);
     let dashboard = Dashboard::start(&sandbox)?;
     let base = format!("/api/v1/sessions/{pk}");
     let target = format!("{base}/skills/global/pdf-extract");
@@ -184,7 +186,7 @@ fn issue_only_catalog_lists_invalid_and_blank_description_documents() -> TestRes
     assert_eq!(missing["scope_root_id"], "global");
     assert_eq!(
         missing["validation_issues"][0]["code"],
-        "InvalidFrontmatter"
+        "INVALID_FRONTMATTER"
     );
     assert_eq!(blank["description"], "");
     assert_eq!(blank["available"], false);
@@ -202,7 +204,7 @@ fn repair_plan(dashboard: &Dashboard) -> TestResult<Value> {
         .post_json(
             "/api/v1/library/repair/plan",
             1,
-            json!({"scope_root_id":"global","skill_id":"repair-fixture"}),
+            json!({"scope_root_id":"global","skill_id":"public-id"}),
             " Application/JSON \t; charset=utf-8",
         )?
         .json()
@@ -210,7 +212,7 @@ fn repair_plan(dashboard: &Dashboard) -> TestResult<Value> {
 
 fn repair_body(plan: &Value, confirmed: bool) -> Value {
     json!({
-        "scope_root_id":"global","skill_id":"repair-fixture",
+        "scope_root_id":"global","skill_id":"public-id",
         "plan_id":plan["plan_id"],"expect_sha256":plan["pre_image_sha256"],
         "confirm_maintenance":confirmed,
     })
@@ -271,26 +273,56 @@ fn confirmed_ui_repair_and_rollback_publish_durable_job_results() -> TestResult 
     let sandbox = Sandbox::new()?;
     let path = sandbox.write(REPAIR_PATH, ORIGINAL)?;
     let dashboard = Dashboard::start(&sandbox)?;
-    let plan = repair_plan(&dashboard)?;
 
     // Act
+    let mut plan = repair_plan(&dashboard)?;
+    let cli = sandbox.run(&[
+        "skills",
+        "repair",
+        "--root",
+        "global",
+        "--skill",
+        "public-id",
+        "--plan",
+        "--json",
+    ])?;
+    let cli_report = json_response(&cli)?;
+    plan.as_object_mut()
+        .ok_or("Repair plan object")?
+        .remove("generated_at_ms");
+    let canonical = dunce::canonicalize(&path)?;
     let apply = dashboard.post("/api/v1/library/repair/apply", 2, repair_body(&plan, true))?;
     let applied = completed(&dashboard, &apply)?;
     let repaired = fs::read_to_string(&path)?;
     let rollback = dashboard.post("/api/v1/library/repair/rollback", 3, json!({
-        "scope_root_id":"global","skill_id":"repair-fixture","backup_id":applied["result"]["backup_id"],
+        "scope_root_id":"global","skill_id":"public-id","backup_id":applied["result"]["backup_id"],
         "confirm_maintenance":true,
     }))?;
     let restored = completed(&dashboard, &rollback)?;
+    let live = fs::read_to_string(path)?;
 
     // Assert
+    assert_eq!(cli.status.code(), Some(0));
+    assert_eq!(plan, cli_report);
+    assert_eq!(
+        plan["target"],
+        json!({
+            "scope_root_id":"global","skill_id":"public-id","rel_path":"custom-dir/SKILL.md",
+            "canonical_path":canonical,
+        })
+    );
+    let diff = plan["frontmatter_diff"]
+        .as_str()
+        .ok_or("Frontmatter diff")?;
+    assert!(diff.contains("+name:"));
+    assert!(!diff.contains("# Repair fixture"));
     assert_eq!([apply.status, rollback.status], [202, 202]);
     assert_eq!(applied["status"], "succeeded");
     assert_eq!(applied["result"]["status"], "applied");
     assert_eq!(plan["proposed_content"], repaired);
     assert_eq!(restored["status"], "succeeded");
     assert_eq!(restored["result"]["status"], "rolled_back");
-    assert_eq!(fs::read_to_string(path)?, ORIGINAL);
+    assert_eq!(live, ORIGINAL);
     Ok(())
 }
 
@@ -337,7 +369,9 @@ fn dashboard_launch_recovers_interrupted_jobs_to_needs_confirmation() -> TestRes
         .ok_or("Missing claimed operation")?;
 
     // Act
-    let dashboard = Dashboard::start(&sandbox)?;
+    let mut command = sandbox.command();
+    command.args(["ui", "--port", &available_port()?, "--json-ready"]);
+    let dashboard = Dashboard::ready(command)?;
     let operation = dashboard.get("/api/v1/operations/interrupted-op")?;
     let body = operation.json()?;
 

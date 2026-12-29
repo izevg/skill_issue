@@ -17,10 +17,7 @@ use crate::{
 type Apply = fn(&Plan, ApplyGuard<'_>) -> skill_issue_setup::Result<()>;
 
 fn setup_env() -> Result<Env, Failure> {
-    Ok(Env {
-        data_dir: Some(Local::discover()?.paths.data_dir),
-        ..Env::from_process()
-    })
+    Local::discover()?.setup_env()
 }
 
 fn plan_json(plan: &Plan) -> Value {

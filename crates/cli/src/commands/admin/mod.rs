@@ -4,10 +4,13 @@ use std::{fs, io, path::Path};
 
 use serde_json::{Value, json};
 use skill_issue_adapters::sqlite_store::{
-    SessionSkillSettings, UiSkillMetadata, UiSnapshot, session_primary_key,
+    SessionSkillSettings, UiSessionSummary, UiSkillMetadata, UiSnapshot, session_primary_key,
 };
 use skill_issue_application::{library::index_library, ports::StateStorePort};
-use skill_issue_domain::session::{BindingStatus, HostIdentity, SessionState};
+use skill_issue_domain::{
+    breaker::BreakerMode,
+    session::{BindingStatus, HostIdentity, SessionState},
+};
 
 use crate::{
     args::{Cache, Index, Session},
@@ -21,7 +24,11 @@ pub(super) use doctor::doctor_command;
 pub(super) fn index(action: Index) -> Result<ResultOutput, Failure> {
     let runtime = Runtime::open(Local::discover()?)?;
     let result = match action {
-        Index::Refresh { full, .. } => index_refresh(&runtime, full)?,
+        Index::Refresh { full, .. } => {
+            let mut report = index_refresh(&runtime, full)?;
+            report["issues"] = json!(super::skills::collect_issues(&runtime)?);
+            report
+        }
         Index::Status { .. } => index_status(&runtime)?,
     };
     Ok(result.into())
@@ -125,6 +132,8 @@ pub(crate) fn session_status(state: &SessionState, snapshot: &UiSnapshot) -> Val
     let (host, child) = host_tuple(state);
     let settings = snapshot.skill_settings.get(&session_pk);
     let metadata = snapshot.skill_metadata.get(&session_pk);
+    let summary = snapshot.session_summaries.get(&session_pk);
+    let savings = summary.and_then(|row| row.net_tokens_saved_est);
     let bindings: Vec<_> = state
         .bindings
         .values()
@@ -134,9 +143,31 @@ pub(crate) fn session_status(state: &SessionState, snapshot: &UiSnapshot) -> Val
         "session_pk":session_pk,"harness_id":session.key.harness.canonical_id(),
         "host_session_id":host,"child_id_opt":child,"project_key":session.scope.project_root,
         "worktree_path":session.scope.worktree_id,"context_generation":session.generation,
-        "parent_session_pk":state.parent_key.as_ref().map(skill_issue_adapters::sqlite_store::session_primary_key),
-        "is_pinned":state.pinned,"updated_at_ms":state.last_activity_ms,"skills":bindings,
+        "parent_session_pk":summary.and_then(|row| row.parent_session_pk.as_deref()),
+        "active_phase":summary.map(|row| row.active_phase.as_str()),
+        "counts":summary.map(delivery_counts),
+        "net_tokens_saved_est":savings,"tokens_saved_est":savings,
+        "last_event_at_ms":summary.and_then(|row| row.last_event_at_ms),
+        "is_pinned":state.pinned,"skills":bindings,
+        "updated_at_ms":summary.map_or(state.last_activity_ms, |row| row.updated_at_ms),
+        "pinned_skills":settings.map(|row| &row.pinned),
+        "muted_skills":settings.map(|row| &row.muted),
     })
+}
+
+fn delivery_counts(row: &UiSessionSummary) -> Value {
+    json!({
+        "recommended":row.recommended_count,"load_requested":row.load_requested_count,
+        "delivered":row.delivered_count,"unknown":row.unknown_count,"stale":row.deactivated_count,
+    })
+}
+
+pub(crate) fn breaker_label(mode: BreakerMode) -> &'static str {
+    match mode {
+        BreakerMode::Closed => "closed",
+        BreakerMode::Open => "open",
+        BreakerMode::HalfOpen(_) => "half_open",
+    }
 }
 
 fn host_tuple(state: &SessionState) -> (&str, Option<&str>) {

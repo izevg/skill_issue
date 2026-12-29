@@ -8,10 +8,10 @@ use crate::{
     output::{Failure, ResultOutput},
 };
 
-pub(crate) use admin::{doctor, index_refresh, index_status, session_status};
+pub(crate) use admin::{breaker_label, doctor, index_refresh, index_status, session_status};
 pub(crate) use host::{hook, mcp};
 pub(crate) use maintenance::ui_installer;
-pub(crate) use skills::{issue_json, load, repair};
+pub(crate) use skills::{issue_json, load_from, repair};
 
 pub(crate) fn run(command: Command) -> Result<ResultOutput, Failure> {
     match command {

@@ -1,12 +1,12 @@
 mod catalog;
 
 use serde_json::{Value, json};
+use skill_issue_adapters::sqlite_store::LatencyPercentiles;
 use skill_issue_application::ports::{ConfigPort, StateStorePort};
-use skill_issue_domain::breaker::BreakerMode;
 
 use crate::{
     args::{Doctor, Window},
-    commands::{doctor, index_status, load, session_status},
+    commands::{breaker_label, doctor, index_status, load_from, session_status},
     output::Failure,
     runtime::Runtime,
 };
@@ -16,7 +16,7 @@ use super::{
         Server,
         http::{Request, Response},
     },
-    PRINCIPAL, missing,
+    missing,
 };
 
 pub(super) fn read(server: &Server, request: &Request) -> Result<Response, Failure> {
@@ -29,18 +29,24 @@ pub(super) fn read(server: &Server, request: &Request) -> Result<Response, Failu
         }
         "/api/v1/skills" => catalog::read(runtime, request),
         "/api/v1/doctor" => doctor(runtime, Doctor::default()),
+        "/api/v1/setup/t3" => t3_config(),
         "/api/v1/metrics/summary" => metrics(runtime, request),
-        _ => return targeted(runtime, &request.path),
+        _ => return targeted(server, request),
     };
     value.map(|value| Response::json(200, value))
 }
 
-fn targeted(runtime: &Runtime, path: &str) -> Result<Response, Failure> {
-    let parts: Vec<_> = path.split('/').collect();
+fn targeted(server: &Server, request: &Request) -> Result<Response, Failure> {
+    let runtime = &server.runtime;
+    let parts: Vec<_> = request.path.split('/').collect();
     let value = match parts.as_slice() {
         ["", "api", "v1", "sessions", id] => session_detail(runtime, id),
-        ["", "api", "v1", "skills", root, skill, "preview"] => preview(runtime, root, skill),
-        ["", "api", "v1", "operations", id] => Ok(runtime.store.ui_operation(PRINCIPAL, id)?),
+        ["", "api", "v1", "skills", root, skill, "preview"] => {
+            preview(runtime, request, root, skill)
+        }
+        ["", "api", "v1", "operations", id] => Ok(runtime
+            .store
+            .ui_operation(&server.operations.principal, id)?),
         _ => Ok(None),
     };
     Ok(value?.map_or_else(missing, |value| Response::json(200, value)))
@@ -58,18 +64,55 @@ fn session_detail(runtime: &Runtime, id: &str) -> Result<Option<Value>, Failure>
     }))
 }
 
-fn preview(runtime: &Runtime, root: &str, skill: &str) -> Result<Option<Value>, Failure> {
-    if runtime.root_for(skill)?.scope_root_id != root {
+fn t3_config() -> Result<Value, Failure> {
+    let snippet = skill_issue_setup::print_t3_json(skill_issue_setup::DEFAULT_T3_PORT)?;
+    Ok(json!({"snippet":snippet}))
+}
+
+fn preview(
+    runtime: &Runtime,
+    request: &Request,
+    root: &str,
+    skill: &str,
+) -> Result<Option<Value>, Failure> {
+    let project = request
+        .query
+        .get("project_key")
+        .map_or(runtime.project(), String::as_str);
+    let resolved = runtime.root_for(project, skill)?;
+    if resolved.scope_root_id != root {
         return Ok(None);
     }
-    let mut value = load(runtime, skill, Window::default())?;
+    let window = Window {
+        offset_bytes: query_number(request, "offset_bytes")?.unwrap_or_default(),
+        max_bytes: query_number(request, "max_bytes")?,
+        expected_fingerprint: request.query.get("expected_fingerprint").cloned(),
+    };
+    let mut value = load_from(runtime, project, resolved, skill, window)?;
     value["read_only"] = json!(true);
     Ok(Some(value))
+}
+
+fn query_number<T: std::str::FromStr>(request: &Request, key: &str) -> Result<Option<T>, Failure> {
+    request
+        .query
+        .get(key)
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|_| Failure::usage("Invalid dashboard query value"))
+        })
+        .transpose()
 }
 
 fn health(runtime: &Runtime) -> Result<Value, Failure> {
     let mut value = index_status(runtime)?;
     value["version"] = json!(crate::VERSION);
+    let latency = runtime.store.ui_scorer_latency(24)?;
+    value["p50_ms"] = json!(latency.p50_ms);
+    value["p95_ms"] = json!(latency.p95_ms);
+    value["latency_p50_ms"] = value["p50_ms"].clone();
+    value["latency_p95_ms"] = value["p95_ms"].clone();
     let endpoint = match runtime.local.config.load_endpoint_config() {
         Ok(endpoint) => endpoint,
         Err(error) => {
@@ -87,11 +130,7 @@ fn health(runtime: &Runtime) -> Result<Value, Failure> {
             .and_then(|(_, authority)| authority.split('/').next())
     );
     value["probe_epoch"] = json!(breaker.epoch);
-    value["circuit_breaker"] = json!(match breaker.mode {
-        BreakerMode::Closed => "closed",
-        BreakerMode::Open => "open",
-        BreakerMode::HalfOpen(_) => "half_open",
-    });
+    value["circuit_breaker"] = json!(breaker_label(breaker.mode));
     value["degraded_reasons"] = json!([]);
     Ok(value)
 }
@@ -111,7 +150,8 @@ fn snapshot(runtime: &Runtime, pk: Option<&str>) -> Result<Value, Failure> {
     Ok(json!({
         "sessions":sessions,"snapshot_event_seq":snapshot.snapshot_event_seq,
         "pruned_through":snapshot.pruned_through,"catalog_revision":snapshot.catalog_revision,
-        "library":catalog,"metrics":dashboard.metrics,"health":{
+        "library":catalog,"metrics":metric_latency(dashboard.metrics, dashboard.scorer_latency),"health":{
+            "p50_ms":dashboard.scorer_latency.p50_ms,"p95_ms":dashboard.scorer_latency.p95_ms,
             "wal_and_fts_ok":dashboard.health.wal_and_fts_ok,
             "indexed_skills":dashboard.health.indexed_skills,"issue_count":dashboard.health.issue_count,
         },
@@ -134,17 +174,27 @@ fn sessions(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {
 }
 
 fn bounded(request: &Request, key: &str, default: usize, max: usize) -> Result<usize, Failure> {
-    request.query.get(key).map_or(Ok(default), |value| {
-        let error = || Failure::usage("Invalid dashboard query value");
-        let number = value.parse::<usize>().map_err(|_| error())?;
-        (1..=max)
-            .contains(&number)
-            .then_some(number)
-            .ok_or_else(error)
-    })
+    let number = query_number(request, key)?.unwrap_or(default);
+    (1..=max)
+        .contains(&number)
+        .then_some(number)
+        .ok_or_else(|| Failure::usage("Invalid dashboard query value"))
 }
 
 fn metrics(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {
-    let hours = bounded(request, "window_hours", 24, 24 * 30)?;
-    Ok(runtime.store.ui_metrics(hours as u64)?)
+    let hours = bounded(request, "window_hours", 24, 24 * 30)? as u64;
+    Ok(metric_latency(
+        runtime.store.ui_metrics(hours)?,
+        runtime.store.ui_scorer_latency(hours)?,
+    ))
+}
+
+fn metric_latency(mut metrics: Value, scorer: LatencyPercentiles) -> Value {
+    let p50 = metrics["latency_p50_ms"].as_f64().or(scorer.p50_ms);
+    let p95 = metrics["latency_p95_ms"].as_f64().or(scorer.p95_ms);
+    metrics["p50_ms"] = json!(p50);
+    metrics["latency_p50_ms"] = json!(p50);
+    metrics["p95_ms"] = json!(p95);
+    metrics["latency_p95_ms"] = json!(p95);
+    metrics
 }

@@ -1,8 +1,7 @@
+mod discovery;
+
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
-    process::{self, Command, Stdio},
+    process::{Command, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -10,11 +9,12 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::json;
-use skill_issue_adapters::clock::SystemClock;
-use skill_issue_application::ports::ClockPort;
 use subtle::ConstantTimeEq;
 
-use crate::output::{Failure, diagnostic, write, write_json};
+use crate::output::Failure;
+
+pub(super) use discovery::Discovery;
+pub(super) use discovery::lock_file;
 
 use super::http::{Request, Response};
 
@@ -30,6 +30,11 @@ struct Bootstrap {
     expires: Instant,
 }
 
+pub(in crate::ui) struct Handoff {
+    pub url: String,
+    pub capability: String,
+}
+
 pub(super) struct Credentials {
     ipc: String,
     browser: String,
@@ -43,15 +48,22 @@ struct Exchange {
 }
 
 impl Credentials {
-    pub fn new(open: bool) -> Result<Self, Failure> {
-        let bootstrap = if open {
-            Some(Bootstrap {
-                value: token()?,
-                expires: Instant::now() + Duration::from_secs(30),
-            })
-        } else {
-            None
+    pub fn new(open: bool, json_ready: bool) -> Result<Self, Failure> {
+        let ttl = match (open, json_ready) {
+            (true, _) => Some(Duration::from_secs(30)),
+            (false, false) => Some(Duration::from_secs(120)),
+            (false, true) => None,
         };
+        #[cfg(debug_assertions)]
+        let ttl = ttl.map(bootstrap_test_ttl);
+        let bootstrap = ttl
+            .map(|ttl| {
+                Ok::<_, Failure>(Bootstrap {
+                    value: token()?,
+                    expires: Instant::now() + ttl,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             ipc: token()?,
             browser: token()?,
@@ -97,21 +109,35 @@ impl Credentials {
         Response::json(200, json!({"token": self.browser}))
     }
 
-    pub fn open_browser(&self, origin: &str) -> Result<(), Failure> {
+    pub fn handoff(&self, origin: &str) -> Result<Option<Handoff>, Failure> {
         let state = self
             .bootstrap
             .lock()
             .map_err(|_| Failure::unavailable("Bootstrap unavailable"))?;
-        let Some(bootstrap) = state.as_ref() else {
-            return Ok(());
-        };
-        browser_command(&format!("{origin}/#bootstrap={}", bootstrap.value))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        Ok(state.as_ref().map(|bootstrap| Handoff {
+            url: format!("{origin}/#bootstrap={}", bootstrap.value),
+            capability: bootstrap.value.clone(),
+        }))
     }
+}
+
+#[cfg(debug_assertions)]
+fn bootstrap_test_ttl(ttl: Duration) -> Duration {
+    if let Ok(value) = std::env::var("SKILL_ISSUE_UI_TEST_BOOTSTRAP_TTL_MS")
+        && let Ok(ms) = value.parse()
+    {
+        return ttl.min(Duration::from_millis(ms));
+    }
+    ttl
+}
+
+pub(super) fn open_browser(url: &str) -> Result<(), Failure> {
+    browser_command(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
 }
 
 fn browser_command(url: &str) -> Command {
@@ -127,108 +153,4 @@ fn browser_command(url: &str) -> Command {
     let mut cmd = Command::new("xdg-open");
     cmd.arg(url);
     cmd
-}
-
-pub(super) struct Discovery {
-    path: PathBuf,
-    _lock: File,
-}
-
-impl Discovery {
-    pub fn publish(
-        cache: &Path,
-        url: &str,
-        creds: &Credentials,
-        port: u16,
-    ) -> Result<Self, Failure> {
-        fs::create_dir_all(cache)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(cache.join("ui-session.lock"))?;
-        lock.try_lock()
-            .map_err(|_| Failure::unavailable("A dashboard is already using this cache"))?;
-        let path = cache.join("ui-session.json");
-        let document = json!({
-            "url":url, "pid":process::id(), "port":port, "token":creds.ipc, "started_at_ms":SystemClock.now_ms(),
-        });
-        let mut temp = tempfile::NamedTempFile::new_in(cache)?;
-        restrict_permissions(temp.as_file(), temp.path())?;
-        temp.write_all(document.to_string().as_bytes())?;
-        temp.as_file().sync_all()?;
-        temp.persist(&path)
-            .map_err(|error| Failure::from(error.error))?;
-        Ok(Self { path, _lock: lock })
-    }
-
-    pub fn announce(&self, url: &str, json_ready: bool) -> Result<(), Failure> {
-        let output = io::stdout().lock();
-        if json_ready {
-            write_json(
-                output,
-                &json!({
-                    "schema_version":"1","url":url,"pid":process::id(),"token_file":self.path,
-                }),
-            )?;
-        } else {
-            write(output, &format!("{url}\n"))?;
-        }
-        Ok(())
-    }
-
-    pub fn close(self) -> Result<(), Failure> {
-        self.remove().map_err(Failure::from)
-    }
-
-    fn remove(&self) -> io::Result<()> {
-        match fs::remove_file(&self.path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
-    }
-}
-
-impl Drop for Discovery {
-    fn drop(&mut self) {
-        if self.remove().is_err() {
-            diagnostic("skill-issue: could not remove dashboard discovery file");
-        }
-    }
-}
-
-#[cfg(unix)]
-fn restrict_permissions(file: &File, _: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(windows)]
-fn restrict_permissions(_: &File, path: &Path) -> io::Result<()> {
-    let identity = Command::new("whoami.exe")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()?;
-    let csv = std::str::from_utf8(&identity.stdout).map_err(io::Error::other)?;
-    let sid = csv
-        .trim()
-        .rsplit(',')
-        .next()
-        .map(|value| value.trim_matches('"'))
-        .filter(|value| {
-            value.starts_with("S-1-") && value[2..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
-        })
-        .ok_or_else(|| io::Error::other("Could not identify dashboard operator"))?;
-    let acl = Command::new("icacls.exe")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &format!("*{sid}:F")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !identity.status.success() || !acl.success() {
-        return Err(io::Error::other(
-            "Could not make dashboard discovery file private",
-        ));
-    }
-    Ok(())
 }

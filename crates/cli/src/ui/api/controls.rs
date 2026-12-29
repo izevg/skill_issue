@@ -1,10 +1,16 @@
-use std::{sync::atomic::Ordering, thread, time::Duration};
+use std::{
+    fs::{File, TryLockError},
+    sync::atomic::Ordering,
+    thread,
+    time::Duration,
+};
 
 use serde::Deserialize;
 use serde_json::Value;
 use skill_issue_adapters::sqlite_store::{
     ControlAction, ControlRequest, ControlResponse, OperationKind, SkillToggle,
 };
+use skill_issue_application::ports::LibraryFsPort;
 
 use crate::{
     args::{Doctor, Repair},
@@ -17,7 +23,7 @@ use super::{
     super::{
         Server,
         http::{Request, Response},
-        launch::token,
+        launch::{lock_file, token},
     },
     PRINCIPAL, failure_status, missing,
 };
@@ -99,8 +105,12 @@ pub(super) fn submit(server: &Server, request: &Request) -> Result<Response, Fai
         .filter(|key| valid_key(key))
         .ok_or_else(|| Failure::usage("A valid Idempotency-Key is required"))?;
     reject_unconfirmed_apply(&server.runtime, &action)?;
+    let principal = match action {
+        ControlAction::Queue { .. } => &server.operations.principal,
+        _ => PRINCIPAL,
+    };
     let response = server.runtime.store.apply_ui_control(&ControlRequest {
-        principal: PRINCIPAL,
+        principal,
         key,
         action,
     })?;
@@ -250,9 +260,70 @@ fn apply_job(value: Apply) -> Result<OperationKind, Failure> {
     })
 }
 
-pub(in crate::ui) fn work(server: &Server) {
+pub(in crate::ui) struct Operations {
+    pub principal: String,
+    lease: Option<File>,
+    owns_lease: bool,
+}
+
+impl Operations {
+    pub fn new(runtime: &Runtime, isolated: bool) -> Result<Self, Failure> {
+        let (principal, lease) = if isolated {
+            let project = runtime.fs.sha256_hex(runtime.project().as_bytes());
+            let path = runtime
+                .local
+                .paths
+                .cache_dir
+                .join("ui-sessions")
+                .join(format!("operations-{project}.lock"));
+            (format!("{PRINCIPAL}:{project}"), Some(lock_file(&path)?))
+        } else {
+            (PRINCIPAL.into(), None)
+        };
+        let owns_lease = acquire(runtime, &principal, lease.as_ref())?;
+        Ok(Self {
+            principal,
+            lease,
+            owns_lease,
+        })
+    }
+}
+
+fn acquire(runtime: &Runtime, principal: &str, lease: Option<&File>) -> Result<bool, Failure> {
+    if let Some(lease) = lease {
+        match lease.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    runtime.store.recover_ui_operations(principal)?;
+    Ok(true)
+}
+
+fn wait_for_lease(server: &Server) -> Result<bool, Failure> {
+    let operations = &server.operations;
     while !server.shutdown.load(Ordering::Relaxed) {
-        match work_one(&server.runtime) {
+        if operations.owns_lease
+            || acquire(
+                &server.runtime,
+                &operations.principal,
+                operations.lease.as_ref(),
+            )?
+        {
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    Ok(false)
+}
+
+pub(in crate::ui) fn work(server: &Server) -> Result<(), Failure> {
+    if !wait_for_lease(server)? {
+        return Ok(());
+    }
+    while !server.shutdown.load(Ordering::Relaxed) {
+        match work_one(&server.runtime, &server.operations.principal) {
             Ok(true) => continue,
             Ok(false) => thread::sleep(Duration::from_millis(120)),
             Err(error) => {
@@ -265,10 +336,11 @@ pub(in crate::ui) fn work(server: &Server) {
             }
         }
     }
+    Ok(())
 }
 
-fn work_one(runtime: &Runtime) -> Result<bool, Failure> {
-    let Some(job) = runtime.store.claim_ui_operation(PRINCIPAL)? else {
+fn work_one(runtime: &Runtime, principal: &str) -> Result<bool, Failure> {
+    let Some(job) = runtime.store.claim_ui_operation(principal)? else {
         return Ok(false);
     };
     let response = match execute(runtime, job.kind.clone()) {
@@ -284,6 +356,7 @@ fn work_one(runtime: &Runtime) -> Result<bool, Failure> {
 
 fn plan_args(root: String, skill: String) -> Repair {
     Repair {
+        json: true,
         root,
         skill,
         plan: true,
@@ -315,6 +388,7 @@ fn execute(runtime: &Runtime, job: OperationKind) -> Result<Value, Failure> {
         } => repair(
             runtime,
             Repair {
+                json: true,
                 plan: false,
                 apply: true,
                 plan_id: Some(plan_id),
@@ -331,6 +405,7 @@ fn execute(runtime: &Runtime, job: OperationKind) -> Result<Value, Failure> {
         } => repair(
             runtime,
             Repair {
+                json: true,
                 plan: false,
                 rollback: true,
                 backup_id,
