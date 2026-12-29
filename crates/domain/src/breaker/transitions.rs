@@ -154,7 +154,9 @@ pub fn complete_fenced(
     }
     match outcome {
         CompletionOutcome::Success => record_success(state, owner, epoch, now_ms),
-        CompletionOutcome::LocalPolicyDenied => Some(release_policy_denied(state, params, now_ms)),
+        CompletionOutcome::LocalPolicyDenied | CompletionOutcome::Http3xx => {
+            Some(release_policy_denied(state, params, now_ms))
+        }
         CompletionOutcome::Http429 { retry_after_ms } => {
             record_http_429(state, params, owner, epoch, retry_after_ms, now_ms)
         }

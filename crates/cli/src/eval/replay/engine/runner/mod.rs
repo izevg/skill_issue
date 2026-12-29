@@ -188,7 +188,7 @@ impl Engine<'_> {
             },
         );
         let trace = self.take_trace();
-        let mut result = outcome(actual);
+        let mut result = outcome(actual)?;
         trace.report(&mut result);
         result["noul_replay_scores"] = json!(
             trace
@@ -320,8 +320,8 @@ impl Engine<'_> {
     }
 }
 
-fn outcome(actual: PushOutcome) -> Value {
-    match actual {
+fn outcome(actual: PushOutcome) -> Result<Value, Failure> {
+    Ok(match actual {
         PushOutcome::Recommended(result) => {
             let recommended: Vec<_> = result
                 .required_ids
@@ -339,8 +339,8 @@ fn outcome(actual: PushOutcome) -> Value {
         PushOutcome::Skipped(reason) => {
             let mut output = json!({"recommended":[],"required":[],"optional":[],"injected_chars":0,"frame_tokens":0});
             output["duplicate_suppressed"] = json!(reason == SkipReason::Duplicate);
-            if reason == SkipReason::BreakerDenied {
-                output["degraded_reason"] = json!("breaker_open");
+            if let Some(code) = super::live::skip_reason(reason)? {
+                output["degraded_reason"] = json!(code);
             }
             if reason == SkipReason::Empty {
                 output["verdict_status"] = json!("NO_SKILL_NEEDED");
@@ -359,7 +359,7 @@ fn outcome(actual: PushOutcome) -> Value {
             };
             json!({"recommended":[],"required":[],"optional":[],"degraded_reason":reason,"injected_chars":0,"frame_tokens":0})
         }
-    }
+    })
 }
 
 fn delivered(states: &Value) -> Vec<&String> {

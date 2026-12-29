@@ -52,7 +52,7 @@ fn incremental(
             engine.event(event, ReplayMode::BaselinePush)?
         };
         if arm == "E2" {
-            delivery.observe(row, event, &mut observed)?;
+            delivery.observe(row, event, &engine.sessions, &mut observed)?;
         }
         output.push(observed);
     }
@@ -75,7 +75,7 @@ pub(super) fn production(
         };
         policy::production(engine, event, &observations, &mut observed)?;
         context.observe(engine, event, &mut observed)?;
-        delivery.observe(row, event, &mut observed)?;
+        delivery.observe(row, event, &engine.sessions, &mut observed)?;
         observations.push(observed);
     }
     Ok(observations)

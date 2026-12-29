@@ -4,7 +4,7 @@ use skill_issue_domain::breaker::{BreakerState, TripOrigin, allow_request};
 use skill_issue_domain::governor::SkipReason;
 
 use super::{BatchRequest, BatchRunError, ScoringDeps};
-use crate::ports::BreakerFence;
+use crate::ports::{BreakerFence, StateStorePort};
 
 pub(in crate::scoring) fn authorize_batch(
     deps: &ScoringDeps<'_>,
@@ -24,7 +24,7 @@ pub(in crate::scoring) fn authorize_batch(
         return Err(deny);
     }
     let now = i64::try_from(deps.clock.now_ms()).unwrap_or(i64::MAX);
-    load_checked_breaker(deps, endpoint.canonical_identity(), now, owned)
+    load_checked_breaker(deps.store, endpoint.canonical_identity(), now, owned)
 }
 
 fn payload_allowed(req: &BatchRequest<'_>) -> bool {
@@ -65,13 +65,12 @@ fn has_residual_material(req: &BatchRequest<'_>) -> bool {
 }
 
 pub(super) fn load_checked_breaker(
-    deps: &ScoringDeps<'_>,
+    store: &dyn StateStorePort,
     endpoint_key: &str,
     now_i64: i64,
     owned: Option<&BreakerFence>,
 ) -> Result<BreakerState, BatchRunError> {
-    let breaker = deps
-        .store
+    let breaker = store
         .load_breaker(endpoint_key)
         .map_err(BatchRunError::StoreError)?;
     if breaker.trip_origin == Some(TripOrigin::Auth)

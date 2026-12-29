@@ -115,7 +115,11 @@ pub(crate) fn loopback_response(
     Ok((url, server))
 }
 
-fn answer_probe(mut socket: TcpStream, status: &str, reply: &[u8]) -> io::Result<String> {
+pub(crate) fn answer_probe(
+    mut socket: TcpStream,
+    status: &str,
+    reply: &[u8],
+) -> io::Result<String> {
     let mut reader = BufReader::new(&mut socket);
     let mut request = String::new();
     reader.read_line(&mut request)?;

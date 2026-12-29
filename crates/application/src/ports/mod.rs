@@ -7,7 +7,8 @@ pub mod system;
 pub use scorer::{
     ChoiceGroupRequest, DoctorProbeRequest, EndpointPrivacyPolicy, NoulChunkRequest, ProbeMode,
     ScoredCandidateItem, ScorerChunkResult, ScorerPhaseDriver, ScorerPost, ScorerWireOutcome,
-    SecretApiKey, SystemOneEndpointConfig, SystemOneScorerPort, drive_serial_phase,
+    SecretApiKey, SystemOneEndpointConfig, SystemOneScorerPort, TransportDenial,
+    drive_serial_phase,
 };
 pub use storage::{
     BindingSnapshot, BreakerFence, BreakerFinalizeRequest, CacheLookupError, CatalogPublishOutcome,

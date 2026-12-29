@@ -261,3 +261,65 @@ fn workspace_touch_replay_is_deduplicated_by_tool_id_across_reopen() -> TestResu
     assert_eq!(after, before);
     Ok(())
 }
+
+#[test]
+fn validate_library_preserves_independent_orphans_without_duplicate_ids() -> TestResult {
+    use skill_issue_application::library::{ValidateDeps, validate_library};
+    use skill_issue_domain::safety::{SkillIssueCode, SkillIssueSeverity};
+
+    // Arrange
+    let home = tempfile::tempdir()?;
+    let root = home.path().join(".agents");
+    fs::create_dir_all(root.join("one/references"))?;
+    fs::create_dir_all(root.join("two/scripts"))?;
+    fs::write(root.join("one/references/guide.md"), "# Guide")?;
+    fs::write(root.join("two/scripts/sample.sh"), "exit 1")?;
+    let roots = [super::ScopedSkillRoot {
+        root_path: path_text(&root)?,
+        scope_root_id: "global".into(),
+        scope_kind: super::RootKind::Global,
+        project_key: None,
+        priority: 10,
+    }];
+    let fs = super::ContainedLibraryFs::new(roots.clone(), home.path().join("backups"))?;
+
+    // Act
+    let summary = validate_library(&ValidateDeps { fs: &fs }, &roots)?;
+    let issues: Vec<_> = summary
+        .entries
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .diagnostics
+                .iter()
+                .map(|issue| (entry.rel_path.as_str(), issue.code, issue.severity))
+        })
+        .collect();
+
+    // Assert
+    assert_eq!(summary.total_diagnostics, 2);
+    assert_eq!(
+        summary
+            .entries
+            .iter()
+            .map(|entry| entry.skill_id.as_ref())
+            .collect::<Vec<_>>(),
+        [None, None]
+    );
+    assert_eq!(
+        issues,
+        [
+            (
+                "one",
+                SkillIssueCode::MissingSkillMd,
+                SkillIssueSeverity::Warning
+            ),
+            (
+                "two",
+                SkillIssueCode::MissingSkillMd,
+                SkillIssueSeverity::Warning
+            ),
+        ]
+    );
+    Ok(())
+}

@@ -13,7 +13,7 @@ use skill_issue_application::{
     ports::{
         ChoiceGroupRequest, ClockPort, DoctorProbeRequest, NoulChunkRequest, ProbeMode,
         ScoredCandidateItem, ScorerPhaseDriver, ScorerWireOutcome, SystemOneEndpointConfig,
-        SystemOneScorerPort,
+        SystemOneScorerPort, TransportDenial,
     },
     scoring::key_builder::{encode_choice_wire_body, encode_noul_wire_body},
 };
@@ -31,6 +31,13 @@ const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 /// Sends exactly one preflight-authorized wire body for each consumed permit.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemOneClient;
+
+impl SystemOneClient {
+    /// Checks the static transport policy before a caller claims a lease or spends a permit.
+    pub fn check_transport(endpoint: &SystemOneEndpointConfig) -> Result<(), ScorerWireOutcome> {
+        allowed_transport(&endpoint.request_url()).map(|_| ())
+    }
+}
 
 struct WireRequest<'a> {
     endpoint: &'a SystemOneEndpointConfig,
@@ -116,7 +123,7 @@ fn allowed_transport(url: &str) -> Result<bool, ScorerWireOutcome> {
 }
 
 fn denied(detail: &str) -> ScorerWireOutcome {
-    ScorerWireOutcome::TransportPolicyDenied(detail.into())
+    ScorerWireOutcome::TransportPolicyDenied(TransportDenial::BeforeSend(detail.into()))
 }
 
 fn transport_error(error: ureq::Error) -> ScorerWireOutcome {
@@ -148,7 +155,7 @@ fn classify_status(response: &Response<ureq::Body>) -> Result<(), ScorerWireOutc
     let detail = || format!("SystemOne returned HTTP {status}");
     let outcome = match status {
         200 => return Ok(()),
-        300..=399 => denied("SystemOne redirects are disabled"),
+        300..=399 => ScorerWireOutcome::TransportPolicyDenied(TransportDenial::Redirect(status)),
         401 | 403 => ScorerWireOutcome::AuthError {
             status,
             detail: detail(),

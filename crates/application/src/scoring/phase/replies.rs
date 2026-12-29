@@ -8,6 +8,19 @@ use skill_issue_domain::governor::{CommittedPermit, resolve_observations};
 use super::{ActiveLease, BatchRequest, BatchRunError, PhaseMode, PhaseState, ScoringDeps};
 use crate::ports::{BreakerFinalizeRequest, FenceResult, ScorerWireOutcome};
 
+pub(in crate::scoring) fn retry_after_outcome(
+    raw: Option<&str>,
+    now: i64,
+    cooldown_ms: i64,
+) -> (CompletionOutcome, Option<&'static str>) {
+    let parsed = raw.map(|h| parse_retry_after(h, now, cooldown_ms));
+    let retry_after_ms = parsed.map(|(ms, _)| ms);
+    let diagnostic = parsed
+        .filter(|(_, diag)| *diag == RetryAfterDiagnostic::OverflowSaturated)
+        .map(|_| "retry_after_overflow_saturated");
+    (CompletionOutcome::Http429 { retry_after_ms }, diagnostic)
+}
+
 fn record_immediate_429(
     deps: &ScoringDeps<'_>,
     req: &BatchRequest<'_>,
@@ -16,12 +29,8 @@ fn record_immediate_429(
     auth: Option<&CommittedPermit>,
 ) -> Result<Option<&'static str>, BatchRunError> {
     let now_i64 = i64::try_from(deps.clock.now_ms()).unwrap_or(i64::MAX);
-    let parsed =
-        retry_after_raw.map(|h| parse_retry_after(h, now_i64, req.breaker_params.cooldown_ms));
-    let delta = parsed.map(|(ms, _)| ms);
-    let overflow_diag = parsed
-        .filter(|(_, diag)| *diag == RetryAfterDiagnostic::OverflowSaturated)
-        .map(|_| "retry_after_overflow_saturated");
+    let (outcome, overflow_diag) =
+        retry_after_outcome(retry_after_raw, now_i64, req.breaker_params.cooldown_ms);
     let paired_auth = auth.filter(|_| !lease.auth_finalized).cloned();
     let res = deps
         .store
@@ -32,9 +41,7 @@ fn record_immediate_429(
             permit: lease.last_permit.clone(),
             after_embargo: lease.embargo_permit.clone(),
             paired_auth: paired_auth.clone(),
-            outcome: CompletionOutcome::Http429 {
-                retry_after_ms: delta,
-            },
+            outcome,
             now_ms: now_i64,
         })
         .map_err(BatchRunError::StoreError)?;
@@ -71,9 +78,12 @@ fn classify_error_wire(
             None,
             true,
         ),
-        ScorerWireOutcome::TransportPolicyDenied(detail) => {
-            (BatchChunkOutcome::PolicyDenied, detail, None, true)
-        }
+        ScorerWireOutcome::TransportPolicyDenied(detail) => (
+            BatchChunkOutcome::PolicyDenied,
+            detail.to_string(),
+            None,
+            true,
+        ),
         ScorerWireOutcome::Timeout => (
             BatchChunkOutcome::TransportOrTransient,
             "scorer timeout".into(),
@@ -90,7 +100,7 @@ fn classify_error_wire(
             (BatchChunkOutcome::TransportOrTransient, detail, None, true)
         }
         ScorerWireOutcome::ParseError(detail) => (BatchChunkOutcome::BadChunk, detail, None, false),
-        ScorerWireOutcome::Scores(_) => (
+        ScorerWireOutcome::Scores(_) | ScorerWireOutcome::Skipped(_) => (
             BatchChunkOutcome::BadChunk,
             "empty usable score map".into(),
             None,
@@ -135,6 +145,9 @@ pub(super) fn handle_wire_outcome(
     event: (PhaseMode, usize, ScorerWireOutcome),
 ) -> Result<(), BatchRunError> {
     let (mode, chunk_idx, outcome) = event;
+    if let ScorerWireOutcome::Skipped(reason) = outcome {
+        return Err(BatchRunError::Skipped(reason));
+    }
     let Some((kind, mut detail, http_429, halt)) = classify_scores_or_error(mode, outcome, phase)
     else {
         return Ok(());

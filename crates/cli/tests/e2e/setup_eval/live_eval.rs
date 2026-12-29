@@ -1,161 +1,24 @@
 use std::{
-    io::{ErrorKind, Read, Write},
-    net::{Ipv4Addr, TcpListener},
-    path::PathBuf,
-    process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread::{self, JoinHandle},
+    io::{self, ErrorKind},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::Duration,
 };
 
 use serde_json::{Value, json};
 
-use crate::support::{Sandbox, TestResult, json_response};
+use skill_issue_adapters::{clock::SystemClock, sqlite_store::SqliteStore};
+use skill_issue_application::ports::{ClockPort, StateStorePort, SystemOneEndpointConfig};
 
-const PARITY_CASES: &str =
-    include_str!("../../../../../docs/benchmarks/fixtures/parity-smoke-v1.jsonl");
+use crate::support::{Sandbox, TestResult, answer_probe};
+
 const REPLAY_CASES: &str = include_str!("../../../../../docs/benchmarks/fixtures/replay-v1.jsonl");
 
-struct LiveParity {
-    sandbox: Sandbox,
-    fixtures: PathBuf,
-    revisions: PathBuf,
-    arms: [TcpListener; 2],
-}
-
-impl LiveParity {
-    fn new() -> TestResult<Self> {
-        let sandbox = Sandbox::new()?;
-        let first = PARITY_CASES
-            .lines()
-            .next()
-            .ok_or("Missing parity fixture")?;
-        let fixtures = sandbox.write(
-            "holdout.jsonl",
-            first.replacen("\"smoke\"", "\"holdout\"", 1),
-        )?;
-        let revisions = sandbox.write(
-            "revisions.json",
-            json!({"fixture@1.0.0":"fixture@1.0.0"}).to_string(),
-        )?;
-        let arms = [listener()?, listener()?];
-        Ok(Self {
-            sandbox,
-            fixtures,
-            revisions,
-            arms,
-        })
-    }
-
-    fn command(&self, pin: &str) -> TestResult<Command> {
-        let [a, b] = &self.arms;
-        let mut command = self.sandbox.command();
-        command
-            .args(["eval", "parity", "--fixtures"])
-            .arg(&self.fixtures)
-            .args([
-                "--endpoint-a",
-                &format!("name=A,url=http://{},pin={pin}", a.local_addr()?),
-            ])
-            .args([
-                "--endpoint-b",
-                &format!("name=B,url=http://{},pin=fixture@1.0.0", b.local_addr()?),
-            ])
-            .arg("--revision-map")
-            .arg(&self.revisions)
-            .args(["--modes", "noul", "--cost-report-only"]);
-        Ok(command)
-    }
-
-    fn connection_errors(&self) -> [Option<ErrorKind>; 2] {
-        std::array::from_fn(|index| self.arms[index].accept().err().map(|error| error.kind()))
-    }
-}
-
-fn listener() -> TestResult<TcpListener> {
+pub(super) fn listener() -> TestResult<TcpListener> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
-}
-
-#[test]
-fn live_parity_rejects_missing_attestation_before_any_network_post() -> TestResult {
-    // Arrange
-    let live = LiveParity::new()?;
-    let thresholds = "required=0.65,optional=0.35,none_max=0.70";
-
-    // Act
-    let output = live
-        .command("fixture@1.0.0")?
-        .args(["--thresholds-a", thresholds, "--thresholds-b", thresholds])
-        .output()?;
-    let report = json_response(&output)?;
-    let errors = live.connection_errors();
-
-    // Assert
-    assert_eq!(output.status.code(), Some(7));
-    assert_eq!(report["verdict"], "REJECT_UNSAFE");
-    assert_eq!(
-        report["reason"],
-        "missing_authoritative_revision_attestation_channel"
-    );
-    assert_eq!(report["planned_posts_per_endpoint"], 6);
-    assert_eq!(report["posts_sent"], 0);
-    assert_eq!(errors, [Some(ErrorKind::WouldBlock); 2]);
-    Ok(())
-}
-
-#[test]
-fn live_parity_preflight_rejects_a_tight_budget_before_attestation() -> TestResult {
-    // Arrange
-    let live = LiveParity::new()?;
-    live.sandbox.write(
-        "config/skill-issue/config.toml",
-        "[scorer.invocation]\nmax_posts_per_session=1\n",
-    )?;
-
-    // Act
-    let output = live.command("fixture@1.0.0")?.output()?;
-    let errors = live.connection_errors();
-
-    // Assert
-    assert_eq!(output.status.code(), Some(7));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8(output.stderr)?.contains("SCORER_UNAVAILABLE"));
-    assert_eq!(errors, [Some(ErrorKind::WouldBlock); 2]);
-    Ok(())
-}
-
-#[test]
-fn live_parity_validates_conflicting_flags_pins_revision_map_and_thresholds() -> TestResult {
-    // Arrange
-    let live = LiveParity::new()?;
-
-    // Act
-    let flags = live
-        .command("fixture@1.0.0")?
-        .arg("--offline-stub")
-        .output()?;
-    let pin = live.command("fixture-latest")?.output()?;
-    let threshold = live
-        .command("fixture@1.0.0")?
-        .args(["--thresholds-b", "required=0.3,optional=0.6,none_max=0.7"])
-        .output()?;
-    std::fs::write(&live.revisions, br#"{"fixture@1.0.0":false}"#)?;
-    let map = live.command("fixture@1.0.0")?.output()?;
-    let errors = live.connection_errors();
-
-    // Assert
-    assert_eq!(flags.status.code(), Some(2));
-    assert_eq!(pin.status.code(), Some(3));
-    assert!(String::from_utf8(pin.stderr)?.contains("SCORER_MODEL_PIN_MISSING"));
-    assert_eq!(threshold.status.code(), Some(2));
-    assert_eq!(map.status.code(), Some(2));
-    assert_eq!(errors, [Some(ErrorKind::WouldBlock); 2]);
-    Ok(())
 }
 
 #[test]
@@ -195,65 +58,34 @@ fn replay_jsonl_finishes_with_one_error_and_no_summary_after_a_passed_case() -> 
     Ok(())
 }
 
-struct CountingServer {
-    url: String,
-    hits: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
+const HTTP_500: &str = "500 Internal Server Error";
 
-impl CountingServer {
-    fn start_http_500() -> TestResult<Self> {
-        let listener = listener()?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let count = Arc::clone(&hits);
-        let done = Arc::clone(&stop);
-        let handle = thread::spawn(move || serve_500(listener, count, done));
-        Ok(Self {
-            url,
-            hits,
-            stop,
-            handle: Some(handle),
-        })
-    }
-
-    fn finish(mut self) -> usize {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take()
-            && handle.join().is_err()
-        {
-            return usize::MAX;
-        }
-        self.hits.load(Ordering::SeqCst)
-    }
-}
-
-fn serve_500(listener: TcpListener, hits: Arc<AtomicUsize>, stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let mut buf = [0_u8; 4096];
-                if stream.set_nonblocking(false).is_ok()
-                    && stream
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .is_ok()
-                    && stream.read(&mut buf).is_ok()
-                {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    let reply = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                    if stream.write_all(reply).is_err() {
-                        break;
-                    }
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break,
-        }
-    }
+fn with_server<T>(status: &str, run: impl FnOnce(&str) -> TestResult<T>) -> TestResult<(T, usize)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            listener
+                .incoming()
+                .take_while(|_| !stop.load(Ordering::Acquire))
+                .try_fold(0, |count, stream| {
+                    let stream = stream?;
+                    stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+                    let reply = br#"{"answers":{"s0":{"type":"noul","noul":0.8}}}"#;
+                    let request = answer_probe(stream, status, reply)?;
+                    request
+                        .starts_with("POST /v1/systemone ")
+                        .then_some(count + 1)
+                        .ok_or_else(|| io::Error::other("Unexpected scorer request"))
+                })
+        });
+        let result = run(&format!("http://{address}"));
+        stop.store(true, Ordering::Release);
+        TcpStream::connect(address)?;
+        let count = handle.join().map_err(|_| "Counting listener failed")??;
+        Ok((result?, count))
+    })
 }
 
 fn r14a_case() -> TestResult<&'static str> {
@@ -288,15 +120,18 @@ fn online_eval_historical_r14a_sends_real_posts_and_isolates_arm_breakers() -> T
     // Arrange
     let baseline_sandbox = Sandbox::new()?;
     let hybrid_sandbox = Sandbox::new()?;
-    let baseline_server = CountingServer::start_http_500()?;
-    let hybrid_server = CountingServer::start_http_500()?;
+    // Keep the shared endpoint available long enough to observe both simulated policies.
+    let settings = "[scorer]\nbreaker_failure_threshold=8\n";
+    baseline_sandbox.write("config/skill-issue/config.toml", settings)?;
+    hybrid_sandbox.write("config/skill-issue/config.toml", settings)?;
 
     // Act
-    let (base_out, base_lines) =
-        run_online_r14a(&baseline_sandbox, &baseline_server.url, "baseline_push")?;
-    let base_hits = baseline_server.finish();
-    let (hyb_out, hyb_lines) = run_online_r14a(&hybrid_sandbox, &hybrid_server.url, "hybrid")?;
-    let hyb_hits = hybrid_server.finish();
+    let ((base_out, base_lines), base_hits) = with_server(HTTP_500, |url| {
+        run_online_r14a(&baseline_sandbox, url, "baseline_push")
+    })?;
+    let ((hyb_out, hyb_lines), hyb_hits) = with_server(HTTP_500, |url| {
+        run_online_r14a(&hybrid_sandbox, url, "hybrid")
+    })?;
     let base_case = base_lines.first().ok_or("Missing baseline_push case")?;
     let hyb_case = hyb_lines.first().ok_or("Missing hybrid case")?;
     let reported_hybrid: u64 = ["E1", "E2", "E3", "E5"]
@@ -358,25 +193,217 @@ fn online_eval_rejects_tight_budget_and_offline_only_cases_before_sending() -> T
         .find(|line| line.contains("\"scenario_id\":\"R12\""))
         .ok_or("Missing R12 replay case")?;
     let r12_path = offline_sandbox.write("r12.jsonl", format!("{r12}\n"))?;
-    let server = CountingServer::start_http_500()?;
 
     // Act
-    let (budget_out, budget_lines) = run_online_r14a(&budget_sandbox, &server.url, "hybrid")?;
-    let offline_out = offline_sandbox
-        .command()
-        .env("SYSTEMONE_MODEL_URL", &server.url)
-        .args(["eval", "--cases"])
-        .arg(r12_path)
-        .args(["--mode", "hybrid"])
-        .output()?;
-    let hits = server.finish();
+    let ((budget_out, budget_lines), budget_hits) = with_server(HTTP_500, |url| {
+        run_online_r14a(&budget_sandbox, url, "hybrid")
+    })?;
+    let (offline_out, offline_hits) = with_server(HTTP_500, |url| {
+        Ok(offline_sandbox
+            .command()
+            .env("SYSTEMONE_MODEL_URL", url)
+            .args(["eval", "--cases"])
+            .arg(r12_path)
+            .args(["--mode", "hybrid"])
+            .output()?)
+    })?;
     let budget_err = budget_lines.first().ok_or("Missing budget error JSON")?;
 
     // Assert
-    assert_eq!(hits, 0);
+    assert_eq!((budget_hits, offline_hits), (0, 0));
     assert_eq!(budget_out.status.code(), Some(7));
     assert_eq!(budget_err["error"]["code"], "SCORER_UNAVAILABLE");
     assert_eq!(offline_out.status.code(), Some(2));
     assert!(String::from_utf8(offline_out.stderr)?.contains("INVALID_ARGS"));
+    Ok(())
+}
+
+#[test]
+fn online_eval_applies_project_session_limit_before_any_arm_runs() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    std::fs::create_dir(sandbox.project().join(".git"))?;
+    let project = serde_json::to_string(&dunce::canonicalize(sandbox.project())?)?;
+    sandbox.write("config/skill-issue/config.toml", format!(
+        "[scorer.invocation]\nmax_posts_per_session=\"unlimited\"\n[projects.{project}.scorer.invocation]\nmax_posts_per_session=3\n"
+    ))?;
+
+    // Act
+    let ((output, rows), hits) =
+        with_server(HTTP_500, |url| run_online_r14a(&sandbox, url, "hybrid"))?;
+
+    // Assert
+    assert_eq!(hits, 0);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["error"]["code"], "SCORER_UNAVAILABLE");
+    assert_eq!(rows[0]["error"]["details"]["reason"], "invocation_budget");
+    Ok(())
+}
+
+#[test]
+fn online_eval_stops_at_the_rolling_minute_limit_with_a_budget_error() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    sandbox.write(
+        "config/skill-issue/config.toml",
+        "[scorer.invocation]\nmax_posts_per_minute=3\n",
+    )?;
+
+    // Act
+    let ((output, rows), hits) =
+        with_server("200 OK", |url| run_online_r14a(&sandbox, url, "hybrid"))?;
+
+    // Assert
+    assert_eq!(hits, 3);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["error"]["code"], "SCORER_UNAVAILABLE");
+    assert_eq!(rows[0]["error"]["details"]["reason"], "invocation_budget");
+    Ok(())
+}
+
+#[test]
+fn online_eval_counts_redirect_responses_without_following_location() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let target = listener()?;
+    let status = format!(
+        "302 Found\r\nLocation: http://{}/redirected",
+        target.local_addr()?
+    );
+
+    // Act
+    let ((_, rows), hits) = with_server(&status, |url| run_online_r14a(&sandbox, url, "hybrid"))?;
+    let redirected = target.accept().err().map(|error| error.kind());
+    let events = rows[0]["events"].as_array().ok_or("No replay events")?;
+    let calls: Vec<_> = events
+        .iter()
+        .flat_map(|event| {
+            ["E1", "E2", "E3", "E5"].map(|arm| {
+                (
+                    event[arm]["scorer_calls_delta"].clone(),
+                    event[arm]["call_sequence"].clone(),
+                    event[arm]["degraded_reason"].clone(),
+                )
+            })
+        })
+        .collect();
+
+    // Assert
+    assert_eq!(redirected, Some(ErrorKind::WouldBlock));
+    assert_eq!(hits, 8);
+    assert_eq!(
+        calls,
+        vec![
+            (
+                json!(1),
+                json!(["noul_302"]),
+                json!("transport_policy_denied")
+            );
+            8
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn online_eval_plaintext_hostname_refusal_has_no_posts_or_trace_calls() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+
+    // Act
+    let ((_, rows), hits) = with_server(HTTP_500, |url| {
+        run_online_r14a(&sandbox, &url.replace("127.0.0.1", "localhost"), "hybrid")
+    })?;
+    let first = &rows[0]["events"][0];
+
+    // Assert
+    assert_eq!(hits, 0);
+    assert_eq!(first["E1"]["degraded_reason"], "transport_policy_denied");
+    assert_eq!(first["E1"]["scorer_calls_delta"], 0);
+    assert_eq!(first["E5"]["scorer_calls_delta"], 0);
+    assert_eq!(first["E5"]["call_sequence"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn online_eval_persists_retry_after_across_turns_arms_and_processes() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let status = "429 Too Many Requests\r\nRetry-After: 120";
+    let start = i64::try_from(SystemClock.now_ms())?;
+
+    // Act
+    let ((first, breaker, second), hits) = with_server(status, |url| {
+        let (_, first) = run_online_r14a(&sandbox, url, "hybrid")?;
+        let endpoint = SystemOneEndpointConfig::validate_new(url, "fixture@1.0.0", None)?;
+        let store = SqliteStore::open(sandbox.path().join("data/state.db"))?;
+        let breaker = store.load_breaker(endpoint.canonical_identity())?;
+        let (_, second) = run_online_r14a(&sandbox, url, "baseline_push")?;
+        Ok((first, breaker, second))
+    })?;
+    let opened = breaker
+        .opened_at_ms
+        .ok_or("Missing physical breaker trip")?;
+    let events = &first[0]["events"];
+
+    // Assert
+    assert_eq!(hits, 1);
+    assert!(opened >= start);
+    assert_eq!(breaker.retry_until_ms, opened + 120_000);
+    assert_eq!(events[0]["E1"]["call_sequence"], json!(["noul_429"]));
+    assert_eq!(events[0]["E1"]["breaker_open"], false);
+    assert_eq!(events[1]["E1"]["scorer_calls_delta"], 0);
+    assert_eq!(events[0]["E2"]["scorer_calls_delta"], 0);
+    assert_eq!(events[0]["E5"]["scorer_calls_delta"], 0);
+    assert_eq!(
+        second[0]["events"][0]["E1"]["degraded_reason"],
+        "rate_limited"
+    );
+    assert_eq!(second[0]["events"][0]["E1"]["scorer_calls_delta"], 0);
+    Ok(())
+}
+
+#[test]
+fn online_eval_physical_breaker_stops_500s_even_when_baseline_stays_closed() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+
+    // Act
+    let ((_, rows), hits) = with_server(HTTP_500, |url| run_online_r14a(&sandbox, url, "hybrid"))?;
+    let events = &rows[0]["events"];
+
+    // Assert
+    assert_eq!(hits, 1);
+    assert_eq!(events[0]["E1"]["call_sequence"], json!(["noul_500"]));
+    assert_eq!(events[0]["E1"]["breaker_open"], false);
+    assert_eq!(events[1]["E1"]["degraded_reason"], "breaker_open");
+    assert_eq!(events[1]["E1"]["scorer_calls_delta"], 0);
+    assert_eq!(events[0]["E5"]["degraded_reason"], "breaker_open");
+    assert_eq!(events[0]["E5"]["scorer_calls_delta"], 0);
+    Ok(())
+}
+
+#[test]
+fn online_eval_applies_the_project_minute_cap_in_the_production_arm() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let project = serde_json::to_string(&dunce::canonicalize(sandbox.project())?)?;
+    sandbox.write(
+        "config/skill-issue/config.toml",
+        format!("[projects.{project}.scorer.invocation]\nmax_posts_per_minute=6\n"),
+    )?;
+
+    // Act
+    let ((output, rows), hits) =
+        with_server("200 OK", |url| run_online_r14a(&sandbox, url, "hybrid"))?;
+
+    // Assert
+    assert_eq!(hits, 6);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["error"]["code"], "SCORER_UNAVAILABLE");
+    assert_eq!(rows[0]["error"]["details"]["reason"], "invocation_budget");
     Ok(())
 }

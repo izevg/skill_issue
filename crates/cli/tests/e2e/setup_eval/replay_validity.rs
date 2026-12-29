@@ -31,6 +31,14 @@ fn eval(sandbox: &Sandbox, row: &Value) -> TestResult<(Output, Value)> {
     Ok((output, case))
 }
 
+fn version_hash(content: &[u8]) -> String {
+    let digest: String = Sha256::digest(content)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("sha256:{digest}")
+}
+
 fn remove_conflicts(skill: &mut Value) -> TestResult {
     let raw = skill["raw_markdown"]
         .as_str()
@@ -41,11 +49,7 @@ fn remove_conflicts(skill: &mut Value) -> TestResult {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    let digest: String = Sha256::digest(edited.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    skill["version_hash"] = json!(format!("sha256:{digest}"));
+    skill["version_hash"] = json!(version_hash(edited.as_bytes()));
     skill["raw_markdown"] = json!(edited);
     Ok(())
 }
@@ -161,6 +165,11 @@ fn replay_observes_native_resume_before_child_delivery() -> TestResult {
     // Arrange
     let sandbox = Sandbox::new()?;
     let row = scenario("R11")?;
+    let markdown = row["skill_catalog"][0]["raw_markdown"]
+        .as_str()
+        .ok_or("Missing document")?;
+    let content = skill_issue_domain::identity::encode_skill_content_v1(markdown.as_bytes(), &[])?;
+    let version = version_hash(&content);
 
     // Act
     let (output, case) = eval(&sandbox, &row)?;
@@ -172,6 +181,13 @@ fn replay_observes_native_resume_before_child_delivery() -> TestResult {
         "resume"
     );
     assert_eq!(case["events"][4]["E5"]["session_generation"], 3);
+    assert_eq!(
+        case["events"][4]["E5"]["resumed_bindings"],
+        json!([{
+            "scope_root_id": "global", "skill_id": "sql-migrate", "version_hash": version,
+            "generation": 3, "status": "LoadUnknown"
+        }])
+    );
     assert_eq!(
         case["events"][4]["E5"]["delivery_state_by_session"],
         json!({"sess-r11":{"sql-migrate":"unknown"}})

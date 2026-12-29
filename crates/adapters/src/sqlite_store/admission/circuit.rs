@@ -161,6 +161,7 @@ fn error_kind(outcome: CompletionOutcome) -> Option<&'static str> {
         CompletionOutcome::Http5xx => "transient_http",
         CompletionOutcome::Parse => "parse",
         CompletionOutcome::Http429 { .. } => "http_429",
+        CompletionOutcome::Http3xx => "http_3xx",
         CompletionOutcome::Auth => "auth",
         CompletionOutcome::LocalPolicyDenied => "local_policy_denied",
     })

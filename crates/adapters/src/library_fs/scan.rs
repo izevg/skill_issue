@@ -66,13 +66,9 @@ impl Scanner<'_> {
             skills.push(self.skill(dir, rel, root_id)?);
             return Ok(true);
         }
-        if !rel.is_empty() && names.iter().any(|name| is_resource_dir(name)) {
-            issues.push(missing_skill_issue(root_id, rel));
-            return Ok(false);
-        }
-        let (found_skill, has_regular_file) =
+        let (found_skill, has_resource_dir) =
             self.scan_children(rel, &names, root_id, skills, issues)?;
-        if !rel.is_empty() && !found_skill && has_regular_file {
+        if !rel.is_empty() && !found_skill && has_resource_dir {
             issues.push(missing_skill_issue(root_id, rel));
         }
         Ok(found_skill)
@@ -87,20 +83,20 @@ impl Scanner<'_> {
         issues: &mut Vec<SkillIssueRecord>,
     ) -> Result<(bool, bool), ApplicationError> {
         let mut found_skill = false;
-        let mut has_regular_file = false;
+        let mut has_resource_dir = false;
         for name in names {
             let path = descendant_path(rel, name);
             match self.scan_entry(&path, root_id, skills, issues) {
                 Ok(EntryKind::SkillTree) => found_skill = true,
-                Ok(EntryKind::RegularFile) => has_regular_file = true,
-                Ok(EntryKind::EmptyDir) => {}
+                Ok(EntryKind::Directory) => has_resource_dir |= is_resource_dir(name),
+                Ok(EntryKind::RegularFile) => {}
                 Err(error @ ApplicationError::ContainmentDenied { .. }) => {
                     eprintln!("Skipping skill library entry {path:?}: {error}");
                 }
                 Err(error) => return Err(error),
             }
         }
-        Ok((found_skill, has_regular_file))
+        Ok((found_skill, has_resource_dir))
     }
 
     fn scan_entry(
@@ -120,7 +116,7 @@ impl Scanner<'_> {
         Ok(if result? {
             EntryKind::SkillTree
         } else {
-            EntryKind::EmptyDir
+            EntryKind::Directory
         })
     }
 
@@ -234,5 +230,5 @@ fn fingerprint(bytes: &[u8], resources: &[ResourceEntry]) -> Result<String, Appl
 enum EntryKind {
     SkillTree,
     RegularFile,
-    EmptyDir,
+    Directory,
 }

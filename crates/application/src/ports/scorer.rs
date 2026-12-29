@@ -1,6 +1,6 @@
 //! Scorer transport DTOs and the synchronous scheduling boundary.
 
-use skill_issue_domain::governor::CachedObservation;
+use skill_issue_domain::governor::{CachedObservation, SkipReason};
 
 mod endpoint;
 pub use endpoint::{SecretApiKey, SystemOneEndpointConfig};
@@ -141,9 +141,22 @@ pub struct ScorerChunkResult {
     pub observations: Vec<CachedObservation>,
 }
 
+/// A transport policy refusal, distinguished by whether an HTTP response arrived.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TransportDenial {
+    /// The request was blocked before the HTTP body could be sent.
+    #[error("{0}")]
+    BeforeSend(String),
+    /// A response arrived, but the client must never follow its location.
+    #[error("HTTP {0}: SystemOne redirects are disabled")]
+    Redirect(u16),
+}
+
 /// Exhaustive wire outcome returned by `SystemOneScorerPort`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScorerWireOutcome {
+    /// An outer physical governor refused admission before the transport ran.
+    Skipped(SkipReason),
     /// HTTP 200 parsed into valid numeric observations.
     Scores(ScorerChunkResult),
     /// HTTP 400, 404, 405, 415, or 422 indicating unsupported primitive.
@@ -177,9 +190,19 @@ pub enum ScorerWireOutcome {
     /// DNS, TCP, TLS transport error.
     Transport(String),
     /// Local transport policy blocked redirect, cleartext HTTP, or TLS verification.
-    TransportPolicyDenied(String),
+    TransportPolicyDenied(TransportDenial),
     /// Malformed UTF-8/JSON, missing answers, or invalid HTTP shape.
     ParseError(String),
+}
+
+impl ScorerWireOutcome {
+    /// Counts attempted POSTs, including failed sends and redirects, once.
+    pub fn attempted(&self) -> bool {
+        !matches!(
+            self,
+            Self::Skipped(_) | Self::TransportPolicyDenied(TransportDenial::BeforeSend(_))
+        )
+    }
 }
 
 /// One permitted wire request ready for physical dispatch.

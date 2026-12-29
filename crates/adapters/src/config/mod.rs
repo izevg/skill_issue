@@ -14,6 +14,7 @@ use skill_issue_application::{
     ApplicationError,
     ports::{ConfigPort, EndpointPrivacyPolicy, GlobalConfig, SystemOneEndpointConfig},
 };
+use skill_issue_domain::breaker::BreakerParams;
 use skill_issue_domain::governor::{InvocationConfig, ProjectInvocationOverride};
 
 pub use paths::{
@@ -105,6 +106,10 @@ impl Loaded {
             .map(|root| root.resolve(None))
             .collect::<Result<Vec<_>, _>>()?;
         let overrides = project_overrides(settings.projects, invocation, &mut extra_roots)?;
+        let mut breaker = BreakerParams::default();
+        if let Some(limit) = scorer.breaker_failure_threshold {
+            breaker.failure_threshold = limit.get();
+        }
         let state_max_chars = scorer.state_max_chars.unwrap_or(6_000);
         let shortlist_max = scorer.shortlist_max.unwrap_or(64);
         let ema_alpha_bps = scorer.ema_alpha_bps.unwrap_or(7_000);
@@ -125,7 +130,7 @@ impl Loaded {
                 scorer_enabled: scorer.enabled.unwrap_or(true),
                 invocation,
                 policy: Default::default(),
-                breaker: Default::default(),
+                breaker,
                 state_max_chars,
                 shortlist_max,
                 ema_alpha_bps,

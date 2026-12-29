@@ -229,6 +229,8 @@ fn materialize_projects(base: &Path, row: &Value) -> Result<(), Failure> {
 
 fn configuration(local: &Local, row: &Value, offline: bool) -> Result<Config, Failure> {
     let mut global = local.config.load_global_config()?;
+    // Replay models fixture policy. The operator's breaker governs physical sends separately.
+    global.breaker = Default::default();
     let mut endpoint = local.config.load_endpoint_config()?;
     if offline {
         let pin = row["scorer_stub"]["endpoint_pin"]

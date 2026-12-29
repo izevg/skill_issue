@@ -43,13 +43,13 @@ impl WireTurn<'_> {
             if let Some(groups) = event["payload"]["input_request_body"]["questions"].as_object() {
                 self.native_choice(groups)?
             } else {
-                self.noul()
+                self.noul()?
             };
         breaker.complete(reason, owner, now)?;
         Ok(reason)
     }
 
-    fn noul(&self) -> Option<&'static str> {
+    fn noul(&self) -> Result<Option<&'static str>, Failure> {
         for chunk in self.candidates.chunks(NOUL_CHUNK_SIZE) {
             let body = encode_noul_wire_body(self.model, self.state, chunk);
             match self.engine.send_wire("noul", chunk, 0, &body) {
@@ -58,18 +58,18 @@ impl WireTurn<'_> {
                 failure => return wire_failure(failure),
             }
         }
-        None
+        Ok(None)
     }
 
-    fn choice_fallback(&self) -> Option<&'static str> {
+    fn choice_fallback(&self) -> Result<Option<&'static str>, Failure> {
         for (group, chunk) in self.candidates.chunks(CHOICE_GROUP_SIZE).enumerate() {
             let body = encode_choice_wire_body(self.model, self.state, chunk);
             let reply = self.engine.send_wire("choice", chunk, group as u32, &body);
-            if let Some(reason) = wire_failure(reply) {
-                return Some(reason);
+            if let Some(reason) = wire_failure(reply)? {
+                return Ok(Some(reason));
             }
         }
-        None
+        Ok(None)
     }
 
     fn native_choice(
@@ -97,7 +97,7 @@ impl WireTurn<'_> {
                 &chunk,
                 index as u32,
                 &body.to_string(),
-            )) {
+            ))? {
                 return Ok(Some(reason));
             }
         }
@@ -109,12 +109,15 @@ fn invalid_choice() -> Failure {
     Failure::usage("Replay Choice request options do not match the indexed catalog")
 }
 
-fn wire_failure(outcome: ScorerWireOutcome) -> Option<&'static str> {
-    match outcome {
+fn wire_failure(outcome: ScorerWireOutcome) -> Result<Option<&'static str>, Failure> {
+    Ok(match outcome {
         ScorerWireOutcome::Scores(_) => None,
+        ScorerWireOutcome::Skipped(reason) => return super::super::live::skip_reason(reason),
+        ScorerWireOutcome::TransportPolicyDenied(_) => Some("transport_policy_denied"),
+        ScorerWireOutcome::Http429 { .. } => Some("rate_limited"),
         ScorerWireOutcome::Timeout | ScorerWireOutcome::Transport(_) => Some("transport"),
         _ => Some("bad_response"),
-    }
+    })
 }
 
 pub(super) fn partition(trace: &Trace, relative: bool, thresholds: Thresholds) -> Partition {

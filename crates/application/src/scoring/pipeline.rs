@@ -1,8 +1,7 @@
 //! Shared `/v1/systemone` execution engine enforcing privacy, auth, cache, breaker, and fallback.
 
 use skill_issue_domain::breaker::{
-    BatchReduction, BreakerMode, BreakerParams, BreakerState, CompletionOutcome,
-    reduce_batch_outcomes,
+    BatchReduction, BreakerParams, BreakerState, CompletionOutcome, reduce_batch_outcomes,
 };
 use skill_issue_domain::governor::{
     AbstractCacheKey, CacheBatch, CachedObservation, InvocationConfig, InvocationProfile,
@@ -11,17 +10,20 @@ use skill_issue_domain::governor::{
 
 use super::key_builder::{ApprovedJudgeState, KeyBuildParams, build_mode_key};
 use super::observe_telemetry;
-use super::phase::{ActiveLease, PhaseMode, PhaseState, finalize_breaker, run_phase};
+use super::phase::{ActiveLease, PhaseMode, PhaseState, run_phase};
 use crate::ApplicationError;
 use crate::ports::{
-    BreakerFence, ClaimProbeRequest, ClockPort, ConfigPort, DebitSessionFence,
-    EndpointPrivacyPolicy, RuntimeTelemetry, ScoredCandidateItem, ScorerCachePort, StateStorePort,
-    SystemOneEndpointConfig, SystemOneScorerPort,
+    ClockPort, ConfigPort, DebitSessionFence, EndpointPrivacyPolicy, RuntimeTelemetry,
+    ScoredCandidateItem, ScorerCachePort, StateStorePort, SystemOneEndpointConfig,
+    SystemOneScorerPort,
 };
 
 mod authorization;
+mod endpoint;
 pub(super) use authorization::authorize_batch;
 use authorization::load_checked_breaker;
+pub use endpoint::EndpointGate;
+pub(super) use endpoint::admit;
 
 /// Shared port dependencies injected into the scoring engine.
 pub struct ScoringDeps<'a> {
@@ -184,51 +186,6 @@ fn check_debounce(
     Ok(())
 }
 
-fn claim_if_needed(
-    deps: &ScoringDeps<'_>,
-    req: &BatchRequest<'_>,
-    breaker: &BreakerState,
-) -> Result<ActiveLease, BatchRunError> {
-    let now_ms = deps.clock.now_ms();
-    let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
-    if breaker.retry_until_ms > now_i64 {
-        return Err(BatchRunError::Skipped(SkipReason::RetryAfter));
-    }
-    match breaker.mode {
-        BreakerMode::Closed => Ok(ActiveLease {
-            fence: BreakerFence::capture(breaker),
-            last_permit: None,
-            embargo_permit: None,
-            auth_finalized: false,
-            retry_until_ms: breaker.retry_until_ms,
-        }),
-        BreakerMode::Open | BreakerMode::HalfOpen(_) => {
-            let owner = format!("op-{now_ms}-{}", breaker.epoch);
-            let endpoint_key = req.endpoint.canonical_identity();
-            let claimed = deps
-                .store
-                .claim_breaker_probe(&ClaimProbeRequest {
-                    endpoint_key: endpoint_key.to_string(),
-                    params: req.breaker_params,
-                    owner: owner.clone(),
-                    now_ms: now_i64,
-                })
-                .map_err(BatchRunError::StoreError)?;
-            let Some(claimed) = claimed else {
-                load_checked_breaker(deps, endpoint_key, now_i64, None)?;
-                return Err(BatchRunError::Skipped(SkipReason::BreakerDenied));
-            };
-            Ok(ActiveLease {
-                fence: BreakerFence::capture(&claimed.breaker),
-                last_permit: None,
-                embargo_permit: None,
-                auth_finalized: false,
-                retry_until_ms: claimed.breaker.retry_until_ms,
-            })
-        }
-    }
-}
-
 fn completion_for_reduction(red: BatchReduction) -> CompletionOutcome {
     match red {
         BatchReduction::Complete | BatchReduction::PartialBatch => CompletionOutcome::Success,
@@ -265,13 +222,7 @@ fn finalize_phase_outcome(
         lease.last_permit = phase.auth_permit.clone();
     }
     if (red == BatchReduction::Auth && !lease.auth_finalized) || !phase.embargoed {
-        finalize_breaker(
-            deps,
-            req.endpoint.canonical_identity(),
-            req.breaker_params,
-            lease,
-            completion_for_reduction(red),
-        )?;
+        EndpointGate::for_batch(deps, req).finish(lease, completion_for_reduction(red))?;
         lease.fence.owner = None;
     }
     match red {
@@ -337,13 +288,8 @@ fn try_choice_fallback(
     record_cache_lookup(deps, req, cached.is_some());
     if let Some(batch) = cached {
         if lease.fence.owner.is_some() {
-            finalize_breaker(
-                deps,
-                req.endpoint.canonical_identity(),
-                req.breaker_params,
-                lease,
-                CompletionOutcome::LocalPolicyDenied,
-            )?;
+            EndpointGate::for_batch(deps, req)
+                .finish(lease, CompletionOutcome::LocalPolicyDenied)?;
         }
         return Ok(BatchRunOutput {
             mode: "choice",
@@ -418,7 +364,7 @@ pub fn run_live_scored_batch(
     breaker: &BreakerState,
     noul_key: &AbstractCacheKey,
 ) -> ScoringOutcome {
-    let mut lease = claim_if_needed(deps, req, breaker)?;
+    let mut lease = EndpointGate::for_batch(deps, req).claim(breaker)?;
     let result = run_live_batch(deps, req, &mut lease, noul_key);
     if result.is_err() {
         release_failed_probe(deps, req, &mut lease)?;
@@ -445,17 +391,12 @@ fn release_failed_probe(
         return Ok(());
     }
     lease.last_permit = None;
-    finalize_breaker(
-        deps,
-        req.endpoint.canonical_identity(),
-        req.breaker_params,
-        lease,
-        CompletionOutcome::LocalPolicyDenied,
-    )
-    .or_else(|error| match error {
-        BatchRunError::StaleFence => Ok(()),
-        other => Err(other),
-    })
+    EndpointGate::for_batch(deps, req)
+        .finish(lease, CompletionOutcome::LocalPolicyDenied)
+        .or_else(|error| match error {
+            BatchRunError::StaleFence => Ok(()),
+            other => Err(other),
+        })
 }
 
 fn run_live_batch(

@@ -19,8 +19,8 @@ pub struct ValidatedSkillEntry {
     pub scope_root_id: String,
     /// Relative path to `SKILL.md`.
     pub rel_path: String,
-    /// Resolved stable skill ID.
-    pub skill_id: String,
+    /// Resolved stable skill ID, absent for scan issues without a document.
+    pub skill_id: Option<String>,
     /// Shadowing priority used for duplicate resolution.
     pub scope_priority: u16,
     /// Emitted validation diagnostics (including scoped ID collisions).
@@ -57,17 +57,20 @@ fn mark_duplicates(entries: &mut [ValidatedSkillEntry]) -> usize {
                     .iter()
                     .any(|d| d.severity == SkillIssueSeverity::Error)
             })
-            .map(|(i, entry)| {
-                (
+            .filter_map(|(i, entry)| {
+                Some((
                     i,
                     entry.scope_root_id.as_str(),
-                    entry.skill_id.as_str(),
+                    entry.skill_id.as_deref()?,
                     entry.rel_path.as_str(),
-                )
+                ))
             }),
     );
     for &(loser, winner) in &duplicates {
-        let message = duplicate_message(&entries[loser].skill_id, &entries[winner].rel_path);
+        let Some(id) = &entries[loser].skill_id else {
+            continue;
+        };
+        let message = duplicate_message(id, &entries[winner].rel_path);
         entries[loser].recommendable = false;
         entries[loser].diagnostics.push(SkillDiagnostic {
             code: SkillIssueCode::DuplicateSkillId,
@@ -93,7 +96,7 @@ pub fn validate_library(
             entries.push(ValidatedSkillEntry {
                 scope_root_id: root.scope_root_id.clone(),
                 rel_path: issue.path,
-                skill_id: issue.skill_id.unwrap_or_default(),
+                skill_id: issue.skill_id,
                 scope_priority: root.priority,
                 diagnostics: vec![SkillDiagnostic {
                     code: issue.code,
@@ -115,7 +118,7 @@ pub fn validate_library(
             entries.push(ValidatedSkillEntry {
                 scope_root_id: root.scope_root_id.clone(),
                 rel_path: raw.rel_path,
-                skill_id: report.resolved_id,
+                skill_id: Some(report.resolved_id),
                 scope_priority: root.priority,
                 diagnostics: report.diagnostics,
                 proposed_repair: report.proposed_repair,

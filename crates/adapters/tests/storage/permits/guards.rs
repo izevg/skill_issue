@@ -1,8 +1,10 @@
 use std::num::NonZeroU32;
 
 use skill_issue_application::ports::{
-    DebitSessionFence, FenceResult, PermitAdmission, StateStorePort,
+    DebitSessionFence, FenceResult, PermitAdmission, ScorerWireOutcome, StateStorePort,
+    TransportDenial,
 };
+use skill_issue_application::scoring::pipeline::EndpointGate;
 use skill_issue_domain::{
     breaker::{BreakerState, CompletionOutcome},
     governor::{CommittedPermit, OperationScope, PostLimit, SkipReason},
@@ -11,6 +13,52 @@ use skill_issue_domain::{
 use super::{
     ENDPOINT, TestResult, completion, database, permit_request, session, spent, start, unbound,
 };
+
+#[test]
+fn online_redirect_completes_one_durable_debit_with_the_received_http_class() -> TestResult {
+    // Arrange
+    let (_directory, store, clock) = database()?;
+    let db = rusqlite::Connection::open(store.path())?;
+    let gate = EndpointGate {
+        store: &store,
+        clock: clock.as_ref(),
+        endpoint_key: ENDPOINT,
+        params: Default::default(),
+    };
+    let scope = OperationScope::OnlineEval {
+        run_id: "run".into(),
+        case_id: "turn".into(),
+    };
+    let grant = permit_request(scope, DebitSessionFence::Unbound, 10_000).grant;
+    let redirect = ScorerWireOutcome::TransportPolicyDenied(TransportDenial::Redirect(302));
+
+    // Act
+    let reply = gate.send(grant.scope, &grant.config, 1_000, |_, _, _| {
+        redirect.clone()
+    });
+    let observed: (i64, i64, i64, String, String) = db.query_row(
+        "SELECT count(*), sum(d.completed), u.posts_sent, b.state, b.last_error_kind
+         FROM endpoint_debits d JOIN operation_usage u USING (operation_id, endpoint_key)
+         JOIN circuit_breaker b USING (endpoint_key)
+         WHERE d.endpoint_key = ?1 AND u.operation_kind = 'online_eval'
+         GROUP BY u.aggregate_id, u.posts_sent, b.state, b.last_error_kind",
+        [ENDPOINT],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+
+    // Assert
+    assert_eq!(reply, Ok(redirect));
+    assert_eq!(observed, (1, 1, 1, "closed".into(), "http_3xx".into()));
+    Ok(())
+}
 
 #[test]
 fn doctor_probe_caps_each_independent_operation_at_one_post() -> TestResult {

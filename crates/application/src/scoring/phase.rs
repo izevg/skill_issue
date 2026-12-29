@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use skill_issue_domain::breaker::{BatchChunkOutcome, BreakerParams, CompletionOutcome};
+use skill_issue_domain::breaker::BatchChunkOutcome;
 use skill_issue_domain::governor::{
     AbstractCacheKey, CachedObservation, CommittedPermit, GrantRequest, SkipReason,
 };
@@ -13,13 +13,13 @@ use super::key_builder::{
 use super::observe_telemetry;
 use super::pipeline::{BatchRequest, BatchRunError, ScoringDeps, authorize_batch};
 use crate::ports::{
-    BreakerFence, BreakerFinalizeRequest, ChoiceGroupRequest, DebounceMark, FenceResult,
-    NoulChunkRequest, PermitAdmission, PostDebitRequest, RuntimeTelemetry, ScoredCandidateItem,
-    ScorerPhaseDriver, ScorerPost, ScorerWireOutcome,
+    BreakerFence, ChoiceGroupRequest, DebounceMark, NoulChunkRequest, PostDebitRequest,
+    RuntimeTelemetry, ScoredCandidateItem, ScorerPhaseDriver, ScorerPost, ScorerWireOutcome,
 };
 
 mod replies;
 use replies::handle_wire_outcome;
+pub(super) use replies::retry_after_outcome;
 
 pub(super) struct ActiveLease {
     pub(super) fence: BreakerFence,
@@ -133,19 +133,7 @@ fn admit_one_post(
         required_posts,
         debounce,
     };
-    match deps
-        .store
-        .admit_and_consume_post_permit(&debit_req)
-        .map_err(BatchRunError::StoreError)?
-    {
-        PermitAdmission::Admitted(permit) => Ok(permit),
-        PermitAdmission::AuthOrigin => Err(BatchRunError::AuthFailed(
-            "auth-origin breaker denial".into(),
-        )),
-        PermitAdmission::TransportOrigin => Err(BatchRunError::Skipped(SkipReason::BreakerDenied)),
-        PermitAdmission::Denied(SkipReason::BreakerDenied) => Err(BatchRunError::StaleFence),
-        PermitAdmission::Denied(reason) => Err(BatchRunError::Skipped(reason)),
-    }
+    super::pipeline::admit(deps.store, &debit_req)
 }
 
 fn build_post(
@@ -264,7 +252,7 @@ impl ScorerPhaseDriver for PhaseDriver<'_, '_> {
             return;
         };
         self.lease.last_permit = Some(sent.permit);
-        let called = !matches!(wire, ScorerWireOutcome::TransportPolicyDenied(_));
+        let called = wire.attempted();
         let latency_ms = self.deps.clock.now_ms().saturating_sub(sent.started_ms);
         if let Err(error) = handle_wire_outcome(
             self.deps,
@@ -325,34 +313,4 @@ pub(super) fn run_phase(
         return Err(error);
     }
     Ok(driver.phase)
-}
-
-pub(super) fn finalize_breaker(
-    deps: &ScoringDeps<'_>,
-    endpoint_key: &str,
-    breaker_params: BreakerParams,
-    lease: &ActiveLease,
-    outcome: CompletionOutcome,
-) -> Result<(), BatchRunError> {
-    let now_i64 = i64::try_from(deps.clock.now_ms()).unwrap_or(i64::MAX);
-    match deps
-        .store
-        .finalize_breaker_outcome(&BreakerFinalizeRequest {
-            endpoint_key: endpoint_key.to_string(),
-            params: breaker_params,
-            fence: lease.fence.clone(),
-            permit: lease.last_permit.clone(),
-            after_embargo: lease
-                .embargo_permit
-                .clone()
-                .filter(|_| outcome == CompletionOutcome::Auth),
-            paired_auth: None,
-            outcome,
-            now_ms: now_i64,
-        })
-        .map_err(BatchRunError::StoreError)?
-    {
-        FenceResult::Accepted(_) => Ok(()),
-        FenceResult::StaleFence => Err(BatchRunError::StaleFence),
-    }
 }

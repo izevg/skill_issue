@@ -47,7 +47,7 @@ fn scan_persists_missing_skill_md_and_resource_missing_ref_without_excluding_val
 -> TestResult {
     // Arrange
     let sandbox = Sandbox::new()?;
-    let valid = "---\nname: valid-skill\ndescription: Valid skill with missing ref.\nkeywords: [valid]\n---\n\nSee [existing](references/present.md), [missing](references/not-found.md), and [external](https://example.com/doc).\n";
+    let valid = "---\nname: valid-skill\ndescription: Valid skill with missing ref.\nkeywords: [valid]\n---\n\nSee [existing][], [manual][manual-id] and [external](https://example.com/doc).\n\n[existing]: references/present.md\n[Manual-ID]: references/not-found.md\n";
     sandbox.write(".agents/valid-skill/SKILL.md", valid)?;
     sandbox.write(".agents/valid-skill/references/present.md", "# Present\n")?;
     sandbox.write(".agents/orphan/references/example.md", "# Orphan\n")?;
@@ -55,6 +55,7 @@ fn scan_persists_missing_skill_md_and_resource_missing_ref_without_excluding_val
 
     // Act
     let index = json_response(&sandbox.run(&["index", "refresh", "--json"])?)?;
+    let full = json_response(&sandbox.run(&["index", "refresh", "--full", "--json"])?)?;
     let validation = json_response(&sandbox.run(&["skills", "validate", "--json"])?)?;
     let catalog = dashboard.get("/api/v1/skills?issues_only=true")?.json()?;
     let active = dashboard.get("/api/v1/skills")?.json()?;
@@ -78,9 +79,71 @@ fn scan_persists_missing_skill_md_and_resource_missing_ref_without_excluding_val
         issue_codes(index["issues"].as_array().ok_or("Index issues")?.iter()),
         expected
     );
+    assert_eq!(index["issues"], full["issues"]);
     assert_eq!(index["issues"], validation["issues"]);
     assert_eq!(issue_codes(ui_issues.iter()), expected);
     assert_eq!(active["skills"].as_array().map(Vec::len), Some(1));
     assert_eq!(active["skills"][0]["skill_id"], "valid-skill");
+    Ok(())
+}
+
+fn named_skill(sandbox: &Sandbox, id: &str) -> TestResult {
+    sandbox.write(
+        &format!(".agents/skills/{id}/SKILL.md"),
+        format!("---\nname: {id}\ndescription: Library test.\nkeywords: [demo]\n---\n"),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn resource_named_skills_and_siblings_survive_both_refresh_modes() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    sandbox.skill()?;
+    sandbox.run(&["index", "refresh", "--json"])?;
+    named_skill(&sandbox, "scripts")?;
+    named_skill(&sandbox, "references")?;
+    named_skill(&sandbox, "assets")?;
+    let dashboard = Dashboard::start(&sandbox)?;
+
+    // Act
+    let ordinary = json_response(&sandbox.run(&["index", "refresh", "--json"])?)?;
+    let full = json_response(&sandbox.run(&["index", "refresh", "--full", "--json"])?)?;
+    let catalog = dashboard.get("/api/v1/skills")?.json()?;
+    let names = catalog["skills"]
+        .as_array()
+        .ok_or("Catalog rows")?
+        .iter()
+        .filter_map(|row| row["skill_id"].as_str())
+        .collect::<BTreeSet<_>>();
+
+    // Assert
+    assert_eq!(ordinary["indexed_skills"], 4);
+    assert_eq!(ordinary["issues"], json!([]));
+    assert_eq!(full["indexed_skills"], 4);
+    assert_eq!(full["issues"], json!([]));
+    assert_eq!(
+        names,
+        BTreeSet::from(["assets", "pdf-extract", "references", "scripts"])
+    );
+    Ok(())
+}
+
+#[test]
+fn unrelated_files_are_not_orphan_skill_directories() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    sandbox.write(".agents/notes/README.md", "# Notes")?;
+    sandbox.write(".agents/other/log.txt", "log")?;
+    sandbox.write(".agents/plain/scripts", "file")?;
+    sandbox.write(".agents/plain/references", "file")?;
+    sandbox.write(".agents/plain/assets", "file")?;
+
+    // Act
+    let report = json_response(&sandbox.run(&["index", "refresh", "--full", "--json"])?)?;
+
+    // Assert
+    assert_eq!(report["indexed_skills"], 0);
+    assert_eq!(report["issues"], json!([]));
     Ok(())
 }

@@ -33,6 +33,7 @@ pub(super) struct ScorerSettings {
     pub state_max_chars: Option<usize>,
     pub shortlist_max: Option<usize>,
     pub ema_alpha_bps: Option<u16>,
+    pub breaker_failure_threshold: Option<NonZeroU32>,
     pub timeout_hook_ms: Option<u64>,
     pub timeout_pull_ms: Option<u64>,
 }

@@ -250,3 +250,46 @@ fn find_missing_resource_refs_flags_unresolved_relative_links_and_ignores_extern
     assert_eq!(diagnostics[0].severity, SkillIssueSeverity::Warning);
     assert!(diagnostics[0].message.contains("references/not-found.md"));
 }
+
+#[test]
+fn used_reference_links_resolve_normalized_labels_and_skip_code_and_remote_targets() {
+    // Arrange
+    let body = r#"See [manual][Manual   ID], [Collapsed][], [SHORT], [ok], [alias] and [inline](missing.md).
+[web] [secure] [mail] [section] `[example]` ``[example]`` [hidden]
+~~~
+[example]
+[hidden]: fenced.md
+~~~
+
+[manual id]: <references/missing manual.md> "Guide"
+[manual id]: ignored-duplicate.md
+[collapsed]: assets/image.png
+[short]: scripts/demo.sh
+[alias]: ./missing.md#example
+[ok]: references/present.md
+[unused]: unused.md
+[web]: http://example.org
+[secure]: https://example.org
+[mail]: mailto:x@example.org
+[section]: #top
+[example]: in-code.md"#;
+    let existing = BTreeSet::from(["references/present.md"]);
+
+    // Act
+    let diagnostics = find_missing_resource_refs(body, &existing);
+    let missing: Vec<_> = diagnostics
+        .iter()
+        .map(|issue| issue.message.as_str())
+        .collect();
+
+    // Assert
+    assert_eq!(
+        missing,
+        [
+            "referenced resource 'references/missing manual.md' does not exist",
+            "referenced resource 'assets/image.png' does not exist",
+            "referenced resource 'scripts/demo.sh' does not exist",
+            "referenced resource 'missing.md' does not exist",
+        ]
+    );
+}

@@ -4,7 +4,7 @@ use skill_issue_application::{
     ports::StateStorePort,
     push::{LifecycleDeps, ToolObserveDeps},
 };
-use skill_issue_domain::session::SessionRef;
+use skill_issue_domain::session::{BindingStatus, SessionRef, SessionState};
 use skill_issue_harness::{
     HarnessId, SkillEvent, adapter_for,
     protocol::{HookBinding, HookDeps, HookEventEvidence, run_hook},
@@ -73,6 +73,8 @@ impl Engine<'_> {
         let current = self.sessions.get(host).cloned().ok_or_else(invalid)?;
         let binding = HookBinding::from_verified_launcher(current.clone(), host.into(), None)
             .ok_or_else(invalid)?;
+        let before = self.store.load_registry()?;
+        let prior = before.sessions.get(&current.key).ok_or_else(invalid)?;
         self.run_native_start(event, payload, binding, None)?;
         let registry = self.store.load_registry()?;
         let state = registry
@@ -80,9 +82,12 @@ impl Engine<'_> {
             .get(&current.key)
             .filter(|state| state.session_ref().generation == current.generation + 1)
             .ok_or_else(|| Failure::unavailable("Native resume did not advance generation"))?;
+        let bindings = resumed_bindings(prior, state)?;
         self.sessions
             .insert(host.into(), state.session_ref().clone());
-        Ok(json!({"session_generation": state.session_ref().generation}))
+        Ok(
+            json!({"session_generation": state.session_ref().generation, "resumed_bindings": bindings}),
+        )
     }
 
     fn native_fork(
@@ -116,6 +121,32 @@ impl Engine<'_> {
             .insert(child_id.into(), state.session_ref().clone());
         Ok(json!({"session_generation":state.session_ref().generation,"parent_session_id":host}))
     }
+}
+
+fn resumed_bindings(prior: &SessionState, resumed: &SessionState) -> Result<Vec<Value>, Failure> {
+    let mut observed = Vec::new();
+    for (slot, binding) in &prior.bindings {
+        if binding.status == BindingStatus::Fresh {
+            continue;
+        }
+        let saved = resumed
+            .bindings
+            .get(slot)
+            .filter(|saved| {
+                saved.generation == resumed.session_ref().generation
+                    && saved.key == binding.key
+                    && saved.status == BindingStatus::LoadUnknown
+            })
+            .ok_or_else(|| {
+                Failure::unavailable("Native resume lost a versioned LoadUnknown binding")
+            })?;
+        observed.push(json!({
+            "scope_root_id": saved.key.scope_root_id, "skill_id": saved.key.skill_id,
+            "version_hash": saved.key.version_hash, "generation": saved.generation,
+            "status": format!("{:?}", saved.status)
+        }));
+    }
+    Ok(observed)
 }
 
 enum NativeStart {

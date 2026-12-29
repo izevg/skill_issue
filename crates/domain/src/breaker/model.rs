@@ -83,6 +83,8 @@ pub enum CompletionOutcome {
     },
     /// HTTP 401/403 authentication failure.
     Auth,
+    /// HTTP redirect received. Release the probe without following the redirect.
+    Http3xx,
     /// Local privacy/transport policy denial (releases `HalfOpen` back to `Open` with prior origin).
     LocalPolicyDenied,
 }

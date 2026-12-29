@@ -319,7 +319,7 @@ fn dispatch_probe(
         fence: claim.fence.clone(),
         allow_auth: privacy.allow_auth,
     });
-    *posts_sent = u32::from(!matches!(wire, ScorerWireOutcome::TransportPolicyDenied(_)));
+    *posts_sent = u32::from(wire.attempted());
     finish_probe_wire(
         deps,
         &ProbeCtx {

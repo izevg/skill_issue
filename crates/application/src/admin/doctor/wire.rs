@@ -64,7 +64,9 @@ pub(super) fn classify_probe_wire(
         ),
         ScorerWireOutcome::TransportPolicyDenied(detail) => (
             CompletionOutcome::LocalPolicyDenied,
-            Err(ApplicationError::ScorerTransportPolicyDenied(detail)),
+            Err(ApplicationError::ScorerTransportPolicyDenied(
+                detail.to_string(),
+            )),
         ),
         ScorerWireOutcome::Http429 { retry_after_raw } => {
             classify_429_probe(retry_after_raw.as_deref(), strict, now_i64, cooldown_ms)

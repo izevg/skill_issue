@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
+use skill_issue_domain::session::SessionRef;
 
 use super::{super::fixtures::field, validation::optional_array};
 use crate::output::Failure;
 
 #[derive(Default)]
 pub(super) struct DeliveryReplay {
-    cleared: BTreeMap<String, BTreeSet<String>>,
+    cleared: BTreeMap<String, (u64, BTreeSet<String>)>,
 }
 
 impl DeliveryReplay {
@@ -15,6 +16,7 @@ impl DeliveryReplay {
         &mut self,
         row: &Value,
         event: &Value,
+        active_sessions: &BTreeMap<String, SessionRef>,
         outcome: &mut Value,
     ) -> Result<(), Failure> {
         let states = &outcome["delivery_state_by_session"];
@@ -22,7 +24,19 @@ impl DeliveryReplay {
             return Ok(());
         };
         let current = field(event, "session_id")?;
-        self.track_invalidations(event, current, &states[current])?;
+        self.cleared.retain(|id, (generation, skills)| {
+            skills.retain(|skill| states[id][skill] == "stale");
+            !skills.is_empty()
+                && active_sessions
+                    .get(id)
+                    .is_some_and(|s| s.generation == *generation)
+        });
+        self.track_invalidations(
+            event,
+            current,
+            active_sessions.get(current),
+            &states[current],
+        )?;
         let projected: serde_json::Map<_, _> = sessions
             .iter()
             .map(|(id, state)| (id.clone(), self.session(row, id, state)))
@@ -37,10 +51,14 @@ impl DeliveryReplay {
         &mut self,
         event: &Value,
         id: &str,
+        session: Option<&SessionRef>,
         state: &Value,
     ) -> Result<(), Failure> {
         match field(event, "type")? {
             "post_compaction" => {
+                let generation = session
+                    .ok_or_else(|| Failure::unavailable("Missing compacted session"))?
+                    .generation;
                 let skills = state
                     .as_object()
                     .into_iter()
@@ -48,11 +66,11 @@ impl DeliveryReplay {
                     .filter(|(_, value)| *value == "stale")
                     .map(|(skill, _)| skill.clone())
                     .collect();
-                self.cleared.insert(id.into(), skills);
+                self.cleared.insert(id.into(), (generation, skills));
             }
             "catalog_mutation" => {
                 let skill = field(event, "skill_id")?;
-                for bindings in self.cleared.values_mut() {
+                for (_, bindings) in self.cleared.values_mut() {
                     bindings.remove(skill);
                 }
             }
@@ -72,7 +90,7 @@ impl DeliveryReplay {
             let cleared = self
                 .cleared
                 .get(id)
-                .is_some_and(|items| items.contains(skill));
+                .is_some_and(|(_, items)| items.contains(skill));
             let value = match state.as_str() {
                 Some("stale") if cleared => json!("unknown"),
                 Some("discovered") => json!("unknown"),
