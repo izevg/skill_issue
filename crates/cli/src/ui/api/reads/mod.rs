@@ -190,7 +190,11 @@ fn metrics(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {
 }
 
 fn metric_latency(mut metrics: Value, scorer: LatencyPercentiles) -> Value {
-    metrics["p50_ms"] = metrics["latency_p50_ms"].as_f64().or(scorer.p50_ms).into();
-    metrics["p95_ms"] = metrics["latency_p95_ms"].as_f64().or(scorer.p95_ms).into();
+    let p50 = metrics["latency_p50_ms"].as_f64().or(scorer.p50_ms);
+    let p95 = metrics["latency_p95_ms"].as_f64().or(scorer.p95_ms);
+    metrics["p50_ms"] = json!(p50);
+    metrics["latency_p50_ms"] = json!(p50);
+    metrics["p95_ms"] = json!(p95);
+    metrics["latency_p95_ms"] = json!(p95);
     metrics
 }

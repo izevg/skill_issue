@@ -54,6 +54,8 @@ impl Credentials {
             (false, false) => Some(Duration::from_secs(120)),
             (false, true) => None,
         };
+        #[cfg(debug_assertions)]
+        let ttl = ttl.map(bootstrap_test_ttl);
         let bootstrap = ttl
             .map(|ttl| {
                 Ok::<_, Failure>(Bootstrap {
@@ -117,6 +119,16 @@ impl Credentials {
             capability: bootstrap.value.clone(),
         }))
     }
+}
+
+#[cfg(debug_assertions)]
+fn bootstrap_test_ttl(ttl: Duration) -> Duration {
+    if let Ok(value) = std::env::var("SKILL_ISSUE_UI_TEST_BOOTSTRAP_TTL_MS")
+        && let Ok(ms) = value.parse()
+    {
+        return ttl.min(Duration::from_millis(ms));
+    }
+    ttl
 }
 
 pub(super) fn open_browser(url: &str) -> Result<(), Failure> {

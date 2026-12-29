@@ -69,6 +69,48 @@ fn dashboard_projects_real_token_totals_and_latency_percentiles() -> TestResult 
     Ok(())
 }
 
+#[test]
+fn dashboard_latency_aliases_match_when_only_scorer_samples_exist() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let store = SqliteStore::open(sandbox.path().join("data/state.db"))?;
+    store.record_telemetry(
+        None,
+        RuntimeTelemetry::ScorerCall {
+            latency_ms: 12,
+            tokens_est: 1,
+        },
+    )?;
+    store.record_telemetry(
+        None,
+        RuntimeTelemetry::ScorerCall {
+            latency_ms: 38,
+            tokens_est: 1,
+        },
+    )?;
+    let dashboard = Dashboard::start(&sandbox)?;
+
+    // Act
+    let health = dashboard.get("/api/v1/health")?.json()?;
+    let metrics = dashboard.get("/api/v1/metrics/summary")?.json()?;
+    let snapshot = dashboard.get("/api/v1/snapshot")?.json()?;
+
+    // Assert
+    assert!(
+        [&health, &metrics, &snapshot["metrics"]]
+            .into_iter()
+            .all(|document| {
+                [
+                    &document["p50_ms"],
+                    &document["latency_p50_ms"],
+                    &document["p95_ms"],
+                    &document["latency_p95_ms"],
+                ] == [&json!(12.0), &json!(12.0), &json!(38.0), &json!(38.0)]
+            })
+    );
+    Ok(())
+}
+
 fn session_events(store: &SqliteStore) -> TestResult<Vec<StateEvent>> {
     match store.replay_state_events(Some(0))? {
         FeedReplay::Events(events) => Ok(events),

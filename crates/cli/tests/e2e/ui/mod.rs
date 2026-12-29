@@ -97,6 +97,13 @@ impl Dashboard {
         self.get_with(path, &self.token)
     }
 
+    fn get_unsigned(&self, path: &str) -> TestResult<Http> {
+        self.complete(&format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\n\r\n",
+            self.host
+        ))
+    }
+
     fn get_with(&self, path: &str, token: &str) -> TestResult<Http> {
         self.complete(&format!(
             "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",

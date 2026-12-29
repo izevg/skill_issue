@@ -48,7 +48,12 @@ pub(crate) fn run(args: Ui) -> Result<(), Failure> {
         && args.open
         && open_browser(&handoff.url).is_err()
     {
-        diagnostic("skill-issue: could not open browser; use the printed handoff URL");
+        let message = if args.json_ready {
+            "skill-issue: could not open browser"
+        } else {
+            "skill-issue: could not open browser; use the printed handoff URL"
+        };
+        diagnostic(message);
     }
     serve(&Arc::new(server), listener).and(discovery.close())
 }

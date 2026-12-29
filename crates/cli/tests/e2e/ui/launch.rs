@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{Dashboard, Http, Sandbox, TestResult, spawn_dashboard};
 
@@ -45,12 +45,64 @@ pub(super) fn interactive(
 
 impl Dashboard {
     pub(super) fn bootstrap(&self, capability: &str, origin: &str) -> TestResult<Http> {
-        let body = json!({"capability":capability}).to_string();
+        self.bootstrap_json(json!({"capability":capability}), origin)
+    }
+
+    pub(super) fn bootstrap_json(&self, body: Value, origin: &str) -> TestResult<Http> {
+        let body = body.to_string();
         self.complete(&format!(
             "POST /bootstrap HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             self.host, body.len()
         ))
     }
+}
+
+#[test]
+fn browser_open_failure_only_advertises_the_handoff_url_in_interactive_mode() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let mut interactive_command = sandbox.command();
+    interactive_command
+        .args(["ui", "--open"])
+        .env("PATH", sandbox.path());
+    let mut json_command = sandbox.command();
+    json_command
+        .args(["ui", "--open", "--port", &available_port()?, "--json-ready"])
+        .env("PATH", sandbox.path());
+
+    // Act
+    let (mut interactive_dashboard, _, _) = interactive(&sandbox, interactive_command)?;
+    let interactive_stderr = stop_and_read_stderr(&mut interactive_dashboard)?;
+    let mut json_dashboard = Dashboard::ready(json_command)?;
+    let json_stderr = stop_and_read_stderr(&mut json_dashboard)?;
+    let extra_stdout = json_dashboard.extra_output()?;
+
+    // Assert
+    assert_eq!(
+        interactive_stderr,
+        "skill-issue: could not open browser; use the printed handoff URL\n"
+    );
+    assert_eq!(json_stderr, "skill-issue: could not open browser\n");
+    assert_eq!(extra_stdout, "");
+    Ok(())
+}
+
+fn stop_and_read_stderr(dashboard: &mut Dashboard) -> TestResult<String> {
+    // Wait for the HTTP loop so shutdown cannot interrupt browser-launch diagnostics.
+    dashboard.get_unsigned("/")?;
+    let status = dashboard.child.stop()?;
+    if !status.success() {
+        return Err("Dashboard did not shut down cleanly".into());
+    }
+    let mut output = String::new();
+    dashboard
+        .child
+        .0
+        .stderr
+        .take()
+        .ok_or("Dashboard stderr pipe")?
+        .read_to_string(&mut output)?;
+    Ok(output)
 }
 
 #[test]

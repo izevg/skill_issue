@@ -1,4 +1,6 @@
-use super::{Dashboard, Sandbox, TestResult, launch::interactive};
+use serde_json::{Value, json};
+
+use super::{Dashboard, Http, Sandbox, TestResult, launch::interactive};
 
 #[test]
 fn browser_preconnect_can_send_the_shell_request_after_connecting() -> TestResult {
@@ -65,7 +67,16 @@ fn dashboard_rejects_duplicate_authority_headers_and_ignores_cookie_auth() -> Te
 
 fn for_protected_headers<const N: usize>(responses: [&super::Http; N]) -> TestResult {
     // Arrange
-    let expected_csp = "default-src 'none'";
+    let expected_csp = [
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src 'self'",
+        "connect-src 'self'",
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+    ];
 
     // Act
     let protected = responses.iter().map(|reply| &reply.headers).all(|headers| {
@@ -77,7 +88,7 @@ fn for_protected_headers<const N: usize>(responses: [&super::Http; N]) -> TestRe
                 .is_some_and(|value| value == "no-store")
             && headers
                 .get("content-security-policy")
-                .is_some_and(|value| value.starts_with(expected_csp))
+                .is_some_and(|value| value.split("; ").eq(expected_csp))
             && headers
                 .keys()
                 .all(|key| !key.starts_with("access-control-"))
@@ -87,6 +98,129 @@ fn for_protected_headers<const N: usize>(responses: [&super::Http; N]) -> TestRe
     protected
         .then_some(())
         .ok_or_else(|| "Missing security header or unexpected CORS header".into())
+}
+
+#[test]
+fn public_dashboard_assets_have_the_expected_media_types_and_security_headers() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let dashboard = Dashboard::start(&sandbox)?;
+
+    // Act
+    let shell = dashboard.get_unsigned("/")?;
+    let app = dashboard.get_unsigned("/app.js")?;
+    let views = dashboard.get_unsigned("/dashboard.js")?;
+    let css = dashboard.get_unsigned("/app.css")?;
+    let assets = [&shell, &app, &views, &css];
+    let media = assets.map(|response| response.headers.get("content-type").map(String::as_str));
+    let html = std::str::from_utf8(&shell.body)?;
+
+    // Assert
+    assert_eq!(assets.map(|response| response.status), [200; 4]);
+    assert_eq!(
+        media,
+        [
+            Some("text/html; charset=utf-8"),
+            Some("text/javascript; charset=utf-8"),
+            Some("text/javascript; charset=utf-8"),
+            Some("text/css; charset=utf-8"),
+        ]
+    );
+    assert!(html.contains("<form id=\"handoff\""));
+    for_protected_headers(assets)?;
+    Ok(())
+}
+
+#[test]
+fn t3_setup_snippet_requires_a_bearer_and_matches_the_dashboard_action() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let dashboard = Dashboard::start(&sandbox)?;
+    let path = "/api/v1/setup/t3";
+
+    // Act
+    let unsigned = dashboard.get_unsigned(path)?;
+    let authenticated = dashboard.get(path)?;
+    let document = authenticated.json()?;
+    let snippet: Value = serde_json::from_str(document["snippet"].as_str().ok_or("T3 snippet")?)?;
+
+    // Assert
+    assert_eq!(unsigned.status, 401);
+    assert_eq!(unsigned.json()?.get("snippet"), None);
+    assert_eq!(authenticated.status, 200);
+    assert_eq!(
+        snippet,
+        json!({"scripts":[{
+            "name":"Skill Issue Dashboard","command":"skill-issue ui --port 43217","icon":"lint",
+            "stopOnSettle":true,"previewUrl":"http://127.0.0.1:43217","autoOpenPreview":true
+        }]})
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn bootstrap_rejects_expired_capability_without_issuing_a_bearer() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let mut command = sandbox.command();
+    command
+        .arg("ui")
+        .env("SKILL_ISSUE_UI_TEST_BOOTSTRAP_TTL_MS", "0");
+    let (dashboard, _, capability) = interactive(&sandbox, command)?;
+    let origin = format!("http://{}", dashboard.host);
+
+    // Act
+    let response = dashboard.bootstrap(&capability, &origin)?;
+
+    // Assert
+    assert_bootstrap_denied(&response, 401, "UNAUTHORIZED")?;
+    Ok(())
+}
+
+#[test]
+fn bootstrap_rejects_missing_and_empty_capabilities_without_a_bearer() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let mut command = sandbox.command();
+    command.arg("ui");
+    let (dashboard, _, _) = interactive(&sandbox, command)?;
+    let origin = format!("http://{}", dashboard.host);
+
+    // Act
+    let missing = dashboard.bootstrap_json(json!({}), &origin)?;
+    let empty = dashboard.bootstrap("", &origin)?;
+
+    // Assert
+    assert_bootstrap_denied(&missing, 400, "INVALID_ARGS")?;
+    assert_bootstrap_denied(&empty, 401, "UNAUTHORIZED")?;
+    Ok(())
+}
+
+#[test]
+fn bootstrap_rejects_capabilities_in_json_ready_mode_without_browser_open() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let dashboard = Dashboard::start(&sandbox)?;
+    let origin = format!("http://{}", dashboard.host);
+
+    // Act
+    let response = dashboard.bootstrap(&dashboard.token, &origin)?;
+
+    // Assert
+    assert_bootstrap_denied(&response, 401, "UNAUTHORIZED")?;
+    Ok(())
+}
+
+fn assert_bootstrap_denied(response: &Http, status: u16, code: &str) -> TestResult {
+    let document = response.json()?;
+    assert_eq!(response.status, status);
+    assert_eq!(document["error"]["code"], code);
+    assert!(
+        document.get("token").is_none(),
+        "Rejected bootstrap returned a bearer"
+    );
+    Ok(())
 }
 
 #[test]
