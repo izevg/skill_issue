@@ -21,6 +21,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "skill-issue-application"
+version = "0.0.0"
+dependencies = [
+ "skill-issue-domain",
+ "thiserror",
+]
+
+[[package]]
 name = "skill-issue-domain"
 version = "0.0.0"
 dependencies = [

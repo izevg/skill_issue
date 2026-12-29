@@ -1,0 +1,179 @@
+use std::cell::RefCell;
+
+use skill_issue_application::push::{LifecycleDeps, LifecycleEvent, handle_lifecycle_event};
+use skill_issue_domain::governor::{CommittedPermit, OperationScope};
+use skill_issue_domain::session::{SessionRef, SessionRegistry, TransitionOutcome};
+use skill_issue_domain::update::{Event as UpdateEvent, Target, UpdateState, Version};
+
+use crate::fixtures::memory_store::MemoryStore;
+use crate::fixtures::system_fakes::MockUpdate;
+use crate::fixtures::{child_session, root_session};
+
+fn mock_update_with_notice() -> Result<MockUpdate, String> {
+    let mut state = UpdateState::default();
+    let from = Version::parse("0.1.0").map_err(|e| e.to_string())?;
+    let to = Version::parse("0.2.0").map_err(|e| e.to_string())?;
+    state.record_updated(&from, &to);
+    Ok(MockUpdate {
+        current: to,
+        target: Some(Target::MacArm64),
+        exe_path: "/usr/local/bin/skill-issue".into(),
+        state: RefCell::new(state),
+        latest: Ok(to),
+        checksums: String::new(),
+        archive: Vec::new(),
+        computed_sha256: String::new(),
+        fetch_calls: RefCell::new(0),
+        install_calls: RefCell::new(Vec::new()),
+    })
+}
+
+fn start_ok(deps: &LifecycleDeps<'_>, session: &SessionRef, src: &str) -> Result<(), String> {
+    let out = handle_lifecycle_event(
+        deps,
+        LifecycleEvent::SessionStart {
+            session: session.clone(),
+            source_id: src.into(),
+            event_ts_ms: 100,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(out.transition, TransitionOutcome::Applied);
+    Ok(())
+}
+
+#[test]
+fn session_start_pops_pending_update_notice_once() -> Result<(), String> {
+    let store = MemoryStore::default();
+    let updater = mock_update_with_notice()?;
+    let deps = LifecycleDeps {
+        store: &store,
+        update: Some(&updater),
+    };
+    let s1 = root_session("life-1")?;
+    let s2 = root_session("life-2")?;
+
+    let first = handle_lifecycle_event(
+        &deps,
+        LifecycleEvent::SessionStart {
+            session: s1,
+            source_id: "src-1".into(),
+            event_ts_ms: 100,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let second = handle_lifecycle_event(
+        &deps,
+        LifecycleEvent::SessionStart {
+            session: s2,
+            source_id: "src-2".into(),
+            event_ts_ms: 200,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    assert_eq!(first.transition, TransitionOutcome::Applied);
+    assert_eq!(
+        first.update_notice,
+        Some(UpdateEvent::Updated {
+            from: "0.1.0".into(),
+            to: "0.2.0".into()
+        })
+    );
+    assert_eq!(second.update_notice, None);
+    Ok(())
+}
+
+#[test]
+fn compact_generation_increments_generation() -> Result<(), String> {
+    let store = MemoryStore::default();
+    let deps = LifecycleDeps {
+        store: &store,
+        update: None,
+    };
+    let s1 = root_session("life-compact")?;
+    start_ok(&deps, &s1, "st")?;
+
+    let out = handle_lifecycle_event(
+        &deps,
+        LifecycleEvent::CompactGeneration {
+            session: s1.clone(),
+            expected_gen: 1,
+            source_id: "cmp-1".into(),
+            event_ts_ms: 200,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    assert_eq!(out.transition, TransitionOutcome::Applied);
+    let generation = store
+        .registry
+        .borrow()
+        .sessions
+        .get(&s1.key)
+        .map(|s| s.session_ref().generation);
+    assert_eq!(generation, Some(2));
+    Ok(())
+}
+
+#[test]
+fn fork_creates_fresh_child_session() -> Result<(), String> {
+    let store = MemoryStore::default();
+    let deps = LifecycleDeps {
+        store: &store,
+        update: None,
+    };
+    let parent = root_session("parent-1")?;
+    let child = child_session("child-1")?;
+    start_ok(&deps, &parent, "st")?;
+
+    let out = handle_lifecycle_event(
+        &deps,
+        LifecycleEvent::ForkSession {
+            parent: parent.clone(),
+            child: child.clone(),
+            event_ts_ms: 200,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    assert_eq!(out.transition, TransitionOutcome::Applied);
+    assert!(store.registry.borrow().sessions.contains_key(&child.key));
+    Ok(())
+}
+
+#[test]
+fn retire_tombstones_session_and_preserves_rolling_debits() -> Result<(), String> {
+    let store = MemoryStore::default();
+    store.ledger.borrow_mut().permits.push(CommittedPermit {
+        id: 1,
+        scope: OperationScope::PromptTurn {
+            session_id: "ret-1".into(),
+            turn_seq: 1,
+        },
+        charged_ms: 5_000,
+        consumed: true,
+    });
+    let deps = LifecycleDeps {
+        store: &store,
+        update: None,
+    };
+    let s1 = root_session("ret-1")?;
+    start_ok(&deps, &s1, "st")?;
+
+    let out = handle_lifecycle_event(
+        &deps,
+        LifecycleEvent::RetireSession {
+            session: s1.clone(),
+            source_id: "bye".into(),
+            event_ts_ms: 200,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    assert_eq!(out.transition, TransitionOutcome::Applied);
+    let reg: SessionRegistry = store.registry.borrow().clone();
+    assert!(reg.tombstones.contains(&s1.key));
+    assert_eq!(store.ledger.borrow().permits.len(), 1);
+    Ok(())
+}

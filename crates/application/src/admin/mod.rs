@@ -1,0 +1,10 @@
+//! Diagnostic `doctor` and online parity evaluation use cases.
+
+pub mod doctor;
+pub mod eval;
+
+pub use doctor::{DoctorDeps, DoctorReport, DoctorRequest, ProbeStatus, run_doctor};
+pub use eval::{
+    EvalArmMode, EvalDeps, ParityCaseRequest, ParityCaseResult, ParityComparisonSummary,
+    check_eval_budget_preflight, run_parity_case,
+};

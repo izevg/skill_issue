@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/domain"]
+members = ["crates/domain", "crates/application"]
 
 [workspace.package]
 version = "0.0.0"
@@ -10,6 +10,7 @@ repository = "https://github.com/izevg/skill_issue"
 publish = false
 
 [workspace.dependencies]
+skill-issue-domain = { path = "crates/domain" }
 thiserror = "2"
 
 [workspace.lints.rust]
