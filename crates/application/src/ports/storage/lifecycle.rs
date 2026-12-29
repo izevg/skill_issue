@@ -1,0 +1,58 @@
+//! Domain transition evaluation shared by session storage adapters.
+
+use skill_issue_domain::session::{EventReceipt, SessionRegistry, TransitionOutcome};
+
+use super::LifecycleTransition;
+use crate::ApplicationError;
+
+impl LifecycleTransition {
+    /// Evaluates this lifecycle transition against the registry inside the store transaction.
+    pub fn apply_to(
+        &self,
+        reg: &mut SessionRegistry,
+    ) -> Result<TransitionOutcome, ApplicationError> {
+        match self {
+            Self::Start(m) => reg
+                .start_session(
+                    m.session.clone(),
+                    EventReceipt::Start {
+                        source_id: m.source_id.clone(),
+                    },
+                    m.event_ts_ms,
+                )
+                .map_err(ApplicationError::Domain),
+            Self::Compact { meta, expected_gen } => reg
+                .compact_generation(
+                    &meta.session,
+                    *expected_gen,
+                    EventReceipt::Invalidate {
+                        generation: *expected_gen,
+                        source_id: meta.source_id.clone(),
+                    },
+                    meta.event_ts_ms,
+                )
+                .map_err(ApplicationError::Domain),
+            Self::Fork {
+                parent,
+                child,
+                event_ts_ms,
+            } => Ok(reg.fork_session(
+                parent,
+                child.clone(),
+                EventReceipt::Fork {
+                    generation: parent.generation,
+                    child: child.key.clone(),
+                },
+                *event_ts_ms,
+            )),
+            Self::Retire(m) => Ok(reg.retire_session(
+                &m.session,
+                EventReceipt::Retire {
+                    generation: m.session.generation,
+                    source_id: m.source_id.clone(),
+                },
+                m.event_ts_ms,
+            )),
+        }
+    }
+}

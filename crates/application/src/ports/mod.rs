@@ -1,0 +1,27 @@
+//! Driven Hexagonal port traits and shared transport/storage DTOs.
+
+pub mod scorer;
+pub mod storage;
+pub mod system;
+
+pub use scorer::{
+    ChoiceGroupRequest, DoctorProbeRequest, EndpointPrivacyPolicy, NoulChunkRequest, ProbeMode,
+    ScoredCandidateItem, ScorerChunkResult, ScorerPhaseDriver, ScorerPost, ScorerWireOutcome,
+    SecretApiKey, SystemOneEndpointConfig, SystemOneScorerPort, drive_serial_phase,
+};
+pub use storage::{
+    BindingSnapshot, BreakerFence, BreakerFinalizeRequest, CacheLookupError, CatalogPublishOutcome,
+    CatalogPublishRequest, ClaimProbeRequest, ClaimedProbe, DebounceMark, FenceResult,
+    IndexedSkillRecord, LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition,
+    LoadStageCommit, LoadStageOutcome, LoadTerminalCommit, LoadedSkillContent, NativeReadCommit,
+    PermitAdmission, PostDebitRequest, PromptReservationOutcome, ReservePromptRequest,
+    ResourceEntry, ScoredTurnCommit, ScorerCachePort, SemanticAnchor, SemanticControls,
+    SessionEventMeta, SessionSnapshot, SkillIssueRecord, SkippedTurnCommit, StateStorePort,
+    StoreHealth,
+};
+pub use system::{
+    ArtifactStat, BackupCreateRequest, ClockPort, ConfigPort, GlobalConfig, GuardedReplaceRequest,
+    LibraryFsPort, RawSkillFile, ReadFileResult, RepairPlanId, RootKind, ScopedSkillRoot,
+    SkillFileTarget, SkillResourceReadRequest, SmokeCheckRequest, UpdateInstallRequest,
+    UpdateLockedOps, UpdatePort,
+};
