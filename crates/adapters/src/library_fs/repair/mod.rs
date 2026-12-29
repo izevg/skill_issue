@@ -1,0 +1,147 @@
+mod backups;
+
+use skill_issue_application::{
+    ApplicationError,
+    ports::{BackupCreateRequest, ClockPort, GuardedReplaceRequest},
+};
+use skill_issue_domain::safety::{
+    FileImage, GuardedTargetSnapshot, PatchOutcome, ReplacementCapability, WalkOutcome,
+};
+use std::path::Path;
+
+use super::{Node, SKILL_LIMIT, contain_io, denied, walk};
+use crate::{clock::SystemClock, digest::sha256_hex};
+
+struct Target {
+    parent: Node,
+    file: Node,
+}
+
+fn target(root: Node, rel: &str) -> Result<Target, ApplicationError> {
+    let (directory, name) = rel.rsplit_once('/').unwrap_or((".", rel));
+    if name != "SKILL.md" {
+        return Err(denied(WalkOutcome::InvalidFileType));
+    }
+    let parent = walk::resolve(root, directory)?.node;
+    if !parent.is_dir {
+        return Err(denied(WalkOutcome::InvalidFileType));
+    }
+    let file = regular_child(&parent)?;
+    Ok(Target { parent, file })
+}
+
+fn regular_child(parent: &Node) -> Result<Node, ApplicationError> {
+    match walk::lookup(parent, "SKILL.md")? {
+        walk::Entry::Node(file) if !file.is_dir && file.id.dev == parent.id.dev => Ok(file),
+        _ => Err(denied(WalkOutcome::EscapeDenied)),
+    }
+}
+
+fn snapshot(parent: &Node, file: &Node) -> Result<GuardedTargetSnapshot, ApplicationError> {
+    let sha256 = sha256_hex(&file.read(SKILL_LIMIT)?);
+    Ok(GuardedTargetSnapshot {
+        parent_dir_identity: parent.id,
+        image: FileImage::Present {
+            identity: file.id,
+            sha256,
+        },
+    })
+}
+
+pub(super) fn probe(
+    root: Node,
+    rel: &str,
+) -> Result<(GuardedTargetSnapshot, ReplacementCapability), ApplicationError> {
+    let target = target(root, rel)?;
+    let capability = if walk::REPLACEMENT_AVAILABLE {
+        ReplacementCapability::Conditional
+    } else {
+        ReplacementCapability::Unavailable
+    };
+    Ok((snapshot(&target.parent, &target.file)?, capability))
+}
+
+pub(super) fn backup(
+    root: Node,
+    directory: &Path,
+    req: &BackupCreateRequest,
+) -> Result<String, ApplicationError> {
+    let target = target(root, &req.target.target_rel_path)?;
+    if sha256_hex(req.original_content.as_bytes()) != req.pre_image_sha256 {
+        return Err(ApplicationError::PreImageMismatch(
+            req.target.target_rel_path.clone(),
+        ));
+    }
+    backups::create(directory, &target.file.path, req, SystemClock.now_ms())
+}
+
+pub(super) fn replace(
+    root: Node,
+    directory: &Path,
+    req: &GuardedReplaceRequest,
+) -> Result<PatchOutcome, ApplicationError> {
+    if !walk::REPLACEMENT_AVAILABLE {
+        return Ok(PatchOutcome::GuardedWriteRequired);
+    }
+    let target = target(root.duplicate()?, &req.target.target_rel_path)?;
+    let parent = &target.parent;
+    parent.file.lock().map_err(contain_io)?;
+    replace_locked(root, parent, directory, req)
+}
+
+fn replace_locked(
+    root: Node,
+    parent: &Node,
+    directory: &Path,
+    req: &GuardedReplaceRequest,
+) -> Result<PatchOutcome, ApplicationError> {
+    let file = regular_child(parent)?;
+    let before = snapshot(parent, &file)?;
+    if before != req.expected_pre {
+        return Ok(PatchOutcome::PreImageMismatch);
+    }
+    let bytes = req.proposed_content.as_bytes();
+    let hash = sha256_hex(bytes);
+    let proposed = GuardedTargetSnapshot {
+        parent_dir_identity: parent.id,
+        image: FileImage::Present {
+            identity: file.id,
+            sha256: hash.clone(),
+        },
+    };
+    if bytes.len() as u64 > SKILL_LIMIT || proposed != req.expected_post {
+        return Ok(PatchOutcome::PostImageMismatch);
+    }
+    backups::verify(directory, &file.path, req, &hash)?;
+    let recheck = || verify_preimage(root, &req.target.target_rel_path, &before);
+    let Some(staged) = walk::replace(parent, "SKILL.md", &file, bytes, recheck)? else {
+        return Ok(PatchOutcome::PreImageMismatch);
+    };
+    verify_postimage(
+        parent,
+        FileImage::Present {
+            identity: staged,
+            sha256: hash,
+        },
+    )
+}
+
+fn verify_preimage(
+    root: Node,
+    path: &str,
+    before: &GuardedTargetSnapshot,
+) -> Result<bool, ApplicationError> {
+    let current = target(root, path)?;
+    snapshot(&current.parent, &current.file).map(|live| live == *before)
+}
+
+fn verify_postimage(parent: &Node, expected: FileImage) -> Result<PatchOutcome, ApplicationError> {
+    let replaced = regular_child(parent)?;
+    snapshot(parent, &replaced).map(|after| {
+        if after.image == expected {
+            PatchOutcome::Applied
+        } else {
+            PatchOutcome::PostImageMismatch
+        }
+    })
+}

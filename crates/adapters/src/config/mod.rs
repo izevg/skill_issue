@@ -1,0 +1,204 @@
+//! Strict, centralized configuration and operator-local paths.
+
+mod endpoint;
+mod paths;
+mod settings;
+
+use std::{
+    collections::BTreeMap,
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
+use skill_issue_application::{
+    ApplicationError,
+    ports::{ConfigPort, EndpointPrivacyPolicy, GlobalConfig, SystemOneEndpointConfig},
+};
+use skill_issue_domain::governor::{InvocationConfig, ProjectInvocationOverride};
+
+pub use paths::AppPaths;
+use settings::{ProjectSettings, Settings, canonical};
+use skill_issue_application::ports::ScopedSkillRoot;
+
+/// Central TOML loader. The injected path denotes the central file, regardless of CWD.
+#[derive(Debug, Clone)]
+pub struct CentralConfig {
+    path: PathBuf,
+}
+
+impl CentralConfig {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    fn read(&self) -> Result<Loaded, ApplicationError> {
+        if !self.path.is_absolute()
+            || self
+                .path
+                .file_name()
+                .is_none_or(|name| name.to_string_lossy().starts_with('.'))
+        {
+            return Err(invalid(
+                "Supply an absolute path to the central config.toml",
+            ));
+        }
+        let settings = match dunce::canonicalize(&self.path) {
+            Ok(path) => read_settings(&path)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Settings::default(),
+            Err(error) => return Err(ApplicationError::IoError(error.to_string())),
+        };
+        Loaded::from_settings(settings, &self.path)
+    }
+}
+
+fn read_settings(path: &Path) -> Result<Settings, ApplicationError> {
+    for ancestor in path.ancestors().skip(1) {
+        match fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(_) => {
+                return Err(invalid(
+                    "The central config file must be outside project repositories",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ApplicationError::IoError(error.to_string())),
+        }
+    }
+    if path
+        .file_name()
+        .is_none_or(|name| name.to_string_lossy().starts_with('.'))
+    {
+        return Err(invalid(
+            "The central config file must not resolve to a dotfile",
+        ));
+    }
+    let text =
+        fs::read_to_string(path).map_err(|error| ApplicationError::IoError(error.to_string()))?;
+    toml_edit::de::from_str(&text)
+        .map_err(|error| invalid(format!("Invalid central config.toml: {}", error.message())))
+}
+
+struct Loaded {
+    global: GlobalConfig,
+    overrides: BTreeMap<String, ProjectInvocationOverride>,
+    privacy: BTreeMap<String, EndpointPrivacyPolicy>,
+}
+
+impl Loaded {
+    fn from_settings(settings: Settings, path: &Path) -> Result<Self, ApplicationError> {
+        let scorer = settings.scorer;
+        let invocation = scorer.invocation.global()?;
+        let mut extra_roots = settings
+            .roots
+            .iter()
+            .map(|root| root.resolve(None))
+            .collect::<Result<Vec<_>, _>>()?;
+        let overrides = project_overrides(settings.projects, invocation, &mut extra_roots)?;
+        let state_max_chars = scorer.state_max_chars.unwrap_or(6_000);
+        let shortlist_max = scorer.shortlist_max.unwrap_or(64);
+        let ema_alpha_bps = scorer.ema_alpha_bps.unwrap_or(7_000);
+        let timeout_hook_ms = scorer.timeout_hook_ms.unwrap_or(2_500);
+        let timeout_pull_ms = scorer.timeout_pull_ms.unwrap_or(3_000);
+        if state_max_chars < 1_000 || !(1..=128).contains(&shortlist_max) || ema_alpha_bps > 10_000
+        {
+            return Err(invalid(
+                "Scorer state, shortlist or EMA setting is out of range",
+            ));
+        }
+        if timeout_hook_ms < 250 || timeout_pull_ms == 0 {
+            return Err(invalid("Scorer timeouts are out of range"));
+        }
+        Ok(Self {
+            global: GlobalConfig {
+                config_path: path.display().to_string(),
+                scorer_enabled: scorer.enabled.unwrap_or(true),
+                invocation,
+                policy: Default::default(),
+                breaker: Default::default(),
+                state_max_chars,
+                shortlist_max,
+                ema_alpha_bps,
+                timeout_hook_ms,
+                timeout_pull_ms,
+                privacy: EndpointPrivacyPolicy::default(),
+                update_check: settings.update.check.unwrap_or(true),
+                update_auto: settings.update.auto.unwrap_or(true),
+                no_update_env: update_opt_out(),
+                extra_roots,
+            },
+            overrides,
+            privacy: scorer
+                .privacy
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect(),
+        })
+    }
+}
+
+fn project_overrides(
+    projects: BTreeMap<String, ProjectSettings>,
+    invocation: InvocationConfig,
+    roots: &mut Vec<ScopedSkillRoot>,
+) -> Result<BTreeMap<String, ProjectInvocationOverride>, ApplicationError> {
+    let mut overrides = BTreeMap::new();
+    for (project, table) in projects {
+        let key = canonical(Path::new(&project))?;
+        let project_override = table.scorer.invocation.partial()?;
+        invocation.tighten_for_project(&project_override)?;
+        if overrides.insert(key.clone(), project_override).is_some() {
+            return Err(invalid(
+                "Multiple project tables resolve to the same canonical path",
+            ));
+        }
+        for root in table.roots {
+            roots.push(root.resolve(Some(&key))?);
+        }
+    }
+    Ok(overrides)
+}
+
+impl ConfigPort for CentralConfig {
+    fn load_global_config(&self) -> Result<GlobalConfig, ApplicationError> {
+        self.read().map(|loaded| loaded.global)
+    }
+
+    fn load_project_override(
+        &self,
+        canonical_repo_path: &str,
+    ) -> Result<Option<ProjectInvocationOverride>, ApplicationError> {
+        let mut loaded = self.read()?;
+        if loaded.overrides.is_empty() {
+            return Ok(None);
+        }
+        let key = canonical(Path::new(canonical_repo_path))?;
+        Ok(loaded.overrides.remove(&key))
+    }
+
+    fn load_endpoint_config(&self) -> Result<SystemOneEndpointConfig, ApplicationError> {
+        endpoint::load(|name| env::var(name))
+    }
+
+    fn load_endpoint_privacy(
+        &self,
+        endpoint_key: &str,
+    ) -> Result<EndpointPrivacyPolicy, ApplicationError> {
+        let mut loaded = self.read()?;
+        Ok(loaded
+            .privacy
+            .remove(endpoint_key)
+            .unwrap_or(loaded.global.privacy))
+    }
+}
+
+fn update_opt_out() -> bool {
+    env::var_os("SKILL_ISSUE_NO_UPDATE").is_some_and(|value| {
+        !matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+fn invalid(detail: impl Into<String>) -> ApplicationError {
+    ApplicationError::InvalidArgs(detail.into())
+}
