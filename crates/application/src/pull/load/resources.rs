@@ -211,7 +211,7 @@ fn select_section(
         .next()
         .ok_or_else(|| ApplicationError::ResourceNotFound(section.to_string()))?;
     let mut others: Vec<_> = matches.map(|(_, path, _)| path.to_string()).collect();
-    if best && !others.is_empty() {
+    if !others.is_empty() {
         others.insert(0, path.to_string());
         return Err(ApplicationError::AmbiguousResource {
             section: section.into(),

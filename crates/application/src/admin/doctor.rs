@@ -142,6 +142,8 @@ fn finish_probe_wire(
             params: ctx.breaker_params,
             fence: ctx.fence.clone(),
             permit: Some(ctx.permit.clone()),
+            after_embargo: None,
+            paired_auth: None,
             outcome: completion,
             now_ms: now_i64,
         })?;
@@ -291,6 +293,8 @@ fn run_single_probe(
                 params: cfg.breaker,
                 fence: claim.fence,
                 permit: None,
+                after_embargo: None,
+                paired_auth: None,
                 outcome: CompletionOutcome::LocalPolicyDenied,
                 now_ms: i64::try_from(deps.clock.now_ms()).unwrap_or(i64::MAX),
             })?;

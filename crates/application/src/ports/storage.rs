@@ -16,6 +16,7 @@ use super::system::ScopedSkillRoot;
 use crate::ApplicationError;
 
 mod admission;
+mod lifecycle;
 mod load;
 
 pub use admission::{
@@ -467,6 +468,11 @@ pub trait StateStorePort {
         req: &ClaimProbeRequest,
     ) -> Result<Option<ClaimedProbe>, ApplicationError>;
     /// Atomically finalizes a breaker outcome under live epoch/owner fence.
+    /// When the request references an embargo, verify both consumed permits
+    /// were issued to the same operation under the original closed fence and
+    /// that the referenced 429 post-image is still current.
+    /// When the 429 carries an already observed auth permit, verify the same
+    /// permit relationship and publish only the combined result.
     fn finalize_breaker_outcome(
         &self,
         req: &BreakerFinalizeRequest,

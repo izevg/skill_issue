@@ -1,0 +1,168 @@
+use super::*;
+use skill_issue_application::admin::run_parity_case;
+use skill_issue_application::ports::{ScorerChunkResult, ScorerWireOutcome};
+use skill_issue_domain::governor::CachedObservation;
+
+struct EvalFixture {
+    store: crate::fixtures::memory_store::MemoryStore,
+    cfg: StaticConfig,
+    cache: MemoryCache,
+    scorer: MockScorer,
+    clock: FixedClock,
+}
+
+impl EvalFixture {
+    fn new(records: usize) -> Result<Self, String> {
+        Ok(Self {
+            store: started_store(make_many_records(records), &root_session("eval-plan")?)?,
+            cfg: StaticConfig::valid()?,
+            cache: MemoryCache::default(),
+            scorer: MockScorer::default(),
+            clock: FixedClock::at(1_000),
+        })
+    }
+
+    fn deps(&self) -> EvalDeps<'_> {
+        EvalDeps {
+            store: &self.store,
+            cache: &self.cache,
+            scorer: &self.scorer,
+            config: &self.cfg,
+            clock: &self.clock,
+        }
+    }
+
+    fn assert_invalid(&self, outcome: Result<ParityComparisonSummary, ApplicationError>) {
+        assert!(matches!(outcome, Err(ApplicationError::InvalidArgs(_))));
+        assert_eq!(self.scorer.total_posts(), 0);
+    }
+}
+
+fn online_run(cases: Vec<ParityCaseRequest>) -> OnlineEvalRequest {
+    OnlineEvalRequest {
+        run_id: "eval-1".into(),
+        project_root: PROJECT_ROOT.into(),
+        cases,
+    }
+}
+
+#[test]
+fn rejects_case_with_a_different_run_id() -> Result<(), String> {
+    let f = EvalFixture::new(0)?;
+    let mut req = online_run(sample_cases());
+    req.cases[0].run_id = "another-run".into();
+
+    let result = run_online_eval(&f.deps(), &req);
+
+    f.assert_invalid(result);
+    Ok(())
+}
+
+#[test]
+fn rejects_case_in_a_different_project() -> Result<(), String> {
+    let f = EvalFixture::new(0)?;
+    let mut req = online_run(sample_cases());
+    req.cases[0].project_root = "/another-project".into();
+
+    let result = run_online_eval(&f.deps(), &req);
+
+    f.assert_invalid(result);
+    Ok(())
+}
+
+#[test]
+fn rejects_duplicate_case_id_inside_a_run() -> Result<(), String> {
+    let f = EvalFixture::new(0)?;
+    let mut req = online_run(sample_cases());
+    req.cases[1].case_id = req.cases[0].case_id.clone();
+
+    let result = run_online_eval(&f.deps(), &req);
+
+    f.assert_invalid(result);
+    Ok(())
+}
+
+#[test]
+fn parity_case_refuses_worst_case_cost_above_the_run_cap() -> Result<(), String> {
+    let mut f = EvalFixture::new(16)?;
+    f.cfg.global.invocation.max_posts_per_session = PostLimit::AtMost(nonzero(2));
+    let case = sample_cases().remove(0);
+
+    let result = run_parity_case(&f.deps(), &case);
+
+    assert!(
+        matches!(result, Err(ApplicationError::ScorerUnavailable { reason, .. })
+        if reason == "invocation_budget")
+    );
+    assert_eq!(f.scorer.total_posts(), 0);
+    Ok(())
+}
+
+#[test]
+fn online_case_runs_after_matching_catalog_revision_preflight() -> Result<(), String> {
+    let f = EvalFixture::new(1)?;
+    f.scorer
+        .set_noul(vec![0], MockScorer::score_single(0, 9_000));
+    let req = online_run(vec![sample_cases().remove(0)]);
+
+    let result = run_online_eval(&f.deps(), &req).map_err(|e| e.to_string())?;
+
+    assert_eq!(result.total_posts_sent, 1);
+    assert_eq!(result.results[0].ranked_skill_ids, ["skill-000"]);
+    assert_eq!(f.cache.entries.borrow()[0].key.catalog_fingerprint, "rev:1");
+    Ok(())
+}
+
+#[test]
+fn online_choice_filters_failed_sentinels_and_ranks_margin_across_groups() -> Result<(), String> {
+    let f = EvalFixture::new(16)?;
+    f.scorer.set_noul(
+        (0..16).collect(),
+        ScorerWireOutcome::Unsupported {
+            status: 404,
+            detail: "no noul".into(),
+        },
+    );
+    f.scorer.set_choice(
+        0,
+        (0..15).collect(),
+        ScorerWireOutcome::Scores(ScorerChunkResult {
+            observations: vec![
+                CachedObservation {
+                    handle: 0,
+                    score_bps: 8_000,
+                    group_id: 0,
+                    none_bps: Some(7_500),
+                },
+                CachedObservation {
+                    handle: 1,
+                    score_bps: 7_000,
+                    group_id: 0,
+                    none_bps: Some(7_500),
+                },
+            ],
+        }),
+    );
+    f.scorer.set_choice(
+        1,
+        vec![15],
+        ScorerWireOutcome::Scores(ScorerChunkResult {
+            observations: vec![CachedObservation {
+                handle: 15,
+                score_bps: 7_000,
+                group_id: 1,
+                none_bps: Some(500),
+            }],
+        }),
+    );
+    let req = online_run(vec![sample_cases().remove(0)]);
+
+    let result = run_online_eval(&f.deps(), &req).map_err(|e| e.to_string())?;
+
+    assert_eq!(
+        result.results[0].ranked_skill_ids,
+        ["skill-015", "skill-000"]
+    );
+    assert_eq!(result.total_posts_sent, 3);
+    Ok(())
+}

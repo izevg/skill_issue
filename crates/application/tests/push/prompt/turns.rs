@@ -63,7 +63,8 @@ fn audit_busy_prompt_with_different_id_cannot_start_second_batch() -> Result<(),
 
 #[test]
 fn audit_partial_substantive_turn_invalidates_previous_anchor() -> Result<(), String> {
-    let h = PushHarness::with_records("anchor-partial", 1_000, make_many_records(31))?;
+    let mut h = PushHarness::with_records("anchor-partial", 1_000, make_many_records(31))?;
+    h.cfg.global.invocation.cache_ttl_ms = 0;
     h.scorer.set_noul(
         (0..31).collect(),
         ScorerWireOutcome::Scores(ScorerChunkResult {
@@ -98,7 +99,7 @@ fn audit_partial_substantive_turn_invalidates_previous_anchor() -> Result<(), St
         vec![30],
         ScorerWireOutcome::ParseError("bad group".into()),
     );
-    let partial = h.send("p2", "unresolved different topic", 5_000);
+    let partial = h.send("p2", "original topic", 5_000);
     h.clock.set(10_000);
 
     let ack = h.send("p3", "ok", 10_000);

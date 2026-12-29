@@ -1,6 +1,8 @@
 //! Fenced POST admission and breaker completion contracts.
 
-use skill_issue_domain::breaker::{BreakerParams, BreakerState, CompletionOutcome};
+use skill_issue_domain::breaker::{
+    BreakerMode, BreakerParams, BreakerState, CompletionOutcome, complete_fenced,
+};
 use skill_issue_domain::governor::{CommittedPermit, GrantRequest, SkipReason};
 use skill_issue_domain::session::SessionRef;
 
@@ -106,8 +108,65 @@ pub struct BreakerFinalizeRequest {
     pub fence: BreakerFence,
     /// Consumed permit authorizing this completion. Only a lease release can omit it.
     pub permit: Option<CommittedPermit>,
+    /// For auth completion after a concurrent 429, the permit that recorded
+    /// the embargo under this same fence and operation.
+    pub after_embargo: Option<CommittedPermit>,
+    /// Auth permit already observed when a concurrent 429 is finalized.
+    /// Its auth trip and the 429 embargo are published atomically.
+    pub paired_auth: Option<CommittedPermit>,
     /// Classified outcome (`Http429`, `Auth`, `Success`, etc.).
     pub outcome: CompletionOutcome,
     /// Current timestamp in milliseconds.
     pub now_ms: i64,
+}
+
+impl BreakerFinalizeRequest {
+    /// Applies the completion after the store validates the permit and fence.
+    ///
+    /// The store may supply a verified embargo snapshot for auth only. It must
+    /// be the post-image of the referenced 429 transition for this operation.
+    pub fn complete(
+        &self,
+        current: &BreakerState,
+        verified_embargo: Option<&BreakerState>,
+    ) -> Option<BreakerState> {
+        (self.after_embargo.is_some() == verified_embargo.is_some()).then_some(())?;
+        if let Some(snapshot) = verified_embargo {
+            (self.outcome == CompletionOutcome::Auth
+                && snapshot == current
+                && self.paired_auth.is_none())
+            .then_some(())?;
+            return self.auth_with_embargo(current);
+        }
+        let next = complete_fenced(
+            current,
+            self.params,
+            self.fence.owner.as_deref(),
+            self.fence.epoch,
+            self.outcome,
+            self.now_ms,
+        )?;
+        if self.paired_auth.is_some() {
+            matches!(self.outcome, CompletionOutcome::Http429 { .. }).then_some(())?;
+            return self.auth_with_embargo(&next);
+        }
+        Some(next)
+    }
+
+    fn auth_with_embargo(&self, current: &BreakerState) -> Option<BreakerState> {
+        self.fence.owner.is_none().then_some(())?;
+        // Only a same-operation 429 can precede this auth transition.
+        let state = BreakerState {
+            mode: BreakerMode::Closed,
+            ..current.clone()
+        };
+        complete_fenced(
+            &state,
+            self.params,
+            None,
+            state.epoch,
+            CompletionOutcome::Auth,
+            self.now_ms,
+        )
+    }
 }

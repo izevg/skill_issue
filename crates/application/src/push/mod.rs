@@ -296,8 +296,9 @@ pub(super) fn build_candidate(
         .find(|b| b.key.slot_id() == rec.key.slot_id() && b.key == rec.key);
     let prior = binding.and_then(|b| b.score).filter(|_| !env.reset_topic);
     let prev_tier = prior.map_or(Tier::None, |score| score.tier);
-    let ema_bps = prior.map_or(obs.score_bps, |score| {
-        ema_update_bps(score.ema_bps, obs.score_bps, cfg.ema_alpha_bps)
+    let observed_bps = obs.score_bps.saturating_sub(obs.none_bps.unwrap_or(0));
+    let ema_bps = prior.map_or(observed_bps, |score| {
+        ema_update_bps(score.ema_bps, observed_bps, cfg.ema_alpha_bps)
     });
     let prov = obs
         .none_bps

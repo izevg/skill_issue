@@ -51,8 +51,9 @@ fn spend_one_unbound_permit(store: &MemoryStore, cfg: &StaticConfig) -> Result<(
         },
     )
     .map_err(|e| e.to_string())?;
-    assert!(matches!(admitted, PermitAdmission::Admitted(_)));
-    Ok(())
+    matches!(admitted, PermitAdmission::Admitted(_))
+        .then_some(())
+        .ok_or_else(|| format!("fixture permit was not admitted: {admitted:?}"))
 }
 
 #[test]

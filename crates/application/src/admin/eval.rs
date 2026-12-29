@@ -293,11 +293,13 @@ fn execute_online_case(
     let mut ranked: Vec<(u16, String)> = out
         .observations
         .into_iter()
+        .filter(|obs| obs.none_bps.is_none_or(|none| obs.score_bps > none))
         .filter_map(|obs| {
             let rec = plan
                 .selected
                 .get(usize::try_from(obs.handle).unwrap_or(usize::MAX))?;
-            Some((obs.score_bps, rec.key.skill_id.clone()))
+            let margin = obs.score_bps.saturating_sub(obs.none_bps.unwrap_or(0));
+            Some((margin, rec.key.skill_id.clone()))
         })
         .collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));

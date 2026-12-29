@@ -228,57 +228,6 @@ pub fn started_store(
     Ok(store)
 }
 
-pub fn apply_lifecycle_to_reg(
-    reg: &mut SessionRegistry,
-    event: &skill_issue_application::ports::LifecycleTransition,
-) -> Result<TransitionOutcome, skill_issue_application::ApplicationError> {
-    use skill_issue_application::ApplicationError;
-    use skill_issue_application::ports::LifecycleTransition;
-    match event {
-        LifecycleTransition::Start(m) => reg
-            .start_session(
-                m.session.clone(),
-                EventReceipt::Start {
-                    source_id: m.source_id.clone(),
-                },
-                m.event_ts_ms,
-            )
-            .map_err(ApplicationError::Domain),
-        LifecycleTransition::Compact { meta, expected_gen } => reg
-            .compact_generation(
-                &meta.session,
-                *expected_gen,
-                EventReceipt::Invalidate {
-                    generation: *expected_gen,
-                    source_id: meta.source_id.clone(),
-                },
-                meta.event_ts_ms,
-            )
-            .map_err(ApplicationError::Domain),
-        LifecycleTransition::Fork {
-            parent,
-            child,
-            event_ts_ms,
-        } => Ok(reg.fork_session(
-            parent,
-            child.clone(),
-            EventReceipt::Fork {
-                generation: parent.generation,
-                child: child.key.clone(),
-            },
-            *event_ts_ms,
-        )),
-        LifecycleTransition::Retire(m) => Ok(reg.retire_session(
-            &m.session,
-            EventReceipt::Retire {
-                generation: m.session.generation,
-                source_id: m.source_id.clone(),
-            },
-            m.event_ts_ms,
-        )),
-    }
-}
-
 pub fn apply_catalog_publish(
     reg: &mut SessionRegistry,
     req: &skill_issue_application::ports::CatalogPublishRequest,
@@ -288,23 +237,19 @@ pub fn apply_catalog_publish(
     >,
 ) -> skill_issue_application::ports::CatalogPublishOutcome {
     use skill_issue_application::ports::CatalogPublishOutcome;
-    if reg.catalog.revision != req.expected_revision {
-        return CatalogPublishOutcome::RevisionConflict;
-    }
     let pre = reg.catalog.clone();
-    if reg.apply_catalog_updated(req.expected_revision, &pre, req.catalog.clone())
-        != TransitionOutcome::Applied
-    {
-        return CatalogPublishOutcome::RevisionConflict;
-    }
-    *skills.borrow_mut() = req.records.clone();
-    let mut map = issues.borrow_mut();
-    for (root, list) in &req.issues_by_root {
-        map.insert(root.clone(), list.clone());
-    }
-    CatalogPublishOutcome::Published {
-        revision: req.catalog.revision,
-    }
+    let outcome = reg.apply_catalog_updated(req.expected_revision, &pre, req.catalog.clone());
+    Some(outcome)
+        .filter(|outcome| *outcome == TransitionOutcome::Applied)
+        .map_or(CatalogPublishOutcome::RevisionConflict, |_| {
+            *skills.borrow_mut() = req.records.clone();
+            issues
+                .borrow_mut()
+                .extend(req.issues_by_root.iter().cloned());
+            CatalogPublishOutcome::Published {
+                revision: req.catalog.revision,
+            }
+        })
 }
 
 pub fn prompt_req(

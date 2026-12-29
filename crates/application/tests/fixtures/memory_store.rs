@@ -15,7 +15,7 @@ use skill_issue_application::ports::{
     ScoredTurnCommit, SemanticAnchor, SessionSnapshot, SkillIssueRecord, SkippedTurnCommit,
     StateStorePort, StoreHealth,
 };
-use skill_issue_domain::breaker::{BreakerState, claim_probe, complete_fenced};
+use skill_issue_domain::breaker::{BreakerState, CompletionOutcome, claim_probe};
 use skill_issue_domain::governor::{CommittedPermit, DebitLedger, TouchSet};
 use skill_issue_domain::session::{
     ActiveCatalog, SessionKey, SessionRef, SessionRegistry, TerminalReport, TransitionOutcome,
@@ -28,6 +28,7 @@ pub struct MemoryStore {
     pub permit_endpoints: RefCell<BTreeMap<u64, String>>,
     pub permit_fences: RefCell<BTreeMap<u64, skill_issue_application::ports::BreakerFence>>,
     pub breakers: RefCell<BTreeMap<String, BreakerState>>,
+    pub embargo_receipts: RefCell<BTreeMap<u64, BreakerState>>,
     pub skills: RefCell<Vec<IndexedSkillRecord>>,
     pub roots: RefCell<Vec<skill_issue_application::ports::ScopedSkillRoot>>,
     pub lexical_hits: RefCell<Vec<LexicalCandidateHit>>,
@@ -43,9 +44,11 @@ pub struct MemoryStore {
     pub committed_lifecycle: RefCell<Vec<LifecycleTransition>>,
     pub fail_lifecycle: RefCell<Option<ApplicationError>>,
     pub fail_admit: RefCell<Option<ApplicationError>>,
+    pub deny_admit: RefCell<Option<PermitAdmission>>,
     pub fail_debounce: RefCell<Option<ApplicationError>>,
     pub admission_breaker_override: RefCell<BTreeMap<String, BreakerState>>,
     pub finalized: RefCell<Vec<BreakerFinalizeRequest>>,
+    pub scored_commits: RefCell<Vec<ScoredTurnCommit>>,
     pub lexical_queries: RefCell<Vec<String>>,
     pub fail_finalize_breaker: RefCell<Option<ApplicationError>>,
     pub force_stale_commit: RefCell<bool>,
@@ -95,9 +98,10 @@ impl StateStorePort for MemoryStore {
                     .borrow_mut()
                     .insert(req.endpoint_key.clone(), breaker);
             });
-        Ok(self
-            .admit(req)
-            .map_or_else(|denial| denial, PermitAdmission::Admitted))
+        Ok(self.deny_admit.borrow_mut().take().unwrap_or_else(|| {
+            self.admit(req)
+                .map_or_else(|denial| denial, PermitAdmission::Admitted)
+        }))
     }
 
     fn load_breaker(&self, endpoint_key: &str) -> Result<BreakerState, ApplicationError> {
@@ -144,17 +148,17 @@ impl StateStorePort for MemoryStore {
             .get(&req.endpoint_key)
             .cloned()
             .unwrap_or_else(BreakerState::closed);
-        let next = self.verify_completion(req, &cur).and_then(|()| {
-            complete_fenced(
-                &cur,
-                req.params,
-                req.fence.owner.as_deref(),
-                req.fence.epoch,
-                req.outcome,
-                req.now_ms,
-            )
-        });
+        let next = self.complete_breaker(req, &cur);
         Ok(next.map_or(FenceResult::StaleFence, |next| {
+            req.permit
+                .as_ref()
+                .filter(|_| matches!(req.outcome, CompletionOutcome::Http429 { .. }))
+                .into_iter()
+                .for_each(|permit| {
+                    self.embargo_receipts
+                        .borrow_mut()
+                        .insert(permit.id, next.clone());
+                });
             breakers.insert(req.endpoint_key.clone(), next.clone());
             FenceResult::Accepted(next)
         }))
@@ -211,6 +215,7 @@ impl StateStorePort for MemoryStore {
         &self,
         commit: &ScoredTurnCommit,
     ) -> Result<FenceResult<()>, ApplicationError> {
+        self.scored_commits.borrow_mut().push(commit.clone());
         Ok(self.apply_owned_score(commit))
     }
 
@@ -308,7 +313,7 @@ impl StateStorePort for MemoryStore {
         self.fail_lifecycle.borrow().clone().map_or(Ok(()), Err)?;
         let mut committed = self.committed_lifecycle.borrow_mut();
         let outcome = (!committed.contains(event))
-            .then(|| super::apply_lifecycle_to_reg(&mut self.registry.borrow_mut(), event))
+            .then(|| event.apply_to(&mut self.registry.borrow_mut()))
             .transpose()?;
         Ok(
             outcome.map_or(LifecycleCommitOutcome::CommittedReplay, |outcome| {

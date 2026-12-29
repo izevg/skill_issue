@@ -178,6 +178,8 @@ fn claim_if_needed(
         BreakerMode::Closed => Ok(ActiveLease {
             fence: BreakerFence::capture(breaker),
             last_permit: None,
+            embargo_permit: None,
+            auth_finalized: false,
             retry_until_ms: breaker.retry_until_ms,
         }),
         BreakerMode::Open | BreakerMode::HalfOpen(_) => {
@@ -199,6 +201,8 @@ fn claim_if_needed(
             Ok(ActiveLease {
                 fence: BreakerFence::capture(&claimed.breaker),
                 last_permit: None,
+                embargo_permit: None,
+                auth_finalized: false,
                 retry_until_ms: claimed.breaker.retry_until_ms,
             })
         }
@@ -237,7 +241,10 @@ fn finalize_phase_outcome(
     phase: PhaseState,
 ) -> ScoringOutcome {
     let red = reduce_batch_outcomes(&phase.outcomes);
-    if !phase.embargoed {
+    if red == BatchReduction::Auth {
+        lease.last_permit = phase.auth_permit.clone();
+    }
+    if (red == BatchReduction::Auth && !lease.auth_finalized) || !phase.embargoed {
         finalize_breaker(
             deps,
             req.endpoint.canonical_identity(),
@@ -361,21 +368,32 @@ pub fn run_scored_batch(deps: &ScoringDeps<'_>, req: &BatchRequest<'_>) -> Scori
     check_debounce(deps, req, &noul_key)?;
     let mut lease = claim_if_needed(deps, req, &breaker)?;
     let result = run_live_batch(deps, req, &mut lease, &noul_key);
-    if result.is_err() && lease.fence.owner.is_some() {
-        lease.last_permit = None;
-        finalize_breaker(
-            deps,
-            req.endpoint.canonical_identity(),
-            req.breaker_params,
-            &lease,
-            CompletionOutcome::LocalPolicyDenied,
-        )
-        .or_else(|error| match error {
-            BatchRunError::StaleFence => Ok(()),
-            other => Err(other),
-        })?;
+    if result.is_err() {
+        release_failed_probe(deps, req, &mut lease)?;
     }
     result
+}
+
+fn release_failed_probe(
+    deps: &ScoringDeps<'_>,
+    req: &BatchRequest<'_>,
+    lease: &mut ActiveLease,
+) -> Result<(), BatchRunError> {
+    if lease.fence.owner.is_none() || lease.embargo_permit.is_some() {
+        return Ok(());
+    }
+    lease.last_permit = None;
+    finalize_breaker(
+        deps,
+        req.endpoint.canonical_identity(),
+        req.breaker_params,
+        lease,
+        CompletionOutcome::LocalPolicyDenied,
+    )
+    .or_else(|error| match error {
+        BatchRunError::StaleFence => Ok(()),
+        other => Err(other),
+    })
 }
 
 fn run_live_batch(

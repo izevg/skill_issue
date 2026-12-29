@@ -109,29 +109,66 @@ impl MemoryStore {
         Ok(spent)
     }
 
-    pub(super) fn verify_completion(
+    pub(super) fn complete_breaker(
         &self,
         req: &super::BreakerFinalizeRequest,
         current: &BreakerState,
-    ) -> Option<()> {
-        (req.fence == BreakerFence::capture(current)).then_some(())?;
+    ) -> Option<BreakerState> {
         let valid = req.permit.as_ref().map_or_else(
             || {
                 req.fence.owner.is_some()
                     && req.outcome
                         == skill_issue_domain::breaker::CompletionOutcome::LocalPolicyDenied
             },
-            |permit| {
-                self.permit_ledger
-                    .borrow()
-                    .permits
-                    .iter()
-                    .any(|spent| spent == permit && spent.consumed)
-                    && self.permit_endpoints.borrow().get(&permit.id) == Some(&req.endpoint_key)
-                    && self.permit_fences.borrow().get(&permit.id) == Some(&req.fence)
-            },
+            |permit| self.verifies_permit(req, permit),
         );
-        valid.then_some(())
+        valid.then_some(())?;
+        req.paired_auth
+            .as_ref()
+            .is_none_or(|auth| self.verifies_pair(req, auth))
+            .then_some(())?;
+        req.after_embargo.as_ref().map_or_else(
+            || {
+                (req.fence == BreakerFence::capture(current))
+                    .then(|| req.complete(current, None))
+                    .flatten()
+            },
+            |embargo| self.complete_after_embargo(req, current, embargo),
+        )
+    }
+
+    fn verifies_permit(
+        &self,
+        req: &super::BreakerFinalizeRequest,
+        permit: &CommittedPermit,
+    ) -> bool {
+        self.permit_ledger
+            .borrow()
+            .permits
+            .iter()
+            .any(|spent| spent == permit && spent.consumed)
+            && self.permit_endpoints.borrow().get(&permit.id) == Some(&req.endpoint_key)
+            && self.permit_fences.borrow().get(&permit.id) == Some(&req.fence)
+    }
+
+    fn complete_after_embargo(
+        &self,
+        req: &super::BreakerFinalizeRequest,
+        current: &BreakerState,
+        embargo: &CommittedPermit,
+    ) -> Option<BreakerState> {
+        self.verifies_pair(req, embargo).then_some(())?;
+        let receipts = self.embargo_receipts.borrow();
+        req.complete(current, Some(receipts.get(&embargo.id)?))
+    }
+
+    fn verifies_pair(&self, req: &super::BreakerFinalizeRequest, other: &CommittedPermit) -> bool {
+        req.fence.owner.is_none()
+            && req.permit.as_ref().is_some_and(|permit| {
+                permit.scope == other.scope
+                    && permit.id != other.id
+                    && self.verifies_permit(req, other)
+            })
     }
 
     pub(super) fn update_topic(&self, session: &SessionRef, invalidate: bool, reset_pending: bool) {

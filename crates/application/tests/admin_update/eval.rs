@@ -9,6 +9,8 @@ use crate::fixtures::mock_scorer::{MemoryCache, MockScorer};
 use crate::fixtures::system_fakes::{FixedClock, StaticConfig};
 use crate::fixtures::{PROJECT_ROOT, make_many_records, nonzero, root_session, started_store};
 
+mod plan;
+
 fn sample_cases() -> Vec<ParityCaseRequest> {
     vec![
         ParityCaseRequest {

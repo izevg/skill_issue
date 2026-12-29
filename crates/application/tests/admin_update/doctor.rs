@@ -20,6 +20,7 @@ struct DoctorHarness {
 }
 
 mod admission;
+mod hosts;
 
 #[test]
 fn audit_endpoint_rejects_invalid_bracketed_ipv6() {

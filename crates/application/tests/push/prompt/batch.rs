@@ -107,10 +107,7 @@ fn audit_does_not_start_choice_phase_that_cannot_fit_cap() -> Result<(), String>
     Ok(())
 }
 
-#[test]
-fn started_auth_reply_takes_precedence_over_immediate_fenced_embargo() -> Result<(), String> {
-    let h = PushHarness::with_records("auth-429", 1_000, make_many_records(31))?;
-    let ep = h.endpoint()?;
+fn concurrent_choice(h: &PushHarness, first: ScorerWireOutcome, second: ScorerWireOutcome) {
     *h.scorer.start_initial_window.borrow_mut() = true;
     h.scorer.set_noul(
         (0..31).collect(),
@@ -119,21 +116,28 @@ fn started_auth_reply_takes_precedence_over_immediate_fenced_embargo() -> Result
             detail: "unsupported".into(),
         },
     );
-    h.scorer.set_choice(
-        0,
-        (0..15).collect(),
-        ScorerWireOutcome::Http429 {
-            retry_after_raw: Some("120".into()),
-        },
-    );
-    h.scorer.set_choice(
-        1,
-        (15..30).collect(),
-        ScorerWireOutcome::AuthError {
-            status: 403,
-            detail: "credential rejected".into(),
-        },
-    );
+    h.scorer.set_choice(0, (0..15).collect(), first);
+    h.scorer.set_choice(1, (15..30).collect(), second);
+}
+
+fn rate_limit() -> ScorerWireOutcome {
+    ScorerWireOutcome::Http429 {
+        retry_after_raw: Some("120".into()),
+    }
+}
+
+fn auth_error() -> ScorerWireOutcome {
+    ScorerWireOutcome::AuthError {
+        status: 403,
+        detail: "credential rejected".into(),
+    }
+}
+
+#[test]
+fn started_auth_reply_takes_precedence_over_immediate_fenced_embargo() -> Result<(), String> {
+    let h = PushHarness::with_records("auth-429", 1_000, make_many_records(31))?;
+    let ep = h.endpoint()?;
+    concurrent_choice(&h, rate_limit(), auth_error());
 
     let outcome = h.send("p1", "skill description", 1_000);
 
@@ -146,6 +150,10 @@ fn started_auth_reply_takes_precedence_over_immediate_fenced_embargo() -> Result
     );
     assert_eq!(h.scorer.total_posts(), 3);
     assert_eq!(
+        h.store.breakers.borrow()[ep.canonical_identity()].trip_origin,
+        Some(TripOrigin::Auth)
+    );
+    assert_eq!(
         h.store.breakers.borrow()[ep.canonical_identity()].retry_until_ms,
         121_000
     );
@@ -157,5 +165,96 @@ fn started_auth_reply_takes_precedence_over_immediate_fenced_embargo() -> Result
         Some(2)
     );
     assert_eq!(*h.cache.put_calls.borrow(), 0);
+    Ok(())
+}
+
+#[test]
+fn auth_before_rate_limit_trips_even_below_transport_failure_threshold() -> Result<(), String> {
+    let mut h = PushHarness::with_records("auth-first", 1_000, make_many_records(31))?;
+    let endpoint = h.endpoint()?;
+    h.cfg.global.breaker.failure_threshold = 3;
+    concurrent_choice(&h, auth_error(), rate_limit());
+
+    let outcome = h.send("p1", "skill description", 1_000);
+
+    assert!(matches!(
+        outcome,
+        PushOutcome::Degraded { reason: "auth", .. }
+    ));
+    let breaker = &h.store.breakers.borrow()[endpoint.canonical_identity()];
+    assert_eq!(breaker.trip_origin, Some(TripOrigin::Auth));
+    assert_eq!(breaker.retry_until_ms, 121_000);
+    let finalizations = h.store.finalized.borrow();
+    assert_eq!(finalizations.len(), 1);
+    assert_eq!(
+        finalizations[0]
+            .paired_auth
+            .as_ref()
+            .map(|permit| permit.id),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn rate_limit_detail_outranks_an_earlier_server_failure() -> Result<(), String> {
+    let h = PushHarness::with_records("server-then-limit", 1_000, make_many_records(31))?;
+    concurrent_choice(
+        &h,
+        ScorerWireOutcome::Http5xx {
+            status: 503,
+            detail: "busy".into(),
+        },
+        rate_limit(),
+    );
+
+    let outcome = h.send("p1", "skill description", 1_000);
+
+    assert_eq!(
+        outcome,
+        PushOutcome::Degraded {
+            reason: "transport",
+            detail: "HTTP 429 rate limited".into()
+        }
+    );
+    assert_eq!(h.scorer.total_posts(), 3);
+    Ok(())
+}
+
+#[test]
+fn rate_limit_detail_survives_a_later_timeout() -> Result<(), String> {
+    let h = PushHarness::with_records("limit-then-timeout", 1_000, make_many_records(31))?;
+    concurrent_choice(&h, rate_limit(), ScorerWireOutcome::Timeout);
+
+    let outcome = h.send("p1", "skill description", 1_000);
+
+    assert_eq!(
+        outcome,
+        PushOutcome::Degraded {
+            reason: "transport",
+            detail: "HTTP 429 rate limited".into()
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn equal_rank_drained_failure_keeps_the_first_detail() -> Result<(), String> {
+    let h = PushHarness::with_records("tied-transport", 1_000, make_many_records(31))?;
+    concurrent_choice(
+        &h,
+        ScorerWireOutcome::Timeout,
+        ScorerWireOutcome::Transport("connection reset".into()),
+    );
+
+    let outcome = h.send("p1", "skill description", 1_000);
+
+    assert_eq!(
+        outcome,
+        PushOutcome::Degraded {
+            reason: "transport",
+            detail: "scorer timeout".into()
+        }
+    );
     Ok(())
 }

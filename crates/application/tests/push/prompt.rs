@@ -361,7 +361,7 @@ fn noul_unsupported_falls_back_to_choice_with_separate_permits() -> Result<(), S
         },
     );
     h.scorer
-        .set_choice(0, vec![0], MockScorer::choice_single(0, 8_000, 1_500));
+        .set_choice(0, vec![0], MockScorer::choice_single(0, 8_500, 1_000));
 
     let out = h.send("p1", "optimize query", 1_000);
 
@@ -373,6 +373,7 @@ fn noul_unsupported_falls_back_to_choice_with_separate_permits() -> Result<(), S
     Ok(())
 }
 
+mod anchors;
 mod authorization;
 mod batch;
 mod turns;

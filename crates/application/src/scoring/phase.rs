@@ -2,9 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use skill_issue_domain::breaker::{
-    BatchChunkOutcome, BreakerParams, CompletionOutcome, parse_retry_after,
-};
+use skill_issue_domain::breaker::{BatchChunkOutcome, BreakerParams, CompletionOutcome};
 use skill_issue_domain::governor::{
     AbstractCacheKey, CachedObservation, CommittedPermit, GrantRequest, SkipReason,
 };
@@ -19,9 +17,14 @@ use crate::ports::{
     ScorerPost, ScorerWireOutcome,
 };
 
+mod replies;
+use replies::handle_wire_outcome;
+
 pub(super) struct ActiveLease {
     pub(super) fence: BreakerFence,
     pub(super) last_permit: Option<CommittedPermit>,
+    pub(super) embargo_permit: Option<CommittedPermit>,
+    pub(super) auth_finalized: bool,
     pub(super) retry_until_ms: i64,
 }
 
@@ -32,6 +35,7 @@ pub(super) struct PhaseState {
     pub(super) outcomes: Vec<BatchChunkOutcome>,
     pub(super) observations: Vec<CachedObservation>,
     pub(super) detail: Option<(u8, String)>,
+    pub(super) auth_permit: Option<CommittedPermit>,
 }
 
 impl PhaseState {
@@ -43,6 +47,7 @@ impl PhaseState {
             outcomes: Vec::new(),
             observations: Vec::new(),
             detail: None,
+            auth_permit: None,
         }
     }
 
@@ -58,6 +63,20 @@ impl PhaseState {
         if self.detail.as_ref().is_none_or(|(old, _)| rank < *old) {
             self.detail = Some((rank, msg));
         }
+    }
+
+    fn reply_precedes(&self, error: &BatchRunError) -> bool {
+        if !self.halted {
+            return false;
+        }
+        let limit = match error {
+            BatchRunError::StaleFence | BatchRunError::StoreError(_) => 0,
+            BatchRunError::TransportPolicyDenied(_)
+            | BatchRunError::Skipped(SkipReason::PreflightDenied) => 0,
+            BatchRunError::AuthFailed(_) => 1,
+            _ => u8::MAX,
+        };
+        self.detail.as_ref().is_some_and(|(rank, _)| *rank < limit)
     }
 }
 
@@ -114,114 +133,6 @@ fn admit_one_post(
         PermitAdmission::Denied(SkipReason::BreakerDenied) => Err(BatchRunError::StaleFence),
         PermitAdmission::Denied(reason) => Err(BatchRunError::Skipped(reason)),
     }
-}
-
-fn record_immediate_429(
-    deps: &ScoringDeps<'_>,
-    req: &BatchRequest<'_>,
-    lease: &mut ActiveLease,
-    retry_after_raw: Option<&str>,
-) -> Result<(), BatchRunError> {
-    let now_i64 = i64::try_from(deps.clock.now_ms()).unwrap_or(i64::MAX);
-    let delta =
-        retry_after_raw.map(|h| parse_retry_after(h, now_i64, req.breaker_params.cooldown_ms).0);
-    let res = deps
-        .store
-        .finalize_breaker_outcome(&BreakerFinalizeRequest {
-            endpoint_key: req.endpoint.canonical_identity().to_string(),
-            params: req.breaker_params,
-            fence: lease.fence.clone(),
-            permit: lease.last_permit.clone(),
-            outcome: CompletionOutcome::Http429 {
-                retry_after_ms: delta,
-            },
-            now_ms: now_i64,
-        })
-        .map_err(BatchRunError::StoreError)?;
-    match res {
-        FenceResult::Accepted(updated) => {
-            lease.fence = BreakerFence::capture(&updated);
-            lease.retry_until_ms = updated.retry_until_ms;
-            Ok(())
-        }
-        FenceResult::StaleFence => Err(BatchRunError::StaleFence),
-    }
-}
-
-fn classify_error_wire(
-    outcome: ScorerWireOutcome,
-) -> (BatchChunkOutcome, String, Option<Option<String>>, bool) {
-    match outcome {
-        ScorerWireOutcome::Http429 { retry_after_raw } => (
-            BatchChunkOutcome::TransportOrTransient,
-            "HTTP 429 rate limited".into(),
-            Some(retry_after_raw),
-            true,
-        ),
-        ScorerWireOutcome::AuthError { status, detail } => (
-            BatchChunkOutcome::Auth,
-            format!("HTTP {status}: {detail}"),
-            None,
-            true,
-        ),
-        ScorerWireOutcome::Unsupported { status, detail } => (
-            BatchChunkOutcome::Unsupported,
-            format!("HTTP {status}: {detail}"),
-            None,
-            true,
-        ),
-        ScorerWireOutcome::TransportPolicyDenied(detail) => {
-            (BatchChunkOutcome::PolicyDenied, detail, None, true)
-        }
-        ScorerWireOutcome::Timeout => (
-            BatchChunkOutcome::TransportOrTransient,
-            "scorer timeout".into(),
-            None,
-            true,
-        ),
-        ScorerWireOutcome::Http5xx { status, detail } => (
-            BatchChunkOutcome::TransportOrTransient,
-            format!("HTTP {status}: {detail}"),
-            None,
-            false,
-        ),
-        ScorerWireOutcome::Transport(detail) => {
-            (BatchChunkOutcome::TransportOrTransient, detail, None, true)
-        }
-        ScorerWireOutcome::ParseError(detail) => (BatchChunkOutcome::BadChunk, detail, None, false),
-        ScorerWireOutcome::Scores(_) => (
-            BatchChunkOutcome::BadChunk,
-            "empty usable score map".into(),
-            None,
-            false,
-        ),
-    }
-}
-
-fn handle_wire_outcome(
-    deps: &ScoringDeps<'_>,
-    req: &BatchRequest<'_>,
-    lease: &mut ActiveLease,
-    phase: &mut PhaseState,
-    outcome: ScorerWireOutcome,
-) -> Result<(), BatchRunError> {
-    let (kind, detail, http_429, halt) = match outcome {
-        ScorerWireOutcome::Scores(chunk) if !chunk.observations.is_empty() => {
-            phase.observations.extend(chunk.observations);
-            phase.outcomes.push(BatchChunkOutcome::Valid);
-            return Ok(());
-        }
-        other => classify_error_wire(other),
-    };
-    let embargo = http_429.is_some();
-    if let Some(retry_after_raw) = http_429.filter(|_| !phase.embargoed) {
-        record_immediate_429(deps, req, lease, retry_after_raw.as_deref())?;
-        phase.embargoed = true;
-    }
-    phase.halted |= halt;
-    phase.note_detail(kind, embargo, detail);
-    phase.outcomes.push(kind);
-    Ok(())
 }
 
 fn build_post(
@@ -362,16 +273,11 @@ pub(super) fn run_phase(
             "scorer returned before draining started requests".into(),
         ));
     }
-    if let Some(error) = driver.error {
-        let has_fatal_reply = driver.phase.halted && driver.phase.detail.is_some();
-        if !has_fatal_reply
-            || matches!(
-                error,
-                BatchRunError::StaleFence | BatchRunError::StoreError(_)
-            )
-        {
-            return Err(error);
-        }
+    if let Some(error) = driver
+        .error
+        .filter(|error| !driver.phase.reply_precedes(error))
+    {
+        return Err(error);
     }
     Ok(driver.phase)
 }
@@ -391,6 +297,11 @@ pub(super) fn finalize_breaker(
             params: breaker_params,
             fence: lease.fence.clone(),
             permit: lease.last_permit.clone(),
+            after_embargo: lease
+                .embargo_permit
+                .clone()
+                .filter(|_| outcome == CompletionOutcome::Auth),
+            paired_auth: None,
             outcome,
             now_ms: now_i64,
         })

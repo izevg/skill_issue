@@ -31,7 +31,6 @@ fn payload_allowed(req: &BatchRequest<'_>) -> bool {
     let privacy = req.privacy;
     privacy.allow_current_request
         && privacy.allow_catalog_metadata
-        && !req.rendered_state.is_empty()
         && req.rendered_state.authorized_by(privacy)
         && !has_residual_material(req)
 }
