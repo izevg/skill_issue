@@ -142,6 +142,8 @@ function Sessions({ data }: { data: Dashboard }) {
     <Text>{data.name}</Text>
     <SessionPicker sessions={data.sessions} session={session} />
     {session && <Badge>{describeSession(session)}</Badge>}
+    {session?.counts.delivered != null && <Text>Delivered {session.counts.delivered} · Recommended {session.counts.recommended}
+      {' · Load requested '}{session.counts.load_requested}{' · Unknown '}{session.counts.unknown}{' · Stale '}{session.counts.stale}</Text>}
     {session?.saved != null && <Text>Session tokens saved: {session.saved}</Text>}
     {read(skills).map(skill => <SkillRow key={JSON.stringify([skill.root, skill.id])}
       skill={skill} disabled={disabled} />)}

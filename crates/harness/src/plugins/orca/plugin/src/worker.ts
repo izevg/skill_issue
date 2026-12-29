@@ -2,10 +2,10 @@ import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
-  envelope, errorMessage, healthSummary, origin, parseSessions, parseSkills, previewPath, record, selectedSession,
+  doctorReport, envelope, errorMessage, healthSummary, origin, parseSessions, parseSkills, previewPath, record, selectedSession,
   settings, skillPath, tokenSummary, type Control, type Dashboard, type Session
 } from './protocol'
 
@@ -42,8 +42,23 @@ async function requestApi(url: string, token: string, body?: Record<string, bool
   return envelope(await response.json())
 }
 
+function absoluteEnvironment(name: string): string | undefined {
+  const path = process.env[name]
+  return path && isAbsolute(path) ? path : undefined
+}
+
+function cacheDirectory(): string {
+  const override = absoluteEnvironment('SKILL_ISSUE_CACHE_DIR')
+  if (override) return override
+  if (process.platform === 'win32') {
+    const local = absoluteEnvironment('LOCALAPPDATA') ?? join(homedir(), 'AppData', 'Local')
+    return join(local, 'skill-issue', 'cache')
+  }
+  return join(absoluteEnvironment('XDG_CACHE_HOME') ?? join(homedir(), '.cache'), 'skill-issue')
+}
+
 async function attachApi(): Promise<Api> {
-  const location = join(homedir(), '.cache', 'skill-issue', 'ui-session.json')
+  const location = join(cacheDirectory(), 'ui-session.json')
   const contents = await readFile(location, 'utf8').catch((error: unknown) => {
     if (record(error).code === 'ENOENT') throw new Error('Start skill-issue ui to connect the dashboard.')
     throw error
@@ -114,17 +129,6 @@ export function launchObserver(orca: OrcaWorkerApi) {
 
 function worktreeLabels({ worktrees, sessions }: Catalog): string[] {
   return worktrees.map(w => `${w.name}: ${sessions.filter(s => s.worktree === w.path).length} sessions`)
-}
-
-function doctorReport(data: Record<string, unknown>): string {
-  if (data.error !== undefined) {
-    const failure = record(data.error)
-    throw new Error(`Doctor reported ${typeof failure.code === 'string' ? failure.code : 'a configuration error'}.`)
-  }
-  const probe = data.probe_status
-  const summary = typeof probe === 'string' ? probe : Object.keys(probe ?? {}).join(', ') || 'unknown'
-  const store = data.store_healthy === true ? 'healthy' : 'check required'
-  return `${healthSummary(data)} SQLite: ${store}. Scorer probe: ${summary}.`
 }
 
 function workspaceRoutes(orca: OrcaWorkerApi) {

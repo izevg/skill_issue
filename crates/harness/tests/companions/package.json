@@ -1,0 +1,20 @@
+{
+  "name": "skill-issue-companions",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run unit",
+    "test:e2e": "vitest run e2e --no-file-parallelism",
+    "capture": "node fixtures/capture.mjs"
+  },
+  "devDependencies": {
+    "@testing-library/react": "16.3.2",
+    "@testing-library/user-event": "14.6.1",
+    "happy-dom": "21.0.4",
+    "msw": "3.0.13",
+    "playwright-core": "1.66.1",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "vitest": "5.1.2"
+  }
+}

@@ -1,3 +1,5 @@
+type DeliveryCounts = Record<'recommended' | 'load_requested' | 'delivered' | 'unknown' | 'stale', number | null>
+
 export type Session = {
   key: string
   pk: string
@@ -7,6 +9,7 @@ export type Session = {
   worktree: string
   generation: number
   standing: string
+  counts: DeliveryCounts
   lastEvent: number | null
   saved: number | null
 }
@@ -110,8 +113,16 @@ export function parseSession(value: unknown): Session {
   const child = childId(data.child_id_opt)
   return {
     key: JSON.stringify([harness, host, child]), pk: segment(pk), harness, host, child, worktree, generation,
-    standing: nonempty(data.active_phase) ?? 'unknown', lastEvent: integer(data.last_event_at_ms),
-    saved: integer(data.tokens_saved_est)
+    standing: nonempty(data.active_phase) ?? 'unknown', counts: deliveryCounts(data.counts),
+    lastEvent: integer(data.last_event_at_ms), saved: integer(data.net_tokens_saved_est)
+  }
+}
+
+function deliveryCounts(value: unknown): DeliveryCounts {
+  const counts = value == null ? {} : record(value)
+  return {
+    recommended: integer(counts.recommended), load_requested: integer(counts.load_requested),
+    delivered: integer(counts.delivered), unknown: integer(counts.unknown), stale: integer(counts.stale)
   }
 }
 
@@ -177,6 +188,24 @@ function label(value: unknown): string {
 export function healthSummary(data: Record<string, unknown>): string {
   return `~/.agents: ${label(data.indexed_skills)} indexed, ${label(data.issue_count)} issues. ` +
     `Scorer: ${label(data.circuit_breaker)} circuit; pin: ${label(data.model_pin)}.`
+}
+
+export function doctorReport(data: Record<string, unknown>): string {
+  if (data.error !== undefined) {
+    throw new Error(`Doctor reported ${label(record(data.error).code)}.`)
+  }
+  const probe = record(data.probe)
+  const outcome = [label(probe.status), nonempty(probe.reason) ?? nonempty(probe.mode)].filter(Boolean).join(' · ')
+  const store = data.store_healthy === true ? 'healthy' : 'check required'
+  const root = data.global_root_present === true ? 'available' : 'missing'
+  const harnesses = arrayField(data, 'harnesses').map(record)
+  const roots = arrayField(data, 'divergent_skill_roots').map(label)
+  return [
+    healthSummary(data), `SQLite: ${store}. Scorer probe: ${outcome}.`,
+    `Global skill root: ${root}. Installed harnesses: ${harnesses.filter(row => row.installed === true).length}.`,
+    ...roots.map(path => `Divergent skill root: ${path}`),
+    ...arrayField(data, 'remediation_hints').map(label),
+  ].join('\n')
 }
 
 export function tokenSummary(data: Record<string, unknown>): string {

@@ -181,6 +181,24 @@ jobs:
         if: steps.ws.outputs.present == 'true'
         run: bash .github/scripts/run-rust-tests.sh
 
+  companions:
+    name: companion contracts and Chromium
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # jdx/mise-action v5.2.9
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d
+        with:
+          install_args: rust node pnpm
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Run companion tests
+        env:
+          COMPANION_INSTALL_CHROMIUM: "1"
+        run: bash .github/scripts/run-companions.sh
+
   mutation:
     name: mutation (changed code)
     if: github.event_name == 'pull_request'
