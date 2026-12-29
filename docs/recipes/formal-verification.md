@@ -40,14 +40,15 @@ acceptance audit reviews the integrated specs, proofs, code, and gate outputs.
 ## Lean 4 requirements and commands
 
 Run from the repository root with Bash, Lean 4, and Python 3. The checked-in `theorem-inventory.txt`
-contains one fully qualified Lean name per line for every gated theorem. `SkillIssueFormal/Audit.lean` imports all those theorems and runs one `#print axioms <theorem>`
-for each (all 48 active theorems, including `Governor/` obligations for `THM-RG-01`..`03` and
-`THM-GOV-01`..`02`). Review inventory and audit changes against
-the proofs and traceability matrix. Lean 4 pretty-prints long axiom lists across indented
-continuation lines; the auditor collapses indented continuation lines **only while inside an
-unclosed `'...' depends on axioms: [` bracketed list** and rejects every other continuation or
-unclosed list. Every result must report either an explicit axiom-free theorem or a nonempty list
-containing only `propext`, `Classical.choice`, and `Quot.sound`.
+contains one fully qualified Lean name per line for every gated theorem. `SkillIssueFormal/Audit.lean`
+imports `SkillIssueFormal` and runs a custom `#audit <theorem>` command (using `collectAxioms`) for
+each of the 48 active theorems (including `Governor/` obligations for `THM-RG-01`..`03` and
+`THM-GOV-01`..`02`), emitting one line per theorem regardless of name length (`'<name>' does not
+depend on any axioms` or `'<name>' depends on axioms: [...]`). Review inventory and audit changes
+against the proofs and traceability matrix. The verifier also collapses indented continuation lines
+**only while inside an unclosed `'...' depends on axioms: [` bracketed list** and rejects every
+other continuation or unclosed list. Every result must report either an explicit axiom-free theorem
+or a nonempty list containing only `propext`, `Classical.choice`, and `Quot.sound`.
 
 ```bash
 set -euo pipefail
@@ -147,9 +148,12 @@ uv run --with z3-solver python formal/z3/verify.py
    For every `<ID>` in `manifest.json`, `verify.py` appends `(assert (not obl_<ID>))` and
    `(check-sat)`, invokes `z3 -in -smt2`, and requires exit `0`, empty `stderr`, and stdout equal
    to exactly one `unsat\n` line.
-2. **Z3py proof modules (`formal/z3/py/*.py` and `formal/z3/governor/*.py`):** Every theorem
-   obligation must return `unsat`, and every negative-control mutation (`NEG-*`) and positive
-   witness (`WIT-*`) must return `sat` with a concrete witness matching `manifest.json`.
+2. **Z3py proof modules (`formal/z3/py/*.py` and `formal/z3/governor/*.py`):** `verify.py`
+   compares the exact obligation ID set and each declared and solver-returned verdict (`unsat` for
+   theorems, `sat` for negative-control mutations `NEG-*` and positive witnesses `WIT-*`) against
+   `manifest.json`. For every `sat` result, the solver prints a concrete witness assignment
+   (`format_witness`, up to 6 sorted model declarations) to stdout without asserting exact model
+   values against `manifest.json`.
 
 Investigate any unexpected `sat` theorem result or `unsat` negative control as a proof defect.
 (`.github/scripts/verify-formal.sh` probes candidate Python interpreters via `python -c "import sys"`
