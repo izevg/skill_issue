@@ -15,14 +15,14 @@ use super::{Node, SKILL_LIMIT, walk};
 use crate::{config::ensure_disjoint_from_cache, digest::sha256_hex};
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
-struct Manifest {
-    backup_id: String,
-    scope_root_id: String,
-    skill_id: String,
-    canonical_path: PathBuf,
-    pre_image_sha256: String,
-    post_image_sha256: String,
-    created_at_ms: u64,
+pub(super) struct Manifest {
+    pub(super) backup_id: String,
+    pub(super) scope_root_id: String,
+    pub(super) skill_id: String,
+    pub(super) canonical_path: PathBuf,
+    pub(super) pre_image_sha256: String,
+    pub(super) post_image_sha256: String,
+    pub(super) created_at_ms: u64,
 }
 
 fn component(name: &str) -> Result<String, ApplicationError> {
@@ -34,11 +34,11 @@ fn component(name: &str) -> Result<String, ApplicationError> {
     Ok(name.replace(':', "%3A"))
 }
 
-fn io(error: impl std::fmt::Display) -> ApplicationError {
+pub(super) fn io(error: impl std::fmt::Display) -> ApplicationError {
     ApplicationError::IoError(error.to_string())
 }
 
-fn folder(
+pub(super) fn folder(
     root: &Path,
     category: &str,
     target: &SkillFileTarget,
@@ -76,7 +76,7 @@ fn cache_node(path: &Path) -> Result<Option<Node>, ApplicationError> {
 }
 
 pub(super) struct Destination {
-    node: Node,
+    pub(super) node: Node,
     folder: PathBuf,
 }
 
@@ -87,7 +87,7 @@ impl Destination {
         Self::open(folder, cache)
     }
 
-    fn manifest(&self, backup_id: &str) -> Result<Manifest, ApplicationError> {
+    pub(super) fn manifest(&self, backup_id: &str) -> Result<Manifest, ApplicationError> {
         if !backup_id.ends_with(&self.identity_suffix()) {
             return Err(changed_directory());
         }
@@ -95,7 +95,7 @@ impl Destination {
         serde_json::from_slice(&bytes).map_err(io)
     }
 
-    fn open(folder: PathBuf, cache: &Path) -> Result<Self, ApplicationError> {
+    pub(super) fn open(folder: PathBuf, cache: &Path) -> Result<Self, ApplicationError> {
         let node = Node::anchor(&folder)?;
         ensure_disjoint_from_cache(&node.path, cache, "backup_destination")?;
         if let Some(disposable) = cache_node(cache)? {
@@ -133,7 +133,7 @@ impl Destination {
         Err(changed_directory())
     }
 
-    fn read(&self, name: &str, limit: u64) -> Result<Vec<u8>, ApplicationError> {
+    pub(super) fn read(&self, name: &str, limit: u64) -> Result<Vec<u8>, ApplicationError> {
         match walk::lookup(&self.node, name)? {
             walk::Entry::Node(file) if file.id.dev == self.node.id.dev => file.read(limit),
             _ => Err(changed_directory()),
@@ -192,6 +192,7 @@ pub(super) fn create(
 ) -> Result<String, ApplicationError> {
     let folder = folder(root, &req.backup_dir_label, &req.target)?;
     let verified = Destination::prepare(folder, cache_dir)?;
+    verified.node.file.lock().map_err(io)?;
     let nonce = RandomState::new().hash_one(now);
     let backup_id = format!(
         "{now}-{}-{nonce:x}{}",
@@ -230,18 +231,24 @@ pub(super) fn verify(
     req: &GuardedReplaceRequest,
     post_hash: &str,
 ) -> Result<Destination, ApplicationError> {
-    if req.plan_id.is_empty() || component(&req.backup_id)? != req.backup_id {
-        return Err(ApplicationError::InvalidArgs(
-            "Missing repair plan or invalid backup ID".into(),
-        ));
-    }
+    verify_plan(req)?;
     let folder = folder(root, "repair", &req.target)?;
     let verified = Destination::open(folder, cache_dir)?;
+    verified.node.file.lock_shared().map_err(io)?;
     let manifest = verified.manifest(&req.backup_id)?;
     let original = verified.read(&format!("{}.bak", req.backup_id), SKILL_LIMIT)?;
     verify_image(path, req, post_hash, &manifest, &original)?;
     verified.revalidate(cache_dir)?;
     Ok(verified)
+}
+
+fn verify_plan(req: &GuardedReplaceRequest) -> Result<(), ApplicationError> {
+    if req.plan_id.is_empty() || component(&req.backup_id)? != req.backup_id {
+        return Err(ApplicationError::InvalidArgs(
+            "Missing repair plan or invalid backup ID".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn verify_image(

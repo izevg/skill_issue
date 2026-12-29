@@ -1,0 +1,194 @@
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
+use skill_issue_adapters::{
+    clock::SystemClock,
+    config::{AppPaths, CentralConfig},
+    library_fs::ContainedLibraryFs,
+    scorer_cache::SqliteScorerCache,
+    sqlite_store::SqliteStore,
+    systemone::SystemOneClient,
+    update::SelfUpdater,
+};
+use skill_issue_application::{
+    ApplicationError,
+    admin::DoctorDeps,
+    library::IndexDeps,
+    ports::{ConfigPort, RootKind, ScopedSkillRoot, StateStorePort},
+    pull::{LoadDeps, SearchDeps},
+    scoring::validate_startup_config,
+};
+use skill_issue_domain::update::Version;
+
+use crate::{TARGET, VERSION, output::Failure};
+
+pub(crate) struct Local {
+    pub paths: AppPaths,
+    pub config: CentralConfig,
+}
+
+impl Local {
+    pub fn discover() -> Result<Self, Failure> {
+        let paths = AppPaths::discover()?;
+        let config = CentralConfig::new(&paths.config_file);
+        Ok(Self { paths, config })
+    }
+
+    pub fn gated() -> Result<Self, Failure> {
+        let local = Self::discover()?;
+        validate_startup_config(&local.config)?;
+        Ok(local)
+    }
+
+    pub fn updater(&self) -> Result<SelfUpdater, Failure> {
+        let version = Version::parse(VERSION)
+            .map_err(|_| Failure::unavailable("Invalid compiled release version"))?;
+        let updater = SelfUpdater::new(&self.paths.cache_dir, version, env::current_exe()?)?;
+        #[cfg(debug_assertions)]
+        if let Ok(base) = env::var("SKILL_ISSUE_UPDATE_TEST_BASE") {
+            return Ok(updater.with_test_base(&base)?);
+        }
+        Ok(updater)
+    }
+
+    fn roots(&self, global: &ScopedSkillRoot) -> Result<Vec<ScopedSkillRoot>, Failure> {
+        let mut roots = self.config.load_global_config()?.extra_roots;
+        match fs::metadata(&global.root_path) {
+            Ok(_) => roots.push(global.clone()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(roots)
+    }
+}
+
+pub(crate) struct Runtime {
+    pub local: Local,
+    pub store: SqliteStore,
+    pub fs: ContainedLibraryFs,
+    pub global_root: ScopedSkillRoot,
+    pub roots: Vec<ScopedSkillRoot>,
+    pub clock: SystemClock,
+    project: String,
+    cache: SqliteScorerCache,
+    scorer: SystemOneClient,
+}
+
+impl Runtime {
+    pub fn open(local: Local) -> Result<Self, Failure> {
+        let global_root = ScopedSkillRoot {
+            scope_root_id: "global".into(),
+            scope_kind: RootKind::Global,
+            project_key: None,
+            root_path: path_text(&local.paths.global_skill_root)?,
+            priority: 10,
+        };
+        let roots = local.roots(&global_root)?;
+        let fs = ContainedLibraryFs::new(roots.clone(), &local.paths.backups_dir)?
+            .with_cache_dir(&local.paths.cache_dir)?;
+        let store = SqliteStore::open(&local.paths.state_db)?;
+        let cache = SqliteScorerCache::new(local.paths.scorer_cache_db());
+        let project = path_text(&current_project()?)?;
+        Ok(Self {
+            local,
+            store,
+            fs,
+            global_root,
+            roots,
+            cache,
+            project,
+            clock: SystemClock,
+            scorer: SystemOneClient,
+        })
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    pub fn search(&self) -> SearchDeps<'_> {
+        SearchDeps {
+            store: &self.store,
+            config: &self.local.config,
+            cache: &self.cache,
+            scorer: &self.scorer,
+            clock: &self.clock,
+        }
+    }
+
+    pub fn load(&self) -> LoadDeps<'_> {
+        LoadDeps {
+            store: &self.store,
+            fs: &self.fs,
+            clock: &self.clock,
+        }
+    }
+
+    pub fn index(&self) -> IndexDeps<'_> {
+        IndexDeps {
+            store: &self.store,
+            fs: &self.fs,
+        }
+    }
+
+    pub fn doctor(&self) -> DoctorDeps<'_> {
+        DoctorDeps {
+            store: &self.store,
+            scorer: &self.scorer,
+            config: &self.local.config,
+            clock: &self.clock,
+        }
+    }
+
+    pub fn root_for(&self, skill: &str) -> Result<ScopedSkillRoot, Failure> {
+        let record = self
+            .store
+            .load_skill_record(self.project(), skill)?
+            .ok_or_else(|| ApplicationError::SkillNotFound(skill.into()))?;
+        self.roots
+            .iter()
+            .find(|root| root.scope_root_id == record.key.scope_root_id)
+            .cloned()
+            .ok_or_else(|| ApplicationError::SkillNotFound(skill.into()).into())
+    }
+}
+
+pub(crate) fn current_project() -> Result<PathBuf, Failure> {
+    let current = dunce::canonicalize(env::current_dir()?)?;
+    for parent in current.ancestors() {
+        match fs::symlink_metadata(parent.join(".git")) {
+            Ok(_) => return Ok(parent.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(current)
+}
+
+fn path_text(path: &Path) -> Result<String, Failure> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| Failure::unavailable("Filesystem path is not valid UTF-8"))
+}
+
+pub(crate) fn id() -> Result<u64, Failure> {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| Failure::unavailable("Operating system entropy unavailable"))?;
+    Ok(u64::from_le_bytes(bytes) & i64::MAX as u64)
+}
+
+pub(crate) fn verify_unbound() -> Result<(), ApplicationError> {
+    if env::var_os("SKILL_ISSUE_SESSION_TOKEN").is_some() {
+        return Err(ApplicationError::SessionBindingConflict(
+            "No verified launcher channel".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn build_target() -> &'static str {
+    TARGET
+}

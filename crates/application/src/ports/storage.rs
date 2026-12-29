@@ -630,6 +630,14 @@ pub trait StateStorePort {
         project_root: &str,
         revision: u64,
     ) -> Result<Vec<IndexedSkillRecord>, ApplicationError>;
+    /// Reads eligible skills with the operator's current session-scoped controls.
+    fn list_session_skills_at_revision(
+        &self,
+        session: &SessionRef,
+        revision: u64,
+    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+        self.list_eligible_skills_at_revision(&session.scope.project_root, revision)
+    }
     /// Atomically publishes catalog revision, winning rows, diagnostics, and registry update.
     fn publish_catalog_atomic(
         &self,

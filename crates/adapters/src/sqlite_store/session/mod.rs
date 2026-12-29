@@ -1,5 +1,5 @@
 mod delivery;
-mod state;
+pub(super) mod state;
 mod topic;
 mod turn;
 
@@ -10,10 +10,7 @@ use skill_issue_application::{
     ApplicationError,
     ports::{BindingSnapshot, LifecycleCommitOutcome, LifecycleTransition, SessionSnapshot},
 };
-use skill_issue_domain::session::{
-    PRUNE_HORIZON_MS, SESSION_RETIRE_TTL_MS, SessionKey, SessionRef, SessionRegistry,
-    TransitionOutcome,
-};
+use skill_issue_domain::session::{SessionKey, SessionRef, SessionRegistry, TransitionOutcome};
 
 use super::{catalog, decode, encode, feed, rows, sql_error};
 use crate::digest::sha256_hex;
@@ -25,7 +22,8 @@ pub(super) use state::{registry, save_bindings, save_native_origins};
 pub(super) use topic::{load_debounce, mark_debounce, save_debounce, touch};
 pub(super) use turn::{claim_owner, fence_legacy_owners_v4, finish, reserve, score, skip};
 
-pub(super) fn pk(key: &SessionKey) -> String {
+/// Derives the durable session primary key from the canonical, namespaced session identity.
+pub fn pk(key: &SessionKey) -> String {
     sha256_hex(&key.canonical_session_key_bytes())
 }
 
@@ -363,61 +361,4 @@ fn event(
         &serde_json::json!({"generation": target.generation}),
         u64::try_from(now).unwrap_or(0),
     )
-}
-
-pub(super) fn prune(db: &Connection, now_ms: i64) -> Result<usize, ApplicationError> {
-    recover(db, now_ms)?;
-    let cut = now_ms.saturating_sub(PRUNE_HORIZON_MS);
-    db.execute(
-        "UPDATE sessions SET watermark_ms = MAX(watermark_ms, ?1)",
-        [cut],
-    )
-    .map_err(sql_error)?;
-    db.execute(
-        "DELETE FROM processed_events WHERE event_ts_ms <= ?1",
-        [cut],
-    )
-    .map_err(sql_error)?;
-    db.execute(
-        "DELETE FROM turn_reservations WHERE event_ts_ms <= ?1 AND scorer_owner IS NULL",
-        [cut],
-    )
-    .map_err(sql_error)?;
-    db.execute(
-        "DELETE FROM verdict_ledger WHERE created_at_ms <= ?1",
-        [now_ms.saturating_sub(14 * 86_400_000)],
-    )
-    .map_err(sql_error)?;
-    state::prune_expired(db, now_ms)?;
-    prune_idle(db, now_ms)
-}
-
-fn prune_idle(db: &Connection, now_ms: i64) -> Result<usize, ApplicationError> {
-    let idle_cutoff = now_ms.saturating_sub(SESSION_RETIRE_TTL_MS);
-    let retired = rows(
-        db,
-        "DELETE FROM sessions WHERE is_pinned = 0 AND updated_at_ms <= ?1
-        AND NOT EXISTS (SELECT 1 FROM turn_reservations AS t
-            WHERE t.session_pk = sessions.session_pk AND t.scorer_owner IS NOT NULL)
-        RETURNING harness_id, host_session_id",
-        [idle_cutoff],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    )?;
-    for (harness, host) in &retired {
-        db.execute(
-            "INSERT OR IGNORE INTO retired_sessions VALUES (?1, ?2)",
-            params![harness, host],
-        )
-        .map_err(sql_error)?;
-    }
-    if !retired.is_empty() {
-        feed::event(
-            db,
-            None,
-            "sessions_pruned",
-            &serde_json::json!({"count": retired.len()}),
-            u64::try_from(now_ms).unwrap_or(0),
-        )?;
-    }
-    Ok(retired.len())
 }

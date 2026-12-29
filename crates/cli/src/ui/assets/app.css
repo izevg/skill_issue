@@ -1,0 +1,21 @@
+:root {
+  color-scheme: light dark;
+  font: 16px/1.55 system-ui, sans-serif;
+  --line: color-mix(in srgb, CanvasText 22%, Canvas);
+  --accent: light-dark(#124d91, #a0c9ff);
+}
+
+body { margin: 0 auto; max-width: 74rem; padding: 1.45rem; }
+header { display: flex; align-items: center; gap: .75rem; }
+h1 { font-size: 1.45rem; margin: 0; }
+header span { color: var(--accent); margin-left: auto; }
+nav { display: flex; flex-wrap: wrap; gap: .45rem; padding: 1rem 0; border-bottom: 1px solid var(--line); }
+button, select { font: inherit; border: 1px solid var(--line); border-radius: .3rem; padding: .35rem .7rem; }
+button { cursor: pointer; }
+button[aria-current] { border-color: var(--accent); color: var(--accent); }
+label { margin-right: .5rem; font-weight: 600; }
+section { padding-top: 1rem; }
+select { max-width: 75%; }
+table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
+th, td { border-bottom: 1px solid var(--line); padding: .45rem .5rem; text-align: left; }
+pre { padding: 1rem; border: 1px solid var(--line); overflow: auto; white-space: pre-wrap; }

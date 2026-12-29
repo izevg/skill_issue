@@ -4,6 +4,8 @@ mod repair;
 mod scan;
 mod walk;
 
+pub use repair::{RollbackRepair, prune_backups};
+
 use std::{
     collections::BTreeMap,
     io,
@@ -100,6 +102,22 @@ impl ContainedLibraryFs {
             return Err(denied(WalkOutcome::EscapeDenied));
         }
         Ok(live)
+    }
+
+    /// Restores a verified repair backup using the same contained replacement as repair.
+    pub fn rollback_repair(
+        &self,
+        target: &skill_issue_application::ports::SkillFileTarget,
+        backup_id: Option<&str>,
+        confirm: bool,
+    ) -> Result<Option<RollbackRepair>, ApplicationError> {
+        repair::rollback(
+            self.root_node(&target.scope_root_id)?,
+            (&self.backups_dir, self.verify_backup_root()?),
+            target,
+            backup_id,
+            confirm,
+        )
     }
 }
 

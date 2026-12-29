@@ -1,4 +1,10 @@
 mod backups;
+mod prune;
+mod rollback;
+
+pub use prune::prune_backups;
+pub use rollback::RollbackRepair;
+pub(super) use rollback::rollback;
 
 use skill_issue_application::{
     ApplicationError,

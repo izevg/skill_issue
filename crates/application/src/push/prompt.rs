@@ -41,7 +41,7 @@ fn select_stage1_records(
 ) -> Result<(Vec<IndexedSkillRecord>, u64), PushOutcome> {
     let eligible: Vec<IndexedSkillRecord> = deps
         .store
-        .list_eligible_skills_at_revision(&req.session.scope.project_root, env.catalog_rev)
+        .list_session_skills_at_revision(&req.session, env.catalog_rev)
         .map_err(|e| match e {
             crate::ApplicationError::SessionBindingConflict(detail) => {
                 degraded("stale_fence", detail)
