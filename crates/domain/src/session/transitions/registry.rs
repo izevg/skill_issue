@@ -128,7 +128,9 @@ impl SessionRegistry {
         receipt: EventReceipt,
         event_ts_ms: i64,
     ) -> TransitionOutcome {
-        if !self.can_admit(target, &receipt, event_ts_ms) {
+        let expected_receipt = matches!(&receipt, EventReceipt::Retire { generation, source_id }
+            if *generation == target.generation && !source_id.is_empty());
+        if !expected_receipt || !self.can_admit(target, &receipt, event_ts_ms) {
             return TransitionOutcome::NoOp;
         }
         let key = target.key.clone();

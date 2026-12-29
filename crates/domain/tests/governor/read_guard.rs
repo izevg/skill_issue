@@ -24,6 +24,19 @@ rejects_shell_command!(shell_cat_double_dash_stdin_is_rejected, "cat -- -");
 rejects_shell_command!(shell_cat_stdin_is_rejected, "cat -");
 rejects_shell_command!(shell_cat_double_quoted_stdin_is_rejected, "cat \"-\"");
 rejects_shell_command!(shell_cat_separator_without_a_file_is_rejected, "cat --");
+rejects_shell_command!(shell_cat_rejects_multiple_files, "cat a.md b.md");
+
+#[test]
+fn shell_cat_accepts_one_file_after_the_option_separator() {
+    // Arrange
+    let cmd = "cat -- SKILL.md";
+
+    // Act
+    let result = classify_shell_command(cmd, Some(true), Visibility::Complete);
+
+    // Assert
+    assert_eq!(result, ReadClass::FullReadCandidate("SKILL.md"));
+}
 
 #[test]
 fn cat_quoted_option_is_a_filtered_read() {

@@ -1,3 +1,5 @@
+mod admission;
+
 use super::{compact, require_applied};
 use skill_issue_domain::DomainError;
 use skill_issue_domain::activation::Tier;
@@ -65,9 +67,12 @@ fn setup_scoring() -> Result<(SessionRegistry, SessionRef, SkillKey), DomainErro
 fn turn_skipped_fences_older_turn_score_completion() -> Result<(), DomainError> {
     // Arrange
     let (mut reg, target, key) = setup_scoring()?;
-    let seq1 = reg.reserve_turn(&target, "p1", "d1", 1_500).unwrap_or(0);
-    let seq2 = reg.reserve_turn(&target, "p2", "d2", 2_000).unwrap_or(0);
-    reg.apply_turn_skipped(&target, "p2", seq2, 2_100);
+    let seq1 = reserve_first(&mut reg, &target)?;
+    let seq2 = reg
+        .reserve_turn(&target, "p2", "d2", 2_000)
+        .ok_or(DomainError::EmptyField("second turn reservation"))?;
+    let skipped = reg.apply_turn_skipped(&target, "p2", seq2, 2_100);
+    require_applied(skipped, "fixture newer turn skip")?;
 
     // Act
     let stale_commit = reg.apply_turn_scored(
@@ -87,7 +92,7 @@ fn turn_skipped_fences_older_turn_score_completion() -> Result<(), DomainError> 
 fn turn_scored_recommends_only_active_catalog_winner() -> Result<(), DomainError> {
     // Arrange
     let (mut reg, target, active_key) = setup_scoring()?;
-    let seq = reg.reserve_turn(&target, "p1", "d1", 1_500).unwrap_or(0);
+    let seq = reserve_first(&mut reg, &target)?;
     let absent_key = SkillKey::new("global", "ghost", "v1");
 
     // Act
@@ -118,34 +123,6 @@ fn reserve_first(reg: &mut SessionRegistry, target: &SessionRef) -> Result<u64, 
 }
 
 #[test]
-fn scoring_rejects_completion_after_catalog_advance_even_for_same_winner() -> Result<(), DomainError>
-{
-    // Arrange
-    let (mut reg, target, key) = setup_scoring()?;
-    let seq = reserve_first(&mut reg, &target)?;
-    let preimage = reg.catalog.clone();
-    let next = ActiveCatalog {
-        revision: 2,
-        ..preimage.clone()
-    };
-    let changed = reg.apply_catalog_updated(1, &preimage, next);
-    require_applied(changed, "fixture catalog update")?;
-    let observations = [(key.clone(), eligible())];
-    let final_list = [(key, false)];
-    let turn = ScoredTurn {
-        catalog_revision: 2,
-        ..scored(&observations, &final_list)
-    };
-
-    // Act
-    let result = reg.apply_turn_scored(&target, "p1", seq, turn, 1_800);
-
-    // Assert
-    assert_eq!(result, TransitionOutcome::NoOp);
-    Ok(())
-}
-
-#[test]
 fn scoring_records_eligible_observation_before_any_recommendation() -> Result<(), DomainError> {
     // Arrange
     let (mut reg, target, key) = setup_scoring()?;
@@ -153,13 +130,17 @@ fn scoring_records_eligible_observation_before_any_recommendation() -> Result<()
     let observations = [(key.clone(), eligible())];
 
     // Act
-    reg.apply_turn_scored(&target, "p1", seq, scored(&observations, &[]), 1_800);
+    let result = reg.apply_turn_scored(&target, "p1", seq, scored(&observations, &[]), 1_800);
     let binding = &reg.sessions[&target.key].bindings[&key.slot_id()];
 
     // Assert
     assert_eq!(
-        (binding.status.clone(), binding.score),
-        (BindingStatus::Eligible, Some(eligible()))
+        (result, binding.status.clone(), binding.score),
+        (
+            TransitionOutcome::Applied,
+            BindingStatus::Eligible,
+            Some(eligible())
+        )
     );
     Ok(())
 }
@@ -171,11 +152,11 @@ fn scoring_never_promotes_a_final_list_item_without_observation() -> Result<(), 
     let seq = reserve_first(&mut reg, &target)?;
 
     // Act
-    reg.apply_turn_scored(&target, "p1", seq, scored(&[], &[(key, false)]), 1_800);
+    let result = reg.apply_turn_scored(&target, "p1", seq, scored(&[], &[(key, false)]), 1_800);
     let count = reg.sessions[&target.key].bindings.len();
 
     // Assert
-    assert_eq!(count, 0);
+    assert_eq!((result, count), (TransitionOutcome::Applied, 0));
     Ok(())
 }
 
@@ -232,7 +213,8 @@ fn catalog_change_preserves_the_affected_bindings_applied_score_floor() -> Resul
     let (mut reg, target, key) = setup_scoring()?;
     let seq = reserve_first(&mut reg, &target)?;
     let observations = [(key.clone(), eligible())];
-    reg.apply_turn_scored(&target, "p1", seq, scored(&observations, &[]), 1_800);
+    let scored = reg.apply_turn_scored(&target, "p1", seq, scored(&observations, &[]), 1_800);
+    require_applied(scored, "fixture binding score")?;
     let old = reg.catalog.clone();
     let mut new = ActiveCatalog {
         revision: 2,
@@ -264,7 +246,7 @@ fn scored_eligible_final_item_is_recommended() -> Result<(), DomainError> {
     let final_list = [(key.clone(), false)];
 
     // Act
-    reg.apply_turn_scored(
+    let result = reg.apply_turn_scored(
         &target,
         "p1",
         seq,
@@ -277,7 +259,13 @@ fn scored_eligible_final_item_is_recommended() -> Result<(), DomainError> {
         .map(|entry| &entry.status);
 
     // Assert
-    assert_eq!(status, Some(&BindingStatus::Recommended));
+    assert_eq!(
+        (result, status),
+        (
+            TransitionOutcome::Applied,
+            Some(&BindingStatus::Recommended)
+        )
+    );
     Ok(())
 }
 
@@ -335,7 +323,7 @@ fn replaced_focus_window_is_not_consumed_by_an_older_snapshot() -> Result<(), Do
     };
 
     // Act
-    reg.apply_turn_scored(
+    let result = reg.apply_turn_scored(
         &target,
         "p1",
         seq,
@@ -347,6 +335,9 @@ fn replaced_focus_window_is_not_consumed_by_an_older_snapshot() -> Result<(), Do
         .map(|snapshot| snapshot.strong());
 
     // Assert
-    assert_eq!(remaining, Some(rust.strong));
+    assert_eq!(
+        (result, remaining),
+        (TransitionOutcome::Applied, Some(rust.strong))
+    );
     Ok(())
 }

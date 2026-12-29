@@ -181,3 +181,75 @@ fn pack_judge_state_derives_read_domains_from_static_mask_only() {
         Ok("CURRENT REQUEST:\nfix bug\n\nREAD DOMAINS: rust, sql")
     );
 }
+
+macro_rules! judge_request_case {
+    ($test:ident, $request:literal, $extra:expr, $expected:expr) => {
+        #[test]
+        fn $test() {
+            // Arrange
+            let input = JudgeContextInput {
+                approved: ApprovedContext {
+                    current_request: Some($request),
+                    extra_secrets: $extra,
+                    ..ApprovedContext::default()
+                },
+                ..JudgeContextInput::default()
+            };
+
+            // Act
+            let result = pack_judge_state(&input);
+
+            // Assert
+            assert_eq!(result.as_deref(), $expected);
+        }
+    };
+}
+
+judge_request_case!(
+    packed_request_accepts_redacted_bearer,
+    "Bearer synthetic",
+    &[],
+    Ok("CURRENT REQUEST:\nBearer [REDACTED]")
+);
+judge_request_case!(
+    packed_request_accepts_irrelevant_secret_configuration,
+    "safe",
+    &["absent", ""],
+    Ok("CURRENT REQUEST:\nsafe")
+);
+judge_request_case!(
+    packed_request_rejects_residual_private_key_marker,
+    "PRIVATE KEY",
+    &[],
+    Err(&JudgeStateError::ResidualDeniedMaterial)
+);
+judge_request_case!(
+    packed_request_rejects_bearer_exposed_by_whitespace_normalization,
+    "Bearer\u{a0}synthetic",
+    &[],
+    Err(&JudgeStateError::ResidualDeniedMaterial)
+);
+
+macro_rules! unchanged_redaction_case {
+    ($test:ident, $text:literal) => {
+        #[test]
+        fn $test() {
+            // Arrange
+            let input = $text;
+
+            // Act
+            let result = redact_secrets(input, &[]);
+
+            // Assert
+            assert_eq!(result, input);
+        }
+    };
+}
+
+unchanged_redaction_case!(bearer_inside_a_word_is_preserved, "cupbearer secret");
+unchanged_redaction_case!(bearer_without_separator_is_preserved, "bearerToken");
+unchanged_redaction_case!(
+    bearer_without_token_does_not_insert_redaction,
+    "Bearer , continuing"
+);
+unchanged_redaction_case!(bearer_after_underscore_is_preserved, "fake_bearer word");

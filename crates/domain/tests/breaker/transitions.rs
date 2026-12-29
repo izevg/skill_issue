@@ -5,9 +5,13 @@ use skill_issue_domain::breaker::{
     record_http_429, record_success, reduce_batch_outcomes,
 };
 
-fn open_with(params: BreakerParams, class: FailureClass, at_ms: i64) -> BreakerState {
+fn open_with(
+    params: BreakerParams,
+    class: FailureClass,
+    at_ms: i64,
+) -> Result<BreakerState, DomainError> {
     record_failure(&BreakerState::closed(), params, class, None, 0, at_ms)
-        .unwrap_or_else(BreakerState::closed)
+        .ok_or(DomainError::EmptyField("recorded breaker failure"))
 }
 
 #[test]
@@ -33,7 +37,7 @@ fn auth_failure_opens_immediately_with_auth_origin() -> Result<(), DomainError> 
     let params = BreakerParams::new(5, 60_000, 10_000)?;
 
     // Act
-    let next = open_with(params, FailureClass::Auth, 1_000);
+    let next = open_with(params, FailureClass::Auth, 1_000)?;
 
     // Assert
     assert_eq!(next.mode, BreakerMode::Open);
@@ -45,7 +49,7 @@ fn auth_failure_opens_immediately_with_auth_origin() -> Result<(), DomainError> 
 fn open_breaker_denies_before_cooldown_expiry() -> Result<(), DomainError> {
     // Arrange
     let params = BreakerParams::new(1, 5_000, 2_000)?;
-    let open = open_with(params, FailureClass::Http5xx, 1_000);
+    let open = open_with(params, FailureClass::Http5xx, 1_000)?;
 
     // Act
     let allowed = allow_request(&open, 5_999);
@@ -59,8 +63,9 @@ fn open_breaker_denies_before_cooldown_expiry() -> Result<(), DomainError> {
 fn half_open_lease_rejects_takeover_at_inclusive_boundary() -> Result<(), DomainError> {
     // Arrange
     let params = BreakerParams::new(1, 5_000, 2_000)?;
-    let open = open_with(params, FailureClass::Http5xx, 1_000);
-    let claimed = claim_probe(&open, params, "p1", 6_000).unwrap_or_else(BreakerState::closed);
+    let open = open_with(params, FailureClass::Http5xx, 1_000)?;
+    let claimed = claim_probe(&open, params, "p1", 6_000)
+        .ok_or(DomainError::EmptyField("claimed probe lease"))?;
 
     // Act
     let takeover = claim_probe(&claimed, params, "p2", 8_000);
@@ -74,8 +79,9 @@ fn half_open_lease_rejects_takeover_at_inclusive_boundary() -> Result<(), Domain
 fn half_open_local_policy_denial_reopens_preserving_origin_and_count() -> Result<(), DomainError> {
     // Arrange
     let params = BreakerParams::new(1, 5_000, 2_000)?;
-    let open = open_with(params, FailureClass::Auth, 1_000);
-    let claimed = claim_probe(&open, params, "p1", 6_000).unwrap_or_else(BreakerState::closed);
+    let open = open_with(params, FailureClass::Auth, 1_000)?;
+    let claimed = claim_probe(&open, params, "p1", 6_000)
+        .ok_or(DomainError::EmptyField("claimed probe lease"))?;
 
     // Act
     let reopened = complete_fenced(
@@ -109,9 +115,9 @@ fn http_429_embargo_remains_monotone_after_success() -> Result<(), DomainError> 
         Some(120_000),
         1_000,
     )
-    .unwrap_or_else(BreakerState::closed);
-    let probed =
-        claim_probe(&after_429, params, "p1", 100_000).unwrap_or_else(BreakerState::closed);
+    .ok_or(DomainError::EmptyField("recorded HTTP 429"))?;
+    let probed = claim_probe(&after_429, params, "p1", 100_000)
+        .ok_or(DomainError::EmptyField("claimed probe lease"))?;
 
     // Act
     let closed = record_success(&probed, Some("p1"), probed.epoch, 100_000);

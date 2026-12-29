@@ -18,13 +18,13 @@ fn closing_delimiter_requires_exact_line_not_prefix() {
 }
 
 #[test]
-fn surgical_repair_preserves_explicit_id_comments_and_custom_fields() {
+fn surgical_repair_preserves_explicit_id_comments_and_custom_fields() -> Result<(), &'static str> {
     // Arrange
     let raw = "---\nid: custom-id\n# note\nowner: team\n---\nBody text\n";
 
     // Act
     let report = parse_and_validate_skill_md(raw, "dir-slug");
-    let repaired = report.proposed_repair.unwrap_or_default();
+    let repaired = report.proposed_repair.ok_or("expected surgical repair")?;
 
     // Assert
     assert_eq!(report.resolved_id, "custom-id");
@@ -32,6 +32,7 @@ fn surgical_repair_preserves_explicit_id_comments_and_custom_fields() {
     assert!(repaired.contains("# note"));
     assert!(repaired.contains("owner: team"));
     assert!(repaired.ends_with("Body text\n"));
+    Ok(())
 }
 
 #[test]

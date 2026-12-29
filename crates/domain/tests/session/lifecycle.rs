@@ -1,3 +1,5 @@
+mod retirement;
+
 use super::require_applied;
 use skill_issue_domain::DomainError;
 use skill_issue_domain::session::{
@@ -62,7 +64,7 @@ fn empty_host_id_is_rejected_at_construction() {
 fn retired_session_tombstone_blocks_restart() -> Result<(), DomainError> {
     // Arrange
     let (mut reg, target) = started_registry("s1")?;
-    reg.retire_session(
+    let retired = reg.retire_session(
         &target,
         EventReceipt::Retire {
             generation: 1,
@@ -70,6 +72,7 @@ fn retired_session_tombstone_blocks_restart() -> Result<(), DomainError> {
         },
         2_000,
     );
+    require_applied(retired, "fixture root retirement")?;
 
     // Act
     let revived = reg.start_session(

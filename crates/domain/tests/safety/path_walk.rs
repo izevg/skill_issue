@@ -227,3 +227,126 @@ fn completed_symlink_expansion_can_be_visited_again() {
     // Assert
     assert_eq!(result, WalkOutcome::Ok { identity: expected });
 }
+
+macro_rules! rejected_observation {
+    ($test:ident, $parent:literal, $component:literal) => {
+        #[test]
+        fn $test() {
+            // Arrange
+            let identity = file(&["root", "SKILL.md"]);
+            let observations = [step(
+                obj($parent),
+                $component,
+                WalkEntry::ResolvedFile { identity },
+            )];
+
+            // Act
+            let result = walk_observations(obj(1), "root", "SKILL.md", &observations);
+
+            // Assert
+            assert_eq!(result, WalkOutcome::EscapeDenied);
+        }
+    };
+}
+
+rejected_observation!(walk_rejects_observation_from_other_parent, 2, "SKILL.md");
+rejected_observation!(walk_rejects_observation_for_other_component, 1, "other.md");
+
+fn expansion_chain(count: u64, identity: &PinnedFileIdentity) -> Vec<WalkStepObservation> {
+    (0..count)
+        .map(|index| {
+            step(
+                obj(1),
+                &format!("link{index}"),
+                WalkEntry::SymlinkTarget {
+                    link_id: obj(index + 20),
+                    target_rel: format!("link{}", index + 1),
+                },
+            )
+        })
+        .chain(std::iter::once(step(
+            obj(1),
+            &format!("link{count}"),
+            WalkEntry::ResolvedFile {
+                identity: identity.clone(),
+            },
+        )))
+        .collect()
+}
+
+macro_rules! walk_budget_case {
+    ($test:ident, $fixture:ident, $count:literal, $request:literal, $file:literal, $expect:expr) => {
+        #[test]
+        fn $test() {
+            // Arrange
+            let identity = file(&["root", $file]);
+            let observations = $fixture($count, &identity);
+
+            // Act
+            let result = walk_observations(obj(1), "root", $request, &observations);
+
+            // Assert
+            assert_eq!(result, ($expect)(identity));
+        }
+    };
+}
+
+fn expanded_steps(dot_count: usize, identity: &PinnedFileIdentity) -> [WalkStepObservation; 2] {
+    let target = format!("{}SKILL.md", "./".repeat(dot_count));
+    [
+        link(obj(1), "link", &target),
+        step(
+            obj(1),
+            "SKILL.md",
+            WalkEntry::ResolvedFile {
+                identity: identity.clone(),
+            },
+        ),
+    ]
+}
+
+walk_budget_case!(
+    walk_accepts_exactly_sixteen_symlink_expansions,
+    expansion_chain,
+    16,
+    "link0",
+    "link16",
+    |identity| WalkOutcome::Ok { identity }
+);
+walk_budget_case!(
+    walk_rejects_the_seventeenth_symlink_expansion,
+    expansion_chain,
+    17,
+    "link0",
+    "link17",
+    |_| WalkOutcome::DepthExceeded
+);
+walk_budget_case!(
+    walk_accepts_exactly_256_steps_including_the_expansion,
+    expanded_steps,
+    254,
+    "link",
+    "SKILL.md",
+    |identity| WalkOutcome::Ok { identity }
+);
+walk_budget_case!(
+    walk_rejects_expansion_that_takes_total_steps_to_257,
+    expanded_steps,
+    255,
+    "link",
+    "SKILL.md",
+    |_| WalkOutcome::DepthExceeded
+);
+
+#[test]
+fn escaping_symlink_target_is_rejected_before_counting_expanded_steps() {
+    // Arrange
+    let target = format!("../{}SKILL.md", "./".repeat(255));
+    let observations = [link(obj(1), "link", &target)];
+
+    // Act
+    let result = walk_observations(obj(1), "root", "link", &observations);
+
+    // Assert
+    assert_eq!(result, WalkOutcome::EscapeDenied);
+}

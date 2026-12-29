@@ -28,7 +28,7 @@ pub enum ScoreProvenance {
 /// Validated hysteresis, cap, and recommendation token budget parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PolicyParams {
-    /// Required exit threshold (default 5500 for deadband).
+    /// Required exit threshold (default 5000 for deadband).
     pub req_exit_bps: u16,
     /// Required entry threshold (default 6500).
     pub req_enter_bps: u16,

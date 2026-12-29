@@ -1,3 +1,5 @@
+mod terminal_guards;
+
 use super::{compact, require_applied};
 use skill_issue_domain::DomainError;
 use skill_issue_domain::governor::{
@@ -266,7 +268,8 @@ fn previous_generation_pending_witness_is_rejected_with_current_slot() -> Result
 fn matched_pending_native_requires_witness_and_delivers_when_valid() -> Result<(), DomainError> {
     // Arrange
     let (mut reg, target, key) = setup_registry()?;
-    reg.request_load(&target, &key, native_slot(9, 5_000), 1_500);
+    let requested = reg.request_load(&target, &key, native_slot(9, 5_000), 1_500);
+    require_applied(requested, "fixture pending request")?;
     let witness = pending_witness(&target, &key, 2_000)?;
     let report = full_report(&target, &key, 9, Some(&witness), 2_000);
 
