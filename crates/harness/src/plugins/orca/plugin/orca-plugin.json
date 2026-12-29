@@ -1,0 +1,37 @@
+{
+  "manifestVersion": 2,
+  "id": "skill-issue",
+  "name": "skill-issue",
+  "version": "0.1.0",
+  "description": "Shows active session skills, routing reasons, scores, token savings, and hook health for the focused project.",
+  "engines": { "orca": ">=1.4.248" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "notifications:show" },
+    { "kind": "settings:own" }
+  ],
+  "contributes": {
+    "panels": [
+      { "id": "skill-issue", "title": "skill-issue", "entry": "src/panel.tsx", "ui": "components" }
+    ],
+    "commands": [
+      { "id": "skill-issue.doctor", "title": "skill-issue: run doctor for this worktree", "when": "workspace" },
+      { "id": "skill-issue.setup", "title": "skill-issue: set up hooks for this worktree", "when": "workspace" },
+      { "id": "skill-issue.status", "title": "skill-issue: show local worktree status", "when": "workspace" }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ],
+    "hooks": [{ "event": "agent.launch.before" }],
+    "statusBarItems": [
+      { "id": "status", "text": "skill-issue", "command": "skill-issue.status" }
+    ]
+  }
+}

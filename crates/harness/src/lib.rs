@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod plugins;
 pub mod protocol;
 
+pub use plugins::{ORCA_PLUGIN_FILES, VSCODE_EXTENSION_FILES};
 pub use protocol::{
     ALL_HARNESSES, HarnessAdapter, HarnessId, PayloadError, Response, SessionHint, SkillEvent,
     SkillOutcome,

@@ -1,0 +1,179 @@
+export type Session = {
+  key: string
+  pk: string
+  harness: string
+  host: string
+  child: string | null
+  worktree: string
+  generation: number
+  standing: string
+  lastEvent: number | null
+  saved: number | null
+}
+
+export type Skill = {
+  root: string
+  id: string
+  standing: string
+  reason: string | null
+  probability: number | null
+  coherence: number | null
+  tier: string | null
+  pinned: boolean
+  muted: boolean
+}
+
+export type Dashboard = {
+  workspaceId: string
+  name: string
+  sessions: Session[]
+  worktrees: string[]
+  health: string
+  metrics: string
+}
+
+type Selection = { workspaceId: string; key: string }
+export type Control = Selection & {
+  generation: number
+  root: string
+  skill: string
+  action: 'preview' | 'pin' | 'mute'
+  enabled: boolean
+}
+
+type Settings = { binary: string; setup: 'suggest' | 'off' }
+
+export function record(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('Expected a skill-issue JSON object.')
+  }
+  return Object.fromEntries(Object.entries(value))
+}
+
+export function envelope(value: unknown): Record<string, unknown> {
+  const data = record(value)
+  if (data.schema_version !== '1') throw new Error('Unsupported skill-issue JSON schema version.')
+  return data
+}
+
+export function settings(value: unknown): Settings {
+  const data = record(value)
+  const binary = nonempty(data.binary)?.trim() || 'skill-issue'
+  return { binary, setup: data.setup === 'off' ? 'off' : 'suggest' }
+}
+
+function nonempty(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null
+}
+
+function integer(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : null
+}
+
+export function segment(value: string): string {
+  if (!value || /[^A-Za-z0-9_~.-]/.test(value) || value === '.' || value === '..') {
+    throw new Error('Invalid skill-issue API identifier.')
+  }
+  return value
+}
+
+export function origin(value: unknown): string {
+  const match = typeof value === 'string' && /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(value)
+  if (!match || Number(match[1]) > 65535) throw new Error('Expected a local skill-issue UI address.')
+  return match[0]
+}
+
+function childId(value: unknown): string | null {
+  if (value === undefined || value === null) return null
+  const child = nonempty(value)
+  if (child === null) throw new Error('Invalid child session ID.')
+  return child
+}
+
+export function parseSession(value: unknown): Session {
+  const data = record(value)
+  const harness = nonempty(data.harness_id)
+  const host = nonempty(data.host_session_id)
+  const pk = nonempty(data.session_pk)
+  const worktree = nonempty(data.worktree_path)
+  const generation = integer(data.context_generation)
+  if (harness === null || host === null || pk === null || worktree === null || generation === null || generation < 0) {
+    throw new Error('Incomplete skill-issue session identity or generation.')
+  }
+  const child = childId(data.child_id_opt)
+  return {
+    key: JSON.stringify([harness, host, child]), pk: segment(pk), harness, host, child, worktree, generation,
+    standing: nonempty(data.active_phase) ?? 'unknown', lastEvent: integer(data.last_event_at_ms),
+    saved: integer(data.tokens_saved_est)
+  }
+}
+
+function arrayField(data: Record<string, unknown>, key: string): unknown[] {
+  const values = data[key]
+  if (!Array.isArray(values)) throw new Error(`Missing skill-issue JSON list: ${key}.`)
+  return values.map((entry: unknown) => entry)
+}
+
+export function parseSessions(data: Record<string, unknown>): Session[] {
+  return arrayField(data, 'sessions').map(parseSession)
+}
+
+export function selectedSession(sessions: Session[], key: string): Session | null {
+  const matches = sessions.filter(session => session.key === key)
+  return matches.length === 1 ? matches[0] : null
+}
+
+function parseSkill(value: unknown): Skill {
+  const data = record(value)
+  const root = nonempty(data.scope_root_id)
+  const id = nonempty(data.skill_id)
+  if (root === null || id === null) throw new Error('Incomplete skill-issue skill identity.')
+  return {
+    root: segment(root), id: segment(id), standing: nonempty(data.delivery_state) ?? 'unknown',
+    reason: nonempty(data.last_reason), probability: integer(data.last_probability_bps),
+    coherence: integer(data.ema_probability_bps), tier: nonempty(data.last_tier),
+    pinned: data.pinned === true, muted: data.muted === true
+  }
+}
+
+export function parseSkills(data: Record<string, unknown>): Skill[] {
+  return arrayField(data, 'skills').map(parseSkill)
+}
+
+export function skillPath(session: Session, skill: Skill): string {
+  return `/api/v1/sessions/${session.pk}/skills/${skill.root}/${skill.id}`
+}
+
+function label(value: unknown): string {
+  return nonempty(value) ?? integer(value)?.toString() ?? 'unknown'
+}
+
+export function healthSummary(data: Record<string, unknown>): string {
+  return `~/.agents: ${label(data.indexed_skills)} indexed, ${label(data.issue_count)} issues. ` +
+    `Scorer: ${label(data.circuit_breaker)} circuit; pin: ${label(data.model_pin)}.`
+}
+
+export function tokenSummary(data: Record<string, unknown>): string {
+  return `Estimated tokens: ${label(data.net_tokens_saved_est)} saved, ${label(data.static_baseline_est)} baseline, ` +
+    `${label(data.runtime_recommendations_est)} recommendations, ${label(data.loaded_skills_est)} loads, ` +
+    `${label(data.scorer_tokens_est)} scorer.`
+}
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'skill-issue.dashboard': { output: Dashboard | null }
+    'skill-issue.session': { input: Selection; output: Skill[] }
+    'skill-issue.control': { input: Control; output: string }
+    'skill-issue.doctor': { output: string }
+    'skill-issue.setup': { input: { harness: string }; output: string }
+    'skill-issue.settings': { output: Settings }
+    'skill-issue.configure': { input: Settings; output: Settings }
+  }
+  interface PluginPanelEvents {
+    'skill-issue.changed': { focusChanged: boolean }
+  }
+}
