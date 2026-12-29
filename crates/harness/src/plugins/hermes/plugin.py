@@ -51,8 +51,8 @@ def workspace_path(hint):
 def identity(session_id, task_id, kwargs):
     return {
         "cwd": workspace_path(kwargs.get("cwd")),
-        "session_id": session_id or None,
-        "child_id": task_id if task_id and task_id != session_id else None,
+        "session_id": session_id or task_id or None,
+        "child_id": kwargs.get("child_id"),
         "is_subagent": bool(kwargs.get("is_subagent")),
         "model": kwargs.get("model") if isinstance(kwargs.get("model"), str) else None,
     }

@@ -137,10 +137,7 @@ impl Payload {
         ) {
             return Ok(SkillEvent::ignored("unsupported_tool"));
         }
-        if ["IsArtifact", "isArtifact", "is_artifact"]
-            .iter()
-            .any(|key| tool.args.get(key) == Some(&Value::Bool(true)))
-        {
+        if is_artifact(&tool.args) {
             return Ok(SkillEvent::ignored("artifact"));
         }
         let mut data = fields(&tool.name, &tool.args, [&self.tool_result, &Value::Null]);
@@ -150,6 +147,15 @@ impl Payload {
         data.ranged = merge_flag(data.ranged, self.ranged_or_partial);
         data.into_event(hint, tool.name)
     }
+}
+
+fn is_artifact(args: &Value) -> bool {
+    ["IsArtifact", "isArtifact", "is_artifact"]
+        .into_iter()
+        .any(|key| args.get(key) == Some(&Value::Bool(true)))
+        || ["ArtifactMetadata", "artifactMetadata", "artifact_metadata"]
+            .into_iter()
+            .any(|key| args.get(key).is_some_and(|value| !value.is_null()))
 }
 
 fn ack(event: Option<&SkillEvent>) -> Response {

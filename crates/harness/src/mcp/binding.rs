@@ -90,8 +90,6 @@ pub(super) fn recheck(
 }
 
 fn same_identity(prior: &HookBinding, binding: &HookBinding) -> bool {
-    prior.session.key == binding.session.key
-        && prior.session.scope == binding.session.scope
-        && prior.host_session_id == binding.host_session_id
-        && prior.child_id == binding.child_id
+    // The verified key encodes the host and child IDs by construction.
+    prior.session.key == binding.session.key && prior.session.scope == binding.session.scope
 }

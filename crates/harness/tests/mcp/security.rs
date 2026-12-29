@@ -196,6 +196,123 @@ fn error_envelopes_hide_scorer_diagnostics_and_preserve_public_reason() {
 }
 
 #[test]
+fn public_error_categories_preserve_retryability_without_private_details() {
+    // Arrange
+    let message = String::from("private detail");
+    let cases = [
+        (
+            ApplicationError::StoreUnavailable(message.clone()),
+            "STORE_BUSY",
+            true,
+        ),
+        (
+            ApplicationError::StoreCorrupt(message.clone()),
+            "STORE_CORRUPT",
+            false,
+        ),
+        (
+            ApplicationError::ResourceNotFound(message.clone()),
+            "RESOURCE_NOT_FOUND",
+            false,
+        ),
+        (
+            ApplicationError::PreImageMismatch(message.clone()),
+            "PRE_IMAGE_MISMATCH",
+            false,
+        ),
+        (
+            ApplicationError::PostImageMismatch(message.clone()),
+            "POST_IMAGE_MISMATCH",
+            false,
+        ),
+        (
+            ApplicationError::GuardedWriteRequired(message.clone()),
+            "GUARDED_WRITE_REQUIRED",
+            false,
+        ),
+        (
+            ApplicationError::UpdateFailed(message.clone()),
+            "INTERNAL_ERROR",
+            false,
+        ),
+        (
+            ApplicationError::ScorerConfigInvalid(message.clone()),
+            "SCORER_CONFIG_INVALID",
+            false,
+        ),
+        (
+            ApplicationError::ScorerModelPinMissing(message.clone()),
+            "SCORER_MODEL_PIN_MISSING",
+            false,
+        ),
+        (
+            ApplicationError::ScorerTransportPolicyDenied(message.clone()),
+            "SCORER_TRANSPORT_POLICY_DENIED",
+            false,
+        ),
+        (
+            ApplicationError::Domain(skill_issue_domain::DomainError::EmptyField(
+                "private detail",
+            )),
+            "INVALID_ARGS",
+            false,
+        ),
+    ];
+
+    // Act
+    let values = cases.each_ref().map(|(error, _, _)| error_envelope(error));
+
+    // Assert
+    let expected = cases.map(|(_, code, retry)| (json!(code), json!(retry)));
+    assert_eq!(
+        values.each_ref().map(|value| (
+            value["error"]["code"].clone(),
+            value["error"]["retryable"].clone()
+        )),
+        expected
+    );
+    assert!(
+        values
+            .iter()
+            .all(|value| !value.to_string().contains(&message))
+    );
+}
+
+#[test]
+fn public_containment_codes_are_allowlisted() {
+    // Arrange
+    let codes = [
+        "SYMLINK_ESCAPE",
+        "SYMLINK_LOOP",
+        "DEPTH_EXCEEDED",
+        "PERMISSION_DENIED",
+        "INVALID_FILE_TYPE",
+        "PRIVATE_CODE",
+    ];
+
+    // Act
+    let replies = codes.map(|code| {
+        error_envelope(&ApplicationError::ContainmentDenied {
+            code,
+            detail: "private detail".into(),
+        })
+    });
+
+    // Assert
+    assert_eq!(
+        replies.map(|reply| reply["error"]["code"].clone()),
+        [
+            json!("SYMLINK_ESCAPE"),
+            json!("SYMLINK_LOOP"),
+            json!("DEPTH_EXCEEDED"),
+            json!("PERMISSION_DENIED"),
+            json!("INVALID_FILE_TYPE"),
+            json!("INTERNAL_ERROR"),
+        ]
+    );
+}
+
+#[test]
 fn startup_validates_scorer_before_accepting_mcp_requests() -> Result<(), Error> {
     // Arrange
     let fixture = Fixture::new()?.with_bad_scorer();

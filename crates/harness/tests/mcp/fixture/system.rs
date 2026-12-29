@@ -4,18 +4,19 @@ use skill_issue_application::{
     ApplicationError,
     ports::{
         CacheLookupError, ChoiceGroupRequest, ClockPort, ConfigPort, DoctorProbeRequest,
-        EndpointPrivacyPolicy, GlobalConfig, NoulChunkRequest, ScorerCachePort, ScorerWireOutcome,
-        SystemOneEndpointConfig, SystemOneScorerPort,
+        EndpointPrivacyPolicy, GlobalConfig, NoulChunkRequest, ScorerCachePort, ScorerChunkResult,
+        ScorerWireOutcome, SystemOneEndpointConfig, SystemOneScorerPort,
     },
 };
 use skill_issue_domain::governor::{
-    AbstractCacheKey, CacheBatch, InvocationConfig, InvocationProfile, PostLimit,
-    ProjectInvocationOverride,
+    AbstractCacheKey, CacheBatch, CachedObservation, InvocationConfig, InvocationProfile,
+    PostLimit, ProjectInvocationOverride,
 };
 
 pub struct Runtime {
     scorer_enabled: bool,
     url: &'static str,
+    outcome: ScorerWireOutcome,
 }
 
 impl Runtime {
@@ -23,6 +24,7 @@ impl Runtime {
         Self {
             scorer_enabled: false,
             url: "https://scorer.invalid",
+            outcome: ScorerWireOutcome::Timeout,
         }
     }
 
@@ -30,6 +32,22 @@ impl Runtime {
         Self {
             scorer_enabled: true,
             url: "",
+            outcome: ScorerWireOutcome::Timeout,
+        }
+    }
+
+    pub fn scored(score: u16) -> Self {
+        Self {
+            scorer_enabled: true,
+            url: "https://scorer.invalid",
+            outcome: ScorerWireOutcome::Scores(ScorerChunkResult {
+                observations: vec![CachedObservation {
+                    handle: 0,
+                    score_bps: score,
+                    group_id: 0,
+                    none_bps: None,
+                }],
+            }),
         }
     }
 }
@@ -101,7 +119,7 @@ impl ScorerCachePort for Runtime {
 
 impl SystemOneScorerPort for Runtime {
     fn score_noul_chunk(&self, _req: &NoulChunkRequest) -> ScorerWireOutcome {
-        ScorerWireOutcome::Timeout
+        self.outcome.clone()
     }
     fn score_choice_group(&self, _req: &ChoiceGroupRequest) -> ScorerWireOutcome {
         ScorerWireOutcome::Timeout

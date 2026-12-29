@@ -6,6 +6,7 @@ use skill_issue_application::{
 };
 
 use super::{RESOURCE_CAP, Scope, Target, Window, target};
+use crate::mcp::tools::{invalid, nonblank};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,10 +30,7 @@ pub(in crate::mcp::tools) fn resource(
     args: ResourceArgs,
 ) -> Result<Value, ApplicationError> {
     args.window.validate(RESOURCE_CAP)?;
-    let path = args.path.unwrap_or_default();
-    if !path.is_empty() {
-        validate_path(&path)?;
-    }
+    let path = resource_path(args.path, args.section.as_deref())?;
     let target = target(scope, &args.skill_id)?;
     let result = read(scope, &target, path, args.section, args.window)?;
     Ok(json!({
@@ -42,6 +40,20 @@ pub(in crate::mcp::tools) fn resource(
         "offset_bytes":result.offset_bytes,"returned_bytes":result.content.len(),"next_offset":result.next_offset,
         "truncated":result.truncated
     }))
+}
+
+fn resource_path(path: Option<String>, section: Option<&str>) -> Result<String, ApplicationError> {
+    match path {
+        Some(path) => {
+            nonblank(&path)?;
+            validate_path(&path)?;
+            Ok(path)
+        }
+        None => {
+            nonblank(section.ok_or_else(invalid)?)?;
+            Ok(String::new())
+        }
+    }
 }
 
 fn validate_path(path: &str) -> Result<(), ApplicationError> {
@@ -146,8 +158,10 @@ fn concatenate(scope: &Scope<'_>, target: &Target) -> Result<(String, bool), App
             ..Window::default()
         };
         let output = read(scope, target, path.clone(), None, window)?;
-        combined.push_str(sep);
-        combined.push_str(&output.content);
+        if !output.content.is_empty() {
+            combined.push_str(sep);
+            combined.push_str(&output.content);
+        }
         if output.truncated {
             return Ok((combined, true));
         }

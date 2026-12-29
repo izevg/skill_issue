@@ -14,7 +14,6 @@ pub(super) struct Payload {
     #[serde(default)]
     workspace_roots: Vec<String>,
     model: Option<String>,
-    to_model: Option<String>,
     transcript_path: Option<String>,
     agent_id: Option<String>,
     child_id: Option<String>,
@@ -46,6 +45,7 @@ pub(super) struct Payload {
     stop_hook_active: bool,
     #[serde(default)]
     loop_count: u32,
+    status: Option<String>,
 }
 
 pub(super) fn parse(id: HarnessId, stdin: &str) -> Result<SkillEvent, PayloadError> {
@@ -75,7 +75,7 @@ fn command_event(
             reason: payload.trigger.unwrap_or_else(|| "compact".into()),
         }),
         "PostToolUse" => payload.tool(hint),
-        name if can_stop(id, name) => Ok(payload.stop(hint)),
+        name if can_stop(id, name) => Ok(payload.stop(hint, true)),
         _ => Ok(SkillEvent::ignored("unsupported_hook_event")),
     }
 }
@@ -130,7 +130,7 @@ impl Payload {
             child_id_opt: child,
             cwd: self.cwd.clone(),
             roots: self.workspace_roots.clone(),
-            model: nonblank(self.model.clone()).or_else(|| self.to_model.clone()),
+            model: self.model.clone(),
             transcript: nonblank(self.agent_transcript_path.clone())
                 .or_else(|| self.transcript_path.clone()),
         }
@@ -146,11 +146,11 @@ impl Payload {
         })
     }
 
-    fn stop(&self, hint: SessionHint) -> SkillEvent {
+    fn stop(&self, hint: SessionHint, eligible: bool) -> SkillEvent {
         SkillEvent::Stop {
             hint,
             already_continuing: self.stop_hook_active || self.loop_count > 0,
-            eligible: true,
+            eligible,
         }
     }
 
@@ -161,7 +161,10 @@ impl Payload {
             "sessionStart" => Ok(start(HarnessId::Cursor, hint, self.source)),
             "postToolUse" => self.tool(hint),
             "afterFileEdit" | "afterShellExecution" => self.observation(hint, name),
-            "stop" => Ok(self.stop(hint)),
+            "stop" => Ok(self.stop(
+                hint,
+                !matches!(self.status.as_deref(), Some("aborted" | "error")),
+            )),
             _ => Ok(SkillEvent::ignored("unsupported_hook_event")),
         }
     }
@@ -208,11 +211,18 @@ fn supported(id: HarnessId, name: &str) -> bool {
         HarnessId::Qoder => matches!(name, "Read" | "Write" | "Edit" | "Bash" | "Shell"),
         HarnessId::ZCode => matches!(
             name,
-            "Read" | "Write" | "Edit" | "Bash" | "Shell" | "apply_patch"
+            "Read" | "Write" | "Edit" | "Bash" | "Shell" | "apply_patch" | "ApplyPatch"
         ),
         HarnessId::Kimi => matches!(
             name,
-            "ReadFile" | "Read" | "Shell" | "StrReplaceFile" | "WriteFile" | "Edit"
+            "ReadFile"
+                | "Read"
+                | "Shell"
+                | "Bash"
+                | "StrReplaceFile"
+                | "WriteFile"
+                | "Write"
+                | "Edit"
         ),
         _ => false,
     }

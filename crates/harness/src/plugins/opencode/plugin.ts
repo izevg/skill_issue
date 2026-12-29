@@ -21,8 +21,8 @@ function warn(message: string) {
   console.warn("skill-issue opencode:", message);
 }
 
-function textOf(fields: Fields, key: string): string | undefined {
-  const text = fields[key];
+function textOf(fields: object, key: string): string | undefined {
+  const text: unknown = key in fields ? Reflect.get(fields, key) : undefined;
   return typeof text === "string" ? text : undefined;
 }
 

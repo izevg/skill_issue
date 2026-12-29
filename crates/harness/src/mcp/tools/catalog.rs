@@ -94,10 +94,13 @@ fn hit_json(
     value["scope_root_id"] = json!(hit.scope_root_id);
     value["tier"] = json!(tier(hit.tier));
     value["content_fingerprint"] = json!(hit.content_fingerprint);
+    let hit_key = (&hit.scope_root_id, &hit.skill_id, &hit.content_fingerprint);
     if let Some(record) = records.iter().find(|record| {
-        record.key.scope_root_id == hit.scope_root_id
-            && record.key.skill_id == hit.skill_id
-            && record.key.version_hash == hit.content_fingerprint
+        (
+            &record.key.scope_root_id,
+            &record.key.skill_id,
+            &record.key.version_hash,
+        ) == hit_key
     }) {
         value["version"] = json!(record.version);
         value["keywords"] = json!(record.keywords);

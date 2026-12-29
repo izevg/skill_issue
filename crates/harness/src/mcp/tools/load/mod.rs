@@ -131,6 +131,9 @@ pub(super) fn load(scope: &Scope<'_>, input: LoadArgs) -> Result<Value, Applicat
         input_key(&input, scope.server.options.compat_tool_aliases)?,
     )?;
     let request = stage_request(scope, &target, &input.window);
+    if request.session.is_none() {
+        verify_read_only_scope(scope)?;
+    }
     let output = stage_skill_load(&scope.server.deps.load, &request)?;
     render_load(
         scope,
@@ -139,6 +142,20 @@ pub(super) fn load(scope: &Scope<'_>, input: LoadArgs) -> Result<Value, Applicat
         &input.window,
         request.invocation_id,
     )
+}
+
+fn verify_read_only_scope(scope: &Scope<'_>) -> Result<(), ApplicationError> {
+    let Some(session) = scope.session else {
+        return Ok(());
+    };
+    let deps = &scope.server.deps.load;
+    deps.store
+        .load_session_snapshot(session, deps.clock.now_ms())?
+        .filter(|snapshot| snapshot.session == *session)
+        .map(|_| ())
+        .ok_or_else(|| {
+            ApplicationError::SessionBindingConflict("session scope or generation changed".into())
+        })
 }
 
 fn stage_request(scope: &Scope<'_>, target: &Target, window: &Window) -> LoadSkillRequest {

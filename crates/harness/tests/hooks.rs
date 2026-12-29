@@ -2,8 +2,12 @@
 mod commands;
 #[path = "hooks/identity.rs"]
 mod identity;
+#[path = "hooks/native.rs"]
+mod native;
 #[path = "hooks/path_fixture.rs"]
 mod path_fixture;
+#[path = "hooks/wire/mod.rs"]
+mod wire;
 
 use skill_issue_harness::{HarnessId, Response, SkillEvent, SkillOutcome, adapter_for};
 

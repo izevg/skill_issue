@@ -6,6 +6,8 @@ mod fixture;
 mod framing;
 #[path = "mcp/pull.rs"]
 mod pull;
+#[path = "mcp/review/mod.rs"]
+mod review;
 #[path = "mcp/security.rs"]
 mod security;
 

@@ -83,8 +83,8 @@ fn load(schema: &mut Value, aliases: bool) {
 }
 
 fn resource(schema: &mut Value) {
-    schema["properties"] =
-        json!({"skill_id":key(), "path":{"type":"string"}, "section":{"type":"string"}});
+    schema["properties"] = json!({"skill_id":key(), "path":key(), "section":key()});
     schema["required"] = json!(["skill_id"]);
+    schema["anyOf"] = json!([{"required":["path"]}, {"required":["section"]}]);
     add_window(schema, super::load::RESOURCE_CAP);
 }

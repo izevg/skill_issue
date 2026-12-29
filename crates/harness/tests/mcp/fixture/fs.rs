@@ -15,17 +15,20 @@ use skill_issue_domain::safety::{
 use super::{A, B, BODY, CATALOG, SKILL, unused_port};
 
 pub const SKILL_PATH: &str = "skills/sql-opt/SKILL.md";
-pub const FILE_SHA: &str = "92696dc9e811e68faf040bec181d554d2f7f426b487ce1d878c20bec9b5678a9";
+pub const FILE_SHA: &str = "aa40e068dba7aa3a0a6e5cd99042bc6fff60159628847ccbead733a5f5dd5d28";
 const A_SHA: &str = "871eeeddc06d9172a49396698617763f11dfa52035af54e50d66c98d0bdbdf7d";
 const B_SHA: &str = "26e40175a51da3399b8b9aa465970007e6b4ed41a2ec4ea2e99ffa7269239063";
-const CATALOG_INPUT: &[u8] = b"\x00\x00\x00\x00\x00\x00\x00\x10skill-content-v1\x00\x00\x00\x00\x00\x00\x00\x24---\nname: sql-opt\n---\nOptimize SQL.\n\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x0freferences/a.md\x87\x1e\xee\xdd\xc0\x6d\x91\x72\xa4\x93\x96\x69\x86\x17\x76\x3f\x11\xdf\xa5\x20\x35\xaf\x54\xe5\x0d\x66\xc9\x8d\x0b\xdb\xdf\x7d\x00\x00\x00\x00\x00\x00\x00\x0freferences/b.md\x26\xe4\x01\x75\xa5\x1d\xa3\x39\x9b\x8b\x9a\xa4\x65\x97\x00\x07\xe6\xb4\xed\x41\xa2\xec\x4e\xa2\xe9\x9f\xfa\x72\x69\x23\x90\x63";
+const CATALOG_INPUT: &[u8] = b"\x00\x00\x00\x00\x00\x00\x00\x10skill-content-v1\x00\x00\x00\x00\x00\x00\x00&---\x0aname: sql-opt\x0a---\x0aOptimize SQL.\xc3\xa9\x0a\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x0freferences/a.md\x87\x1e\xee\xdd\xc0m\x91r\xa4\x93\x96i\x86\x17v?\x11\xdf\xa5 5\xafT\xe5\x0df\xc9\x8d\x0b\xdb\xdf}\x00\x00\x00\x00\x00\x00\x00\x0freferences/b.md&\xe4\x01u\xa5\x1d\xa39\x9b\x8b\x9a\xa4e\x97\x00\x07\xe6\xb4\xedA\xa2\xecN\xa2\xe9\x9f\xfari#\x90c";
 const ROOT: ObjId = ObjId { dev: 1, ino: 1 };
 const SKILLS_DIR: ObjId = ObjId { dev: 1, ino: 2 };
 const SKILL_DIR: ObjId = ObjId { dev: 1, ino: 3 };
 const REFERENCES: ObjId = ObjId { dev: 1, ino: 4 };
 
 pub struct Files {
+    pub skill_body: String,
+    pub reference_a: String,
     pub reference_b: String,
+    pub workspace_target: Result<Option<String>, ApplicationError>,
 }
 
 impl LibraryFsPort for Files {
@@ -40,7 +43,7 @@ impl LibraryFsPort for Files {
     ) -> Result<ReadFileResult, ApplicationError> {
         [("global", SKILL_PATH)]
             .contains(&(root.scope_root_id.as_str(), path))
-            .then(skill_file)
+            .then(|| self.skill_file())
             .ok_or_else(|| ApplicationError::SkillNotFound(path.into()))
     }
 
@@ -50,7 +53,10 @@ impl LibraryFsPort for Files {
     ) -> Result<ReadFileResult, ApplicationError> {
         let key = (req.skill_dir_id, req.resource_rel_path.as_str());
         [
-            ((SKILL_DIR, "references/a.md"), ("a.md", A, 11)),
+            (
+                (SKILL_DIR, "references/a.md"),
+                ("a.md", self.reference_a.as_str(), 11),
+            ),
             (
                 (SKILL_DIR, "references/b.md"),
                 ("b.md", self.reference_b.as_str(), 12),
@@ -103,7 +109,7 @@ impl LibraryFsPort for Files {
         _root: &str,
         _operand: &str,
     ) -> Result<Option<String>, ApplicationError> {
-        Err(unused_port())
+        self.workspace_target.clone()
     }
     fn stat_skill_artifact(
         &self,
@@ -154,25 +160,56 @@ fn file(parent_id: ObjId, root_id: ObjId, id: ObjId, path: &[&str]) -> WalkStepO
     }
 }
 
-fn skill_file() -> ReadFileResult {
-    let id = ObjId { dev: 1, ino: 5 };
-    ReadFileResult {
-        root_obj_id: ROOT,
-        root_name: "library".into(),
-        file_obj_id: id,
-        content: BODY.into(),
-        sha256: FILE_SHA.into(),
-        total_bytes: BODY.len() as u64,
-        observations: vec![
-            directory(ROOT, "skills", SKILLS_DIR),
-            directory(SKILLS_DIR, SKILL, SKILL_DIR),
-            file(
-                SKILL_DIR,
-                ROOT,
-                id,
-                &["library", "skills", SKILL, "SKILL.md"],
-            ),
-        ],
+impl Files {
+    pub fn content_identity(&self, extra_references: &[&str]) -> (String, String) {
+        let bytes = self.skill_body.as_bytes();
+        let manifest_start = 32 + BODY.len() + 8;
+        let extra: Vec<_> = extra_references
+            .iter()
+            .flat_map(|path| {
+                [
+                    (path.len() as u64).to_be_bytes().to_vec(),
+                    path.as_bytes().to_vec(),
+                    vec![0; 32],
+                ]
+            })
+            .flatten()
+            .collect();
+        let manifest = [
+            &CATALOG_INPUT[..24],
+            &(bytes.len() as u64).to_be_bytes(),
+            bytes,
+            &((2 + extra_references.len()) as u64).to_be_bytes(),
+            &CATALOG_INPUT[manifest_start..],
+            &extra,
+        ]
+        .concat();
+        (
+            format!("sha256:{}", self.sha256_hex(bytes)),
+            format!("sha256:{}", self.sha256_hex(&manifest)),
+        )
+    }
+
+    fn skill_file(&self) -> ReadFileResult {
+        let id = ObjId { dev: 1, ino: 5 };
+        ReadFileResult {
+            root_obj_id: ROOT,
+            root_name: "library".into(),
+            file_obj_id: id,
+            content: self.skill_body.clone(),
+            sha256: self.sha256_hex(self.skill_body.as_bytes()),
+            total_bytes: self.skill_body.len() as u64,
+            observations: vec![
+                directory(ROOT, "skills", SKILLS_DIR),
+                directory(SKILLS_DIR, SKILL, SKILL_DIR),
+                file(
+                    SKILL_DIR,
+                    ROOT,
+                    id,
+                    &["library", "skills", SKILL, "SKILL.md"],
+                ),
+            ],
+        }
     }
 }
 

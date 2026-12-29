@@ -5,8 +5,8 @@ import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-age
 type Fields = Record<string, unknown>;
 type Advisory = { model_text?: string; user_text?: string };
 
-function textField(value: Fields, key: string): string | undefined {
-  const field = value[key];
+function textField(value: object, key: string): string | undefined {
+  const field: unknown = key in value ? Reflect.get(value, key) : undefined;
   return typeof field === "string" ? field : undefined;
 }
 
@@ -59,7 +59,10 @@ function observation(name: string, input: Fields, cwd: string): Fields | undefin
 }
 
 export default function skillIssue(pi: ExtensionAPI) {
-  pi.on("session_start", async (_event, ctx) => { callHook(ctx, { event: "start" }); });
+  pi.on("session_start", async (event, ctx) => {
+    if (event.reason === "reload") return;
+    callHook(ctx, { event: "start", source: event.reason });
+  });
   pi.on("session_compact", async (_event, ctx) => { callHook(ctx, { event: "compact" }); });
   pi.on("agent_end", async (_event, ctx) => { callHook(ctx, { event: "stop" }); });
   pi.on("tool_result", async (event, ctx) => {

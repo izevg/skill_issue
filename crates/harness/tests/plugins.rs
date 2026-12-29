@@ -4,6 +4,9 @@ use skill_issue_harness::{HarnessId, PayloadError, SkillEvent, SkillOutcome, ada
 mod path_fixture;
 use path_fixture::{native_frame, native_path};
 
+#[path = "templates/contract.rs"]
+mod contract;
+
 const PLUGINS: [HarnessId; 4] = [
     HarnessId::Opencode,
     HarnessId::Hermes,
@@ -172,4 +175,74 @@ fn compact_reason(event: &SkillEvent) -> Option<&str> {
         return None;
     };
     Some(reason)
+}
+
+#[test]
+fn plugin_requires_context_for_start_and_an_operand_for_tool_events() {
+    // Arrange
+    let adapter = adapter_for(HarnessId::Opencode);
+    let frames = [
+        r#"{"v":1,"event":"start","session_id":"s"}"#,
+        r#"{"v":1,"event":"start","cwd":"/proj"}"#,
+        r#"{"v":1,"event":"shell","files":["/proj/irrelevant"]}"#,
+        r#"{"v":1,"event":"edit","command":"irrelevant"}"#,
+    ];
+
+    // Act
+    let events = frames.map(|frame| adapter.parse_event(&native_frame(frame)));
+
+    // Assert
+    let reasons = [
+        "missing_start_context",
+        "missing_start_context",
+        "missing_tool_input",
+        "missing_tool_input",
+    ];
+    assert_eq!(
+        events,
+        reasons.map(|drop_reason| Ok(SkillEvent::Ignore { drop_reason }))
+    );
+}
+
+#[test]
+fn plugin_fail_open_has_diagnostic_but_no_advisory_fields() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Arrange
+    let adapter = adapter_for(HarnessId::Opencode);
+    let event = adapter
+        .parse_event(r#"{"v":1,"event":"prompt","session_id":"s","prompt":"find skills"}"#)?;
+
+    // Act
+    let reply = adapter.render(
+        &event,
+        &SkillOutcome::FailOpen {
+            diagnostic: "scoring unavailable".into(),
+        },
+    );
+
+    // Assert
+    assert_eq!(reply.stdout, "{\"v\":1,\"block\":false}\n");
+    assert_eq!(reply.stderr, "skill-issue: scoring unavailable\n");
+    assert_eq!(reply.exit_code, 0);
+    Ok(())
+}
+
+#[test]
+fn an_ignored_plugin_event_never_renders_a_recommendation() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Arrange
+    let adapter = adapter_for(HarnessId::Pi);
+    let ignored = adapter.parse_event(r#"{"v":1,"event":"unknown"}"#)?;
+    let outcome = SkillOutcome::Recommend {
+        model_text: "ignored".into(),
+        user_text: Some("ignored".into()),
+    };
+
+    // Act
+    let reply = adapter.render(&ignored, &outcome);
+
+    // Assert
+    assert_eq!(reply.stdout, "{\"v\":1,\"block\":false}\n");
+    assert_eq!(reply.stderr, "");
+    Ok(())
 }

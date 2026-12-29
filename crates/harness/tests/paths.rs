@@ -6,10 +6,8 @@ fn resolves_longest_directory_prefix_and_preserves_final_file_symlink()
     use std::{fs, os::unix::fs::symlink};
 
     // Arrange
-    let scratch =
-        std::env::temp_dir().join(format!("skill-issue-hook-path-{}", std::process::id()));
-    fs::create_dir(&scratch)?;
-    let scratch = dunce::canonicalize(&scratch)?;
+    let guard = Scratch::create()?;
+    let scratch = dunce::canonicalize(&guard.0)?;
     let actual = scratch.join("actual");
     fs::create_dir(&actual)?;
     symlink(&actual, scratch.join("prefix"))?;
@@ -19,12 +17,38 @@ fn resolves_longest_directory_prefix_and_preserves_final_file_symlink()
     // Act
     let dir = canonical_dir("prefix/new/children", Some(cwd));
     let file = canonical_file("prefix/SKILL.md", Some(cwd));
-    fs::remove_dir_all(&scratch)?;
 
     // Assert
     assert_eq!(std::path::PathBuf::from(dir?), actual.join("new/children"));
     assert_eq!(std::path::PathBuf::from(file?), actual.join("SKILL.md"));
     Ok(())
+}
+
+#[cfg(unix)]
+struct Scratch(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Scratch {
+    fn create() -> Result<Self, Box<dyn std::error::Error>> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "skill-issue-hook-path-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("could not clean hook path fixture: {error}");
+        }
+    }
 }
 
 #[test]

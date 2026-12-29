@@ -71,8 +71,8 @@ pub(super) fn decode(line: &[u8]) -> Result<Request, Error> {
 
 fn valid_id(id: Option<&Value>) -> bool {
     match id {
-        None | Some(Value::Null | Value::String(_)) => true,
-        Some(Value::Number(number)) => number.is_i64() || number.is_u64(),
+        None | Some(Value::String(_)) => true,
+        Some(Value::Number(number)) => !number.is_f64(),
         _ => false,
     }
 }

@@ -3,17 +3,17 @@ use std::{cell::RefCell, collections::BTreeMap};
 use skill_issue_application::{
     ApplicationError,
     ports::{
-        BreakerFinalizeRequest, CatalogPublishOutcome, CatalogPublishRequest, ClaimProbeRequest,
-        ClaimedProbe, DebounceMark, FenceResult, IndexedSkillRecord, LexicalCandidateHit,
-        LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit, LoadStageOutcome,
-        LoadTerminalCommit, NativeReadCommit, PermitAdmission, PostDebitRequest,
+        BindingSnapshot, BreakerFinalizeRequest, CatalogPublishOutcome, CatalogPublishRequest,
+        ClaimProbeRequest, ClaimedProbe, DebounceMark, FenceResult, IndexedSkillRecord,
+        LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit,
+        LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission, PostDebitRequest,
         PromptReservationOutcome, ReservePromptRequest, ScopedSkillRoot, ScoredTurnCommit,
         SessionSnapshot, SkippedTurnCommit, StateStorePort, StoreHealth,
     },
 };
 use skill_issue_domain::{
     breaker::BreakerState,
-    governor::TouchSet,
+    governor::{CommittedPermit, TouchSet},
     retrieval::LexicalEvidence,
     session::{SessionRef, SessionRegistry, SkillKey, TransitionOutcome},
 };
@@ -24,6 +24,14 @@ pub struct Store {
     records: BTreeMap<(String, String), IndexedSkillRecord>,
     roots: BTreeMap<String, ScopedSkillRoot>,
     pub session: SessionRef,
+    pub snapshot_generation: u64,
+    pub stage_outcome: LoadStageOutcome,
+    pub bindings: Vec<BindingSnapshot>,
+    pub prompt_failure: Option<ApplicationError>,
+    pub breaker: BreakerState,
+    pub healthy: bool,
+    pub prompts: RefCell<Vec<ReservePromptRequest>>,
+    pub touches: RefCell<Vec<(String, TouchSet)>>,
     pub staged: RefCell<Vec<LoadStageCommit>>,
     pub lifecycle: RefCell<Vec<LifecycleTransition>>,
 }
@@ -34,6 +42,14 @@ impl Store {
             records: BTreeMap::from([((PROJECT.into(), SKILL.into()), record())]),
             roots: BTreeMap::from([(root.scope_root_id.clone(), root)]),
             session: session()?,
+            snapshot_generation: 1,
+            stage_outcome: LoadStageOutcome::Staged,
+            bindings: vec![],
+            prompt_failure: None,
+            breaker: BreakerState::closed(),
+            healthy: true,
+            prompts: RefCell::default(),
+            touches: RefCell::default(),
             staged: RefCell::default(),
             lifecycle: RefCell::default(),
         })
@@ -42,7 +58,7 @@ impl Store {
 
 impl StateStorePort for Store {
     fn load_breaker(&self, _endpoint_key: &str) -> Result<BreakerState, ApplicationError> {
-        Ok(BreakerState::closed())
+        Ok(self.breaker.clone())
     }
 
     fn load_session_snapshot(
@@ -51,7 +67,7 @@ impl StateStorePort for Store {
         _now: u64,
     ) -> Result<Option<SessionSnapshot>, ApplicationError> {
         Ok((key == &self.session).then(|| SessionSnapshot {
-            session: self.session.clone(),
+            session: self.session.with_generation(self.snapshot_generation),
             catalog_revision: 2,
             last_applied_turn_seq: 0,
             focus: None,
@@ -59,7 +75,7 @@ impl StateStorePort for Store {
             weak_touch_mask: 0,
             anchor: None,
             reset_pending: false,
-            bindings: vec![],
+            bindings: self.bindings.clone(),
         }))
     }
 
@@ -68,7 +84,7 @@ impl StateStorePort for Store {
         req: &LoadStageCommit,
     ) -> Result<LoadStageOutcome, ApplicationError> {
         self.staged.borrow_mut().push(req.clone());
-        Ok(LoadStageOutcome::Staged)
+        Ok(self.stage_outcome)
     }
 
     fn apply_lifecycle(
@@ -134,7 +150,7 @@ impl StateStorePort for Store {
 
     fn health_check(&self) -> Result<StoreHealth, ApplicationError> {
         Ok(StoreHealth {
-            wal_and_fts_ok: true,
+            wal_and_fts_ok: self.healthy,
             catalog_revision: 2,
             indexed_skills: self.records.len(),
             issue_count: 0,
@@ -143,9 +159,14 @@ impl StateStorePort for Store {
 
     fn admit_and_consume_post_permit(
         &self,
-        _req: &PostDebitRequest,
+        req: &PostDebitRequest,
     ) -> Result<PermitAdmission, ApplicationError> {
-        Err(unused_port())
+        Ok(PermitAdmission::Admitted(CommittedPermit {
+            id: 1,
+            scope: req.grant.scope.clone(),
+            charged_ms: req.grant.now_ms,
+            consumed: true,
+        }))
     }
     fn claim_breaker_probe(
         &self,
@@ -157,46 +178,57 @@ impl StateStorePort for Store {
         &self,
         _req: &BreakerFinalizeRequest,
     ) -> Result<FenceResult<BreakerState>, ApplicationError> {
-        Err(unused_port())
+        Ok(FenceResult::Accepted(BreakerState::closed()))
     }
     fn load_registry(&self) -> Result<SessionRegistry, ApplicationError> {
         Err(unused_port())
     }
     fn reserve_and_claim_prompt(
         &self,
-        _req: &ReservePromptRequest,
+        req: &ReservePromptRequest,
     ) -> Result<PromptReservationOutcome, ApplicationError> {
-        Err(unused_port())
+        self.prompts.borrow_mut().push(req.clone());
+        self.prompt_failure.clone().map_or_else(
+            || {
+                Ok(PromptReservationOutcome::Reserved {
+                    turn_seq: 1,
+                    catalog_revision: 2,
+                    owner_token: req.owner_token.clone(),
+                })
+            },
+            Err,
+        )
     }
     fn finish_prompt(&self, _req: &SkippedTurnCommit) -> Result<(), ApplicationError> {
-        Err(unused_port())
+        Ok(())
     }
     fn commit_scored_turn(
         &self,
         _req: &ScoredTurnCommit,
     ) -> Result<FenceResult<()>, ApplicationError> {
-        Err(unused_port())
+        Ok(FenceResult::Accepted(()))
     }
     fn commit_skipped_turn(
         &self,
         _req: &SkippedTurnCommit,
     ) -> Result<FenceResult<()>, ApplicationError> {
-        Err(unused_port())
+        Ok(FenceResult::Accepted(()))
     }
     fn record_workspace_touch(
         &self,
         _session: &SessionRef,
-        _id: &str,
-        _touch: TouchSet,
+        id: &str,
+        touch: TouchSet,
         _time: u64,
     ) -> Result<bool, ApplicationError> {
-        Err(unused_port())
+        self.touches.borrow_mut().push((id.into(), touch));
+        Ok(true)
     }
     fn load_debounce_mark(
         &self,
         _session: &SessionRef,
     ) -> Result<Option<DebounceMark>, ApplicationError> {
-        Err(unused_port())
+        Ok(None)
     }
     fn apply_load_terminal_report(
         &self,
@@ -215,6 +247,42 @@ impl StateStorePort for Store {
         _req: &CatalogPublishRequest,
     ) -> Result<CatalogPublishOutcome, ApplicationError> {
         Err(unused_port())
+    }
+}
+
+impl Store {
+    pub fn with_catalog_names(&mut self, catalog: &[(&str, &str)]) {
+        self.records = catalog
+            .iter()
+            .map(|&(id, display)| {
+                let mut record = record();
+                record.key.skill_id = id.into();
+                record.name = display.into();
+                ((PROJECT.into(), id.into()), record)
+            })
+            .collect();
+    }
+
+    pub fn replace_content(&mut self, bytes: u64, digest: &str, fingerprint: &str) {
+        self.records.values_mut().for_each(|record| {
+            record.bytes = bytes;
+            record.digest = digest.into();
+            record.key.version_hash = fingerprint.into();
+        });
+    }
+
+    pub fn add_resources(&mut self, paths: &[&str]) {
+        self.records.values_mut().for_each(|record| {
+            record.resources.extend(paths.iter().map(|path| {
+                skill_issue_application::ports::ResourceEntry {
+                    rel_path: (*path).into(),
+                    kind: "reference".into(),
+                    bytes: 0,
+                    sha256: "0".repeat(64),
+                }
+            }));
+            record.resource_count = record.resources.len();
+        });
     }
 }
 

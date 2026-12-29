@@ -57,13 +57,14 @@ pub(super) fn merge_flag(left: Option<bool>, right: Option<bool>) -> Option<bool
     }
 }
 
-fn paths(input: &Value) -> Vec<String> {
+fn paths(name: &str, input: &Value) -> Vec<String> {
     let single = string(
         input,
         &[
             "file_path",
             "notebook_path",
             "path",
+            "Path",
             "TargetFile",
             "target_file",
             "targetFile",
@@ -71,15 +72,18 @@ fn paths(input: &Value) -> Vec<String> {
             "FilePath",
         ],
     );
-    let patch = string(input, &["patch", "patch_text"]);
-    single
-        .into_iter()
-        .chain(
-            patch
-                .iter()
-                .flat_map(|patch| patch.lines().filter_map(patch_path)),
-        )
-        .collect()
+    let patch_paths = patch_keys(name)
+        .iter()
+        .filter_map(|key| input.get(key)?.as_str())
+        .flat_map(|patch| patch.lines().filter_map(patch_path));
+    single.into_iter().chain(patch_paths).collect()
+}
+
+fn patch_keys(name: &str) -> &'static [&'static str] {
+    match name {
+        "apply_patch" | "ApplyPatch" => &["patch", "patch_text", "command"],
+        _ => &["patch", "patch_text"],
+    }
 }
 
 fn patch_path(line: &str) -> Option<String> {
@@ -127,7 +131,7 @@ pub(super) fn fields(name: &str, input: &Value, results: [&Value; 2]) -> ToolDat
         "Bash" | "Shell" | "shell" | "exec_command" | "run_command" | "afterShellExecution"
     );
     ToolData {
-        paths: paths(input),
+        paths: paths(name, input),
         command: is_shell
             .then(|| {
                 string(
