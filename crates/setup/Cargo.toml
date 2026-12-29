@@ -1,0 +1,23 @@
+[package]
+name = "skill-issue-setup"
+description = "Guarded harness and companion installation for skill-issue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+skill-issue-harness.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+toml_edit = "0.23"
+sha2 = "0.11"
+dunce.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
