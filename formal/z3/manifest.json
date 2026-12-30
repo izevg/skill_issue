@@ -67,9 +67,13 @@
       {"id": "THM-RANK-04: quantization range and clamp", "expected": "unsat"},
       {"id": "THM-RANK-04: quantization monotonicity", "expected": "unsat"},
       {"id": "THM-RANK-04: exact decimal & IEEE-754 fixtures", "expected": "unsat"},
+      {"id": "THM-RANK-05: scoped BM25 TF saturation bounds and monotonicity", "expected": "unsat"},
+      {"id": "THM-RANK-05: winner-derived N_V, df_V, avgdl_V and rational IDF invariance", "expected": "unsat"},
+      {"id": "THM-RANK-05: exact correspondence between rational IDF/TF and Rust BM25 fixtures", "expected": "unsat"},
       {"id": "NEG-RANK-04: half-to-even differs at 0.35005", "expected": "sat"},
       {"id": "NEG-RANK-04: unclamped quantization exceeds 10000", "expected": "sat"},
-      {"id": "NEG-RANK-02: missing scope tiebreak breaks totality", "expected": "sat"}
+      {"id": "NEG-RANK-02: missing scope tiebreak breaks totality", "expected": "sat"},
+      {"id": "NEG-RANK-05: global IDF contamination inverts visible term rarity", "expected": "sat"}
     ],
     "py/state_and_breaker_proofs.py": [
       {"id": "THM-CB-02: closed failure threshold, auth & epoch fence", "expected": "unsat"},

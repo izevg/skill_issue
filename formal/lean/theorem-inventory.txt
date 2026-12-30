@@ -5,6 +5,8 @@ SkillIssueFormal.Activation.THM_ACT_06
 SkillIssueFormal.Activation.THM_RANK_01
 SkillIssueFormal.Activation.THM_RANK_02
 SkillIssueFormal.Activation.THM_RANK_03
+SkillIssueFormal.Activation.THM_RANK_03_MODES
+SkillIssueFormal.Activation.THM_RANK_05_SCOPE_ISOLATION
 SkillIssueFormal.Activation.prereq_visit_order_witness
 SkillIssueFormal.Breaker.THM_CB_01
 SkillIssueFormal.Breaker.THM_CB_02

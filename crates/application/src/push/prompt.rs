@@ -39,7 +39,7 @@ fn select_stage1_records(
     env: &TurnEnv,
     req: &PromptRequest,
 ) -> Result<(Vec<IndexedSkillRecord>, u64), PushOutcome> {
-    let eligible: Vec<IndexedSkillRecord> = deps
+    let eligible: Vec<crate::ports::RetrievalSkill> = deps
         .store
         .list_session_skills_at_revision(&req.session, env.catalog_rev)
         .map_err(|e| match e {
@@ -49,7 +49,10 @@ fn select_stage1_records(
             other => degraded("store_unavailable", other.to_string()),
         })?
         .into_iter()
-        .filter(|rec| req.explicit_reask || !is_delivered_binding(&env.snapshot, rec))
+        .filter(|rec| {
+            crate::scoring::key_builder::is_semantic_eligible(rec)
+                && (req.explicit_reask || !is_delivered_binding(&env.snapshot, rec))
+        })
         .collect();
     let allow_weak = !goal_change(req) && eligible.len() > NOUL_CHUNK_SIZE;
     let weak_used = if allow_weak {
@@ -63,9 +66,13 @@ fn select_stage1_records(
         &req.session.scope.project_root,
         &enriched,
         env.cfg.shortlist_max,
+        env.catalog_rev,
         eligible,
     )
-    .map_err(|err| degraded("store_unavailable", err.to_string()))?;
+    .map_err(|err| match err {
+        crate::ApplicationError::SessionBindingConflict(detail) => degraded("stale_fence", detail),
+        other => degraded("store_unavailable", other.to_string()),
+    })?;
     Ok((selected, weak_used))
 }
 

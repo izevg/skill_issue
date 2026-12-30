@@ -1,7 +1,11 @@
+#[path = "migrations/counts.rs"]
+mod counts;
 #[path = "../../support/sidecar.rs"]
 mod sidecar;
+#[path = "migrations/v5.rs"]
+mod v5;
 
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
@@ -115,8 +119,24 @@ fn seed_v2_sessions_and_receipts(
     Ok(())
 }
 
+fn stored_vs_vocab_token_counts(
+    db: &Connection,
+) -> TestResult<(BTreeMap<i64, i64>, BTreeMap<i64, i64>)> {
+    let stored: BTreeMap<i64, i64> = db
+        .prepare("SELECT rowid_id, indexed_token_count FROM skills")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let vocab_raw: BTreeMap<i64, i64> = db
+        .prepare("SELECT doc, COUNT(*) FROM skills_fts_vocab GROUP BY doc")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut expected: BTreeMap<i64, i64> = stored.keys().map(|&doc| (doc, 0)).collect();
+    expected.extend(vocab_raw);
+    Ok((stored, expected))
+}
+
 #[test]
-fn genuine_populated_v1_migrates_to_v4_with_exact_canonical_schema_parity() -> TestResult {
+fn genuine_populated_v1_migrates_to_v5_with_exact_canonical_schema_parity() -> TestResult {
     // Arrange
     let (clean_dir, clean_store, _) = database()?;
     let clean_schema = inspect_canonical_schema(&Connection::open(clean_store.path())?)?;
@@ -144,6 +164,7 @@ fn genuine_populated_v1_migrates_to_v4_with_exact_canonical_schema_parity() -> T
         [],
         |r| r.get(0),
     )?;
+    let (stored_counts, expected_counts) = stored_vs_vocab_token_counts(&upgraded_db)?;
     let pending = upgraded.cleanup_pending()?;
     // Assert
     assert_eq!(migrated_schema, clean_schema);
@@ -151,12 +172,14 @@ fn genuine_populated_v1_migrates_to_v4_with_exact_canonical_schema_parity() -> T
         sha,
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     );
+    assert_eq!(stored_counts, expected_counts);
+    assert_eq!(stored_counts.values().copied().collect::<Vec<_>>(), [2]);
     assert!(!pending);
     Ok(())
 }
 
 #[test]
-fn populated_v2_upgrade_matches_the_complete_clean_v4_catalog() -> TestResult {
+fn populated_v2_upgrade_matches_the_complete_clean_v5_catalog() -> TestResult {
     // Arrange
     let (dir, clean, clock) = database()?;
     let path = dir.path().join("populated-v2.db");
@@ -165,6 +188,14 @@ fn populated_v2_upgrade_matches_the_complete_clean_v4_catalog() -> TestResult {
     let retired = SessionRef::try_root(HarnessNamespace::Codex, parent.scope.clone(), "retired-1")?;
     let old = create_v2_db(&path)?;
     seed_v2_sessions_and_receipts(&old, &parent, &child, &retired, "old-topic")?;
+    old.execute_batch(
+        "INSERT INTO skill_roots VALUES ('global', 'global', NULL, '/skills', 10, 100);
+         INSERT INTO skills(scope_root_id, skill_id, rel_path, canonical_dir, name, description,
+            search_keywords, search_headings, search_body, content_fingerprint, file_sha256,
+            body_bytes, token_estimate, mtime_ns, indexed_at_ms)
+         VALUES ('global', 'multi', 'multi/SKILL.md', '/skills/multi', 'alpha alpha', 'beta',
+            'gamma', 'delta', 'epsilon epsilon', 'sha256:m1', 'sha256:f1', 20, 5, 1, 100);",
+    )?;
     drop(old);
     // Act
     let upgraded = SqliteStore::open_with_clock(&path, clock)?;
@@ -172,9 +203,12 @@ fn populated_v2_upgrade_matches_the_complete_clean_v4_catalog() -> TestResult {
     let version: u64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let actual = inspect_canonical_schema(&db)?;
     let expected = inspect_canonical_schema(&Connection::open(clean.path())?)?;
+    let (stored_counts, expected_counts) = stored_vs_vocab_token_counts(&db)?;
     // Assert
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     assert_eq!(actual, expected);
+    assert_eq!(stored_counts, expected_counts);
+    assert_eq!(stored_counts.values().copied().collect::<Vec<_>>(), [7]);
     Ok(())
 }
 

@@ -47,6 +47,8 @@ CREATE TABLE skills (
     is_muted            INTEGER NOT NULL DEFAULT 0,
     mtime_ns            INTEGER NOT NULL,
     indexed_at_ms       INTEGER NOT NULL,
+    indexed_token_count INTEGER NOT NULL DEFAULT 0,
+    is_recommendable    INTEGER NOT NULL DEFAULT 1,
     UNIQUE (scope_root_id, skill_id),
     UNIQUE (scope_root_id, canonical_dir)
 );
@@ -64,12 +66,14 @@ CREATE VIRTUAL TABLE skills_fts USING fts5(
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
+CREATE VIRTUAL TABLE skills_fts_vocab USING fts5vocab(skills_fts, instance);
+
 CREATE TRIGGER trg_skills_fts_insert AFTER INSERT ON skills BEGIN
     INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text)
     VALUES (new.rowid_id, new.scope_root_id, new.skill_id, new.name, new.description,
             new.search_keywords, new.search_headings, new.search_body);
 END;
-CREATE TRIGGER trg_skills_fts_update AFTER UPDATE ON skills BEGIN
+CREATE TRIGGER trg_skills_fts_update AFTER UPDATE OF scope_root_id, skill_id, name, description, search_keywords, search_headings, search_body ON skills BEGIN
     DELETE FROM skills_fts WHERE rowid = old.rowid_id;
     INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text)
     VALUES (new.rowid_id, new.scope_root_id, new.skill_id, new.name, new.description,

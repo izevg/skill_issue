@@ -258,7 +258,10 @@ pub(super) fn commit_skip(store: &dyn StateStorePort, commit: &SkippedTurnCommit
     }
 }
 
-pub(super) fn is_delivered_binding(snapshot: &SessionSnapshot, rec: &IndexedSkillRecord) -> bool {
+pub(super) fn is_delivered_binding(
+    snapshot: &SessionSnapshot,
+    rec: &crate::ports::RetrievalSkill,
+) -> bool {
     snapshot
         .bindings
         .iter()
@@ -295,7 +298,7 @@ pub(super) fn build_candidate(
         raw_bps,
         score_prov: Some(prov),
         prev_tier,
-        eligible_base: rec.available,
+        eligible_base: rec.available && rec.recommendable,
         workflow_only: rec.workflow_only,
         push_emission_eligible: true,
         pinned: rec.pinned,

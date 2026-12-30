@@ -17,7 +17,7 @@ use skill_issue_domain::session::SessionRef;
 use crate::fixtures::memory_store::{
     MemoryStore,
     prompt::snapshot,
-    routes::{FIRST, prompt},
+    routes::{FIRST, RetrievalMode, prompt},
 };
 use crate::fixtures::mock_scorer::{MemoryCache, MockScorer};
 use crate::fixtures::system_fakes::{FixedClock, StaticConfig};
@@ -84,17 +84,18 @@ impl PushHarness {
     fn seed_lexical_hits(&self, count: usize) {
         let hits: Vec<_> = (0..count)
             .map(|i| LexicalCandidateHit {
-                record: make_skill_record(
+                record: (&make_skill_record(
                     &format!("skill-{i:03}"),
                     &format!("Skill {i} description"),
-                ),
+                ))
+                    .into(),
                 evidence: LexicalEvidence {
                     bm25: -1.0,
                     ..LexicalEvidence::default()
                 },
             })
             .collect();
-        *self.store.lexical_hits.borrow_mut() = hits;
+        self.store.lexical_hits(1, RetrievalMode::Semantic, hits);
     }
 
     fn anchored_snapshot(&self, words: &[&str]) -> skill_issue_application::ports::SessionSnapshot {

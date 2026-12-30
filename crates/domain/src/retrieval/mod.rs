@@ -9,8 +9,8 @@ pub use context::{
     pack_judge_state_with_signals, redact_secrets,
 };
 pub use shortlist::{
-    DEFAULT_SHORTLIST_MAX, LexicalEvidence, MAX_SHORTLIST_CAP, ShortlistCandidate,
-    ShortlistOutcome, Stage1Mode, baseline_keyword_rank, normalize_lexical_scores,
-    select_shortlist,
+    DEFAULT_SHORTLIST_MAX, LexicalEvidence, MAX_SHORTLIST_CAP, STAGE1_FIELD_WEIGHTS,
+    ShortlistCandidate, ShortlistOutcome, Stage1Mode, baseline_keyword_rank,
+    normalize_lexical_scores, scoped_bm25_score, select_shortlist,
 };
 pub use tokenize::{build_fts_terms, enrich_tokens_ru_en, tokenize_query, topic_drift_bps};

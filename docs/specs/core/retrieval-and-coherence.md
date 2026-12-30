@@ -37,7 +37,7 @@ Stage 1 defines a deterministic **lexical ranking path at ALL catalog sizes** (`
 - **For offline pull (`scorer.enabled = false` / `--offline`) or configured transient runtime outage (`transport` or a transport-origin `breaker_open`):** Stage 1 **always** runs across the entire eligible scoped catalog regardless of `|C|` (never skipped for small catalogs!).
   - Missing/invalid `SYSTEMONE_MODEL_URL` or `SYSTEMONE_MODEL_PIN` is **not** routed to Stage 1 — CLI/MCP refuse startup with exit `3` (see [`../../arch/systemone-protocol.md`](../../arch/systemone-protocol.md)).
 - **For online semantic judging (`Stage 2`):**
-  - When `|C| <= 64`, all `|C|` eligible candidates pass directly to Stage 2 (preserving 100% baseline recall on small catalogs; lexical scores are still attached for diagnostics/tie-free provenance). **The lexical-floor kill-switch stays disabled on `<= 64` eligible candidates** — zero English matches on a non-English prompt do not imply irrelevance.
+  - When `|C| <= 64`, Stage 1 skips lexical scoring and passes all `|C|` eligible candidates directly to Stage 2 in canonical order (preserving 100% baseline recall on small catalogs with zero lexical-evidence overhead). **The lexical-floor kill-switch stays disabled on `<= 64` eligible candidates** — zero English matches on a non-English prompt do not imply irrelevance.
   - When `|C| > 64`, Stage 1 selects a shortlist of `<= shortlist_max` candidates. **Single canonical cap:** default `shortlist_max = 64` (1 `noul` chunk); configurable up to hard cap `128` (2 `noul` chunks of 64) in the centralized user config (`~/.config/skill-issue/config.toml`).
 
 ### Tokenization & RU/EN Cross-Lingual Bridge
@@ -48,15 +48,42 @@ Stage 1 defines a deterministic **lexical ranking path at ALL catalog sizes** (`
 
 ### Weighted BM25 + Structural Score & Bounded Normalization
 
+Stage 1 lexical scoring executes inside a **single `catalog_revision`-fenced read snapshot**.
+Document frequency `df_V(t)`, average indexed token length `avgdl_V`, and corpus size `N_V` are
+computed strictly over the project's **visible winning population `V`** (after deterministic root
+precedence `project > extra > global`, using a narrow projection before hydrating selected rows) via
+the FTS5 instance vocabulary. Rows belonging to hidden projects or shadowed lower-priority roots
+never influence visible scores or rankings (`THM-RANK-05`).
+
+SQLite tokenizes the original query spelling with `unicode61 remove_diacritics 2`. When a
+prefix splits into several tokens, the tokens must be adjacent within one column and only
+the final token accepts a prefix match. A heading contributes to both headings and body text.
+
+The application applies eligibility and the mode-specific cutoff to winner keys and lexical
+evidence. A single ordered batch then loads the selected records, including resource metadata.
+Each read checks the same catalog revision. A publication between reads invalidates the request.
+The [snapshot fence model](../../../formal/specular/retrieval/CatalogSnapshotFence.tla) covers
+eligibility, optional lexical scoring and hydration. Small online catalogs proceed directly
+from eligibility to hydration. Separate fault runs disable each subsequent revision check.
+
+Population `C` is derived from `V` by use case:
+- **Online semantic judging (push / online pull):** excludes blank-description skills (`recommendable = false`) plus use-case delivery/mute/workflow exclusions.
+- **Lexical pull (offline / fallback):** retains valid active skills including blank-description entries per [`activation-and-formal-invariants.md`](activation-and-formal-invariants.md#unified-reset-eligibility-sentinel-conflict-pin--mute-semantics).
+
+Frozen production field weights (`name=8.0, description=3.0, keywords=5.0, headings=4.0, body_text=1.0`, `k1=1.2, b=0.75`):
+
 ```text
-raw_bm25(s) = max(0.0, -bm25(skills_fts, 0.0, 0.0, 4.0, 2.5, 4.0, 1.5, 1.0))
-struct_bonus(s) = exact_id_hit (1.0) + project_scope_match (0.5) + active_continuity (0.25) + active_prereq (0.25)
-raw_lex(s) = raw_bm25(s) + struct_bonus(s)
+idf_V(t)      = ln(1 + (N_V - df_V(t) + 0.5) / (df_V(t) + 0.5))
+tf_w(d, t)    = 8*tf_name + 3*tf_desc + 5*tf_keywords + 4*tf_headings + 1*tf_body
+raw_bm25_V(d) = sum_{t in Q} idf_V(t) * (tf_w(d,t) * (k1 + 1)) / (tf_w(d,t) + k1 * (1 - b + b * max(|d|, 1) / max(avgdl_V, 1)))
+struct_bonus(d) = exact_id_hit (1.0) + project_scope_match (0.5) + active_continuity (0.25) + active_prereq (0.25)
+raw_lex(d)    = raw_bm25_V(d) + struct_bonus(d)
 ```
 
 Bounded normalization into integer basis points `[0..10000]`:
 - **Scope of empty-lexical return:** strictly for **lexical pull** (both explicit offline lexical pull and implicit transient-outage lexical fallback) and the **`|C| > 64` Stage 1 shortlist**, if `query` yields zero usable tokens OR no skill satisfies `raw_lex(s) > 0`, return **empty list** (`count: 0`, `results: []`, explicit no-match).
-- **Small online pass-through (`|C| <= 64`):** ALL eligible candidates pass through directly to Stage 2 semantic scoring regardless of zero lexical tokens or zero lexical matches (lexical diagnostics never filter small online pass-throughs).
+- **Small online pass-through (`|C| <= 64`):** ALL eligible candidates pass through directly to Stage 2 semantic scoring regardless of configured `shortlist_max`, zero lexical tokens, or zero lexical matches (`THM-RANK-03` / `THM_RANK_03_MODES`).
+- **Zero default lexical displacement (`|C| > 64`):** retain the exact ordered lexical prefix `L = take(clamp(shortlist_max, 1, 128), ranked_positive)`. Leave spare slots empty by default so unused slots cannot shift fallback `choice` groups or add upstream POSTs. Any displacement, Aho-Corasick multi-pattern concept trigger boost (Phase 2), or optional dense retriever (Phase 3) must pass the locked promotion gates.
 - Otherwise, normalize against `norm_base = max(raw_lex_max, 1.0)` using `raw_lex(s) / norm_base` (or saturating `raw_lex / (raw_lex + 4.0)` when `absolute_lex_scoring = true`), then apply [basis-point quantization](activation-and-formal-invariants.md#2-deterministic-ranking-and-tie-breaking-thm-rank-).
 - Sort strictly by `(-score_bps, scope_root_id, skill_id)` (`THM-RANK-01`, `THM-RANK-02`).
 

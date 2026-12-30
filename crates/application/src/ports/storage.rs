@@ -64,8 +64,10 @@ pub struct IndexedSkillRecord {
     pub digest: String,
     /// Canonical UTF-8 byte count of `SKILL.md`.
     pub bytes: u64,
-    /// Whether the skill is currently readable and active.
+    /// Whether the skill is currently readable and active in visible winner population `V`.
     pub available: bool,
+    /// Whether the skill is eligible for semantic judging (nonblank description and active).
+    pub recommendable: bool,
     /// Approximate token count for display/budgeting.
     pub token_estimate: u64,
     /// Number of indexed resource files under the skill directory.
@@ -74,11 +76,41 @@ pub struct IndexedSkillRecord {
     pub resources: Vec<ResourceEntry>,
 }
 
+/// Stage 1 winner identity and controls. Payloads are fetched only after selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetrievalSkill {
+    /// Exact version of the winning slot.
+    pub key: SkillKey,
+    /// Active at the snapshot revision.
+    pub available: bool,
+    /// Eligible for semantic scoring before session controls.
+    pub recommendable: bool,
+    /// Restricted to explicit workflows.
+    pub workflow_only: bool,
+    /// Effective pin, including session overrides.
+    pub pinned: bool,
+    /// Effective mute, including session overrides.
+    pub muted: bool,
+}
+
+impl From<&IndexedSkillRecord> for RetrievalSkill {
+    fn from(record: &IndexedSkillRecord) -> Self {
+        Self {
+            key: record.key.clone(),
+            available: record.available,
+            recommendable: record.recommendable,
+            workflow_only: record.workflow_only,
+            pinned: record.pinned,
+            muted: record.muted,
+        }
+    }
+}
+
 /// FTS5 lexical candidate paired with raw BM25 and structural evidence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LexicalCandidateHit {
-    /// Indexed skill metadata.
-    pub record: IndexedSkillRecord,
+    /// Winning slot without resource or dependency payloads.
+    pub record: RetrievalSkill,
     /// FTS5/BM25 and structural evidence from SQLite.
     pub evidence: LexicalEvidence,
 }
@@ -437,6 +469,9 @@ pub enum CatalogPublishOutcome {
     RevisionConflict,
 }
 
+/// Result of a durable state-store operation.
+pub type StoreResult<T> = Result<T, ApplicationError>;
+
 /// Authoritative conditional durable state store port (object-safe, synchronous).
 pub trait StateStorePort {
     /// Records an optional redacted observation without affecting operation admission.
@@ -444,22 +479,17 @@ pub trait StateStorePort {
         &self,
         _session: Option<&SessionRef>,
         _observation: RuntimeTelemetry,
-    ) -> Result<(), ApplicationError> {
+    ) -> StoreResult<()> {
         Ok(())
     }
 
     /// Transactional endpoint-keyed per-POST permit admission and consumption.
-    fn admit_and_consume_post_permit(
-        &self,
-        req: &PostDebitRequest,
-    ) -> Result<PermitAdmission, ApplicationError>;
+    fn admit_and_consume_post_permit(&self, req: &PostDebitRequest)
+    -> StoreResult<PermitAdmission>;
     /// Loads circuit breaker state for `endpoint_key` (closed if absent).
-    fn load_breaker(&self, endpoint_key: &str) -> Result<BreakerState, ApplicationError>;
+    fn load_breaker(&self, endpoint_key: &str) -> StoreResult<BreakerState>;
     /// Atomically claims an open/expired half-open probe lease.
-    fn claim_breaker_probe(
-        &self,
-        req: &ClaimProbeRequest,
-    ) -> Result<Option<ClaimedProbe>, ApplicationError>;
+    fn claim_breaker_probe(&self, req: &ClaimProbeRequest) -> StoreResult<Option<ClaimedProbe>>;
     /// Atomically finalizes a breaker outcome under live epoch/owner fence.
     /// When the request references an embargo, verify both consumed permits
     /// were issued to the same operation under the original closed fence and
@@ -469,40 +499,34 @@ pub trait StateStorePort {
     fn finalize_breaker_outcome(
         &self,
         req: &BreakerFinalizeRequest,
-    ) -> Result<FenceResult<BreakerState>, ApplicationError>;
+    ) -> StoreResult<FenceResult<BreakerState>>;
     /// Loads a read-only snapshot of the full registry for diagnostics/tests.
-    fn load_registry(&self) -> Result<SessionRegistry, ApplicationError>;
+    fn load_registry(&self) -> StoreResult<SessionRegistry>;
     /// Reads an authoritative session snapshot verifying exact scope and generation.
     fn load_session_snapshot(
         &self,
         session: &SessionRef,
         now_ms: u64,
-    ) -> Result<Option<SessionSnapshot>, ApplicationError>;
+    ) -> StoreResult<Option<SessionSnapshot>>;
     /// Atomically reserves the immutable prompt identity (and reaps expired owners)
     /// without blocking local skips or authorized cache hits (`M04`, `B03`).
     fn reserve_and_claim_prompt(
         &self,
         req: &ReservePromptRequest,
-    ) -> Result<PromptReservationOutcome, ApplicationError>;
+    ) -> StoreResult<PromptReservationOutcome>;
     /// Claims exclusive live-send ownership with a durable expiry at the final live-send gate,
     /// reaping expired owners and finalizing `InFlight` if another unexpired owner is active.
-    fn claim_prompt_owner(
-        &self,
-        req: &ClaimPromptOwnerRequest,
-    ) -> Result<PromptOwnerOutcome, ApplicationError>;
+    fn claim_prompt_owner(&self, req: &ClaimPromptOwnerRequest) -> StoreResult<PromptOwnerOutcome>;
     /// Releases only the matching owner and finalizes any still-unresolved reservation as skipped.
     /// A completed or superseded owner is harmless. This cleanup is safe to retry.
-    fn finish_prompt(&self, commit: &SkippedTurnCommit) -> Result<(), ApplicationError>;
+    fn finish_prompt(&self, commit: &SkippedTurnCommit) -> StoreResult<()>;
     /// Conditionally commits a scored turn, returning the authoritative committed decision (`B09`).
     fn commit_scored_turn(
         &self,
         commit: &ScoredTurnCommit,
-    ) -> Result<FenceResult<CommittedTurnDecision>, ApplicationError>;
+    ) -> StoreResult<FenceResult<CommittedTurnDecision>>;
     /// Conditionally commits a skipped/degraded turn with typed reason.
-    fn commit_skipped_turn(
-        &self,
-        commit: &SkippedTurnCommit,
-    ) -> Result<FenceResult<()>, ApplicationError>;
+    fn commit_skipped_turn(&self, commit: &SkippedTurnCommit) -> StoreResult<FenceResult<()>>;
     /// OR-sets workspace touches once per authenticated tool ID in the addressed generation.
     fn record_workspace_touch(
         &self,
@@ -510,56 +534,42 @@ pub trait StateStorePort {
         tool_id: &str,
         touch: TouchSet,
         event_ms: u64,
-    ) -> Result<bool, ApplicationError>;
+    ) -> StoreResult<bool>;
     /// Loads the persisted irreversible debounce mark for the addressed session generation.
-    fn load_debounce_mark(
-        &self,
-        session: &SessionRef,
-    ) -> Result<Option<DebounceMark>, ApplicationError>;
+    fn load_debounce_mark(&self, session: &SessionRef) -> StoreResult<Option<DebounceMark>>;
     /// Stages a correlated load in a transaction that verifies the scoped winner,
     /// canonical file digest and manifest-bound fingerprint against the active catalog.
-    fn stage_load_request(
-        &self,
-        commit: &LoadStageCommit,
-    ) -> Result<LoadStageOutcome, ApplicationError>;
+    fn stage_load_request(&self, commit: &LoadStageCommit) -> StoreResult<LoadStageOutcome>;
     /// Commits a correlated terminal load report against the pending slot.
     fn apply_load_terminal_report(
         &self,
         commit: &LoadTerminalCommit,
-    ) -> Result<TransitionOutcome, ApplicationError>;
+    ) -> StoreResult<TransitionOutcome>;
     /// Commits an unsolicited verified native full read.
-    fn apply_native_read_event(
-        &self,
-        commit: &NativeReadCommit,
-    ) -> Result<TransitionOutcome, ApplicationError>;
+    fn apply_native_read_event(&self, commit: &NativeReadCommit) -> StoreResult<TransitionOutcome>;
     /// Applies a session lifecycle transition or verifies an exact committed replay atomically.
-    fn apply_lifecycle(
-        &self,
-        event: &LifecycleTransition,
-    ) -> Result<LifecycleCommitOutcome, ApplicationError>;
+    fn apply_lifecycle(&self, event: &LifecycleTransition) -> StoreResult<LifecycleCommitOutcome>;
     /// Lists all active eligible skill records visible to `project_root`.
-    fn list_eligible_skills(
-        &self,
-        project_root: &str,
-    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError>;
+    fn list_eligible_skills(&self, project_root: &str) -> StoreResult<Vec<IndexedSkillRecord>>;
     /// Atomically reads the current catalog revision together with eligible skills (`M11`).
     fn list_eligible_skills_with_revision(
         &self,
         project_root: &str,
-    ) -> Result<(u64, Vec<IndexedSkillRecord>), ApplicationError> {
-        let rev = self.health_check()?.catalog_revision;
-        let records = self.list_eligible_skills(project_root)?;
-        Ok((rev, records))
-    }
+    ) -> StoreResult<(u64, Vec<RetrievalSkill>)>;
+    /// Atomically reads the current catalog revision together with all pull-searchable winners.
+    fn list_pull_skills_with_revision(
+        &self,
+        project_root: &str,
+    ) -> StoreResult<(u64, Vec<RetrievalSkill>)>;
     /// Lists all registered skill roots (global, project, and configured extra roots) (`M05`).
-    fn list_skill_roots(&self) -> Result<Vec<ScopedSkillRoot>, ApplicationError> {
+    fn list_skill_roots(&self) -> StoreResult<Vec<ScopedSkillRoot>> {
         Ok(Vec::new())
     }
     /// Lists persisted library validation issues across all roots or one scope root.
     fn list_skill_issues(
         &self,
         _scope_root_id: Option<&str>,
-    ) -> Result<Vec<SkillIssueRecord>, ApplicationError> {
+    ) -> StoreResult<Vec<SkillIssueRecord>> {
         Ok(Vec::new())
     }
     /// Queries FTS5 lexical candidates and BM25 evidence for `query`.
@@ -567,39 +577,61 @@ pub trait StateStorePort {
         &self,
         project_root: &str,
         query: &str,
-    ) -> Result<Vec<LexicalCandidateHit>, ApplicationError>;
+    ) -> StoreResult<Vec<LexicalCandidateHit>>;
+    /// Atomically queries scope-isolated semantic lexical candidates at `expected_revision`.
+    fn query_lexical_candidates_at_revision(
+        &self,
+        project_root: &str,
+        query: &str,
+        expected_revision: u64,
+    ) -> StoreResult<Vec<LexicalCandidateHit>>;
+    /// Atomically lists all pull-searchable active winners (including blank descriptions) at `revision`.
+    fn list_pull_skills_at_revision(
+        &self,
+        project_root: &str,
+        revision: u64,
+    ) -> StoreResult<Vec<RetrievalSkill>>;
+    /// Atomically queries scope-isolated pull-searchable lexical candidates at `expected_revision`.
+    fn query_pull_lexical_candidates_at_revision(
+        &self,
+        project_root: &str,
+        query: &str,
+        expected_revision: u64,
+    ) -> StoreResult<Vec<LexicalCandidateHit>>;
     /// Resolves a single active skill record by exact/canonical ID within `project_root`.
     fn load_skill_record(
         &self,
         project_root: &str,
         skill_id: &str,
-    ) -> Result<Option<IndexedSkillRecord>, ApplicationError>;
+    ) -> StoreResult<Option<IndexedSkillRecord>>;
     /// Resolves a trusted root descriptor for the current catalog.
-    fn load_skill_root(
-        &self,
-        scope_root_id: &str,
-    ) -> Result<Option<ScopedSkillRoot>, ApplicationError>;
-    /// Reads eligible skills only if the bound catalog revision is still active.
+    fn load_skill_root(&self, scope_root_id: &str) -> StoreResult<Option<ScopedSkillRoot>>;
+    /// Atomically reads eligible skills only if `revision` is still active.
     fn list_eligible_skills_at_revision(
         &self,
         project_root: &str,
         revision: u64,
-    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError>;
-    /// Reads eligible skills with the operator's current session-scoped controls.
+    ) -> StoreResult<Vec<RetrievalSkill>>;
+    /// Atomically reads active winners with the operator's current session-scoped controls.
     fn list_session_skills_at_revision(
         &self,
         session: &SessionRef,
         revision: u64,
-    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
-        self.list_eligible_skills_at_revision(&session.scope.project_root, revision)
-    }
+    ) -> StoreResult<Vec<RetrievalSkill>>;
+    /// Fetches fenced visible winners in the requested order. Rejects missing or stale keys.
+    fn hydrate_winners_at_revision(
+        &self,
+        project_root: &str,
+        revision: u64,
+        keys: &[SkillKey],
+    ) -> StoreResult<Vec<IndexedSkillRecord>>;
     /// Atomically publishes catalog revision, winning rows, diagnostics, and registry update.
     fn publish_catalog_atomic(
         &self,
         req: &CatalogPublishRequest,
-    ) -> Result<CatalogPublishOutcome, ApplicationError>;
+    ) -> StoreResult<CatalogPublishOutcome>;
     /// Checks SQLite WAL mode, FTS5 availability, and aggregate counts.
-    fn health_check(&self) -> Result<StoreHealth, ApplicationError>;
+    fn health_check(&self) -> StoreResult<StoreHealth>;
 }
 
 /// Disposable `scores.sqlite3` cache port storing validated numeric observations only.

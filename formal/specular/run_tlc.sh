@@ -174,6 +174,7 @@ MODELS=(
   "breaker:CircuitBreakerLease:CircuitBreakerLease.cfg:CircuitBreakerLeaseFault.cfg:ExpiredOwnerNeverCommits"
   "patch:GuardedPatch:GuardedPatch.cfg:GuardedPatchFault.cfg:MutualExclusionUnderLock"
   "governor:InvocationGovernor:InvocationGovernor.cfg:InvocationGovernorStaleDebitFault.cfg:BudgetNeverOvershoots"
+  "retrieval:CatalogSnapshotFence:CatalogSnapshotFence.cfg:CatalogSnapshotFenceFault.cfg:SnapshotConsistent"
 )
 
 for entry in "${MODELS[@]}"; do
@@ -184,6 +185,7 @@ for entry in "${MODELS[@]}"; do
   run_tlc_fault "$dir" "$module" "$fault_cfg" "$expected_inv"
 done
 
+run_tlc_fault "$SCRIPT_DIR/retrieval" CatalogSnapshotFence CatalogSnapshotLexicalFault.cfg SnapshotConsistent
 run_tlc_positive "$SCRIPT_DIR/session" SessionDelivery SessionDeliveryVersions.cfg
 run_tlc_fault "$SCRIPT_DIR/breaker" CircuitBreakerLease CircuitBreakerLeaseStaleSend.cfg ProbeSendHasCurrentOwner
 run_tlc_fault "$SCRIPT_DIR/governor" InvocationGovernor InvocationGovernorFilteredReadFault.cfg FilteredReadNeverDelivers

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 pub mod prompt;
 pub mod routes;
-use routes::{Admission, DebitKey, Routes};
+use routes::{Admission, DebitKey, EvidenceTable, RetrievalMode, Routes};
 
 use skill_issue_application::ApplicationError;
 use skill_issue_application::ports::{
@@ -12,13 +12,14 @@ use skill_issue_application::ports::{
     ClaimPromptOwnerRequest, ClaimedProbe, DebounceMark, FenceResult, IndexedSkillRecord,
     LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit,
     LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission, PostDebitRequest,
-    PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest, ScopedSkillRoot,
-    ScoredTurnCommit, SessionSnapshot, SkippedTurnCommit, StateStorePort, StoreHealth,
+    PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest, RetrievalSkill,
+    ScopedSkillRoot, ScoredTurnCommit, SessionSnapshot, SkippedTurnCommit, StateStorePort,
+    StoreHealth,
 };
 use skill_issue_domain::breaker::BreakerState;
 use skill_issue_domain::governor::TouchSet;
 use skill_issue_domain::session::{
-    ActiveCatalog, CommittedTurnDecision, SessionRef, SessionRegistry, SkillKey, TransitionOutcome,
+    CommittedTurnDecision, SessionRef, SessionRegistry, SkillKey, TransitionOutcome,
 };
 
 #[derive(Default)]
@@ -35,12 +36,15 @@ pub struct MemoryStore {
     pub stage_calls: RefCell<Vec<LoadStageCommit>>,
     pub breakers: Routes<String, BreakerState>,
     pub breaker_calls: RefCell<Vec<String>>,
-    pub revisions: Routes<(String, u64), Vec<IndexedSkillRecord>>,
+    pub revisions: Routes<(String, u64, RetrievalMode), Vec<RetrievalSkill>>,
+    pub session_revisions: Routes<(SessionRef, u64), Vec<RetrievalSkill>>,
+    pub payloads: Routes<(String, u64, SkillKey), IndexedSkillRecord>,
     pub publications: Routes<(u64, u64), CatalogPublishOutcome>,
     pub publish_calls: RefCell<Vec<CatalogPublishRequest>>,
     pub skills: RefCell<Vec<IndexedSkillRecord>>,
+    pub list_eligible_calls: RefCell<usize>,
     pub roots: RefCell<Vec<ScopedSkillRoot>>,
-    pub lexical_hits: RefCell<Vec<LexicalCandidateHit>>,
+    pub evidence: EvidenceTable,
     pub debounce: Routes<SessionRef, Result<Option<DebounceMark>, ApplicationError>>,
     pub debounce_calls: RefCell<Vec<SessionRef>>,
     pub snapshots: Routes<SessionRef, Option<SessionSnapshot>>,
@@ -62,46 +66,6 @@ pub struct MemoryStore {
     pub finished: RefCell<Vec<SkippedTurnCommit>>,
     pub skipped_commits: RefCell<Vec<SkippedTurnCommit>>,
     pub lexical_queries: RefCell<Vec<String>>,
-}
-
-impl MemoryStore {
-    pub fn with_catalog(skills: Vec<IndexedSkillRecord>, catalog: ActiveCatalog) -> Self {
-        let revision = catalog.revision;
-        let store = Self {
-            registry: RefCell::new(SessionRegistry::new(catalog)),
-            skills: RefCell::new(skills.clone()),
-            roots: RefCell::new(vec![super::global_root()]),
-            wal_and_fts_ok: RefCell::new(true),
-            ..Self::default()
-        };
-        store
-            .breakers
-            .set(routes::FIRST.into(), BreakerState::closed());
-        store
-            .revisions
-            .set((super::PROJECT_ROOT.into(), revision), skills);
-        store
-    }
-
-    pub fn healthy_empty() -> Self {
-        Self::with_catalog(Vec::new(), ActiveCatalog::default())
-    }
-
-    pub fn publisher() -> Self {
-        let store = Self::default();
-        store
-            .publications
-            .set((0, 1), CatalogPublishOutcome::Published { revision: 1 });
-        store
-    }
-
-    pub fn permit_count_for(&self, endpoint_key: &str) -> usize {
-        self.admit_calls
-            .borrow()
-            .iter()
-            .filter(|req| req.endpoint_key == endpoint_key)
-            .count()
-    }
 }
 
 impl StateStorePort for MemoryStore {
@@ -272,15 +236,27 @@ impl StateStorePort for MemoryStore {
         &self,
         _project_root: &str,
     ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+        *self.list_eligible_calls.borrow_mut() += 1;
         Ok(self.skills.borrow().clone())
     }
 
     fn list_eligible_skills_with_revision(
         &self,
         project_root: &str,
-    ) -> Result<(u64, Vec<IndexedSkillRecord>), ApplicationError> {
-        let list = self.list_eligible_skills(project_root)?;
-        Ok((self.registry.borrow().catalog.revision, list))
+    ) -> Result<(u64, Vec<RetrievalSkill>), ApplicationError> {
+        let rev = self.registry.borrow().catalog.revision;
+        Ok((
+            rev,
+            self.list_eligible_skills_at_revision(project_root, rev)?,
+        ))
+    }
+
+    fn list_pull_skills_with_revision(
+        &self,
+        project: &str,
+    ) -> Result<(u64, Vec<RetrievalSkill>), ApplicationError> {
+        let rev = self.registry.borrow().catalog.revision;
+        Ok((rev, self.list_pull_skills_at_revision(project, rev)?))
     }
 
     fn list_skill_roots(&self) -> Result<Vec<ScopedSkillRoot>, ApplicationError> {
@@ -289,11 +265,44 @@ impl StateStorePort for MemoryStore {
 
     fn query_lexical_candidates(
         &self,
-        _p: &str,
+        project: &str,
         query: &str,
     ) -> Result<Vec<LexicalCandidateHit>, ApplicationError> {
-        self.lexical_queries.borrow_mut().push(query.to_string());
-        Ok(self.lexical_hits.borrow().clone())
+        let revision = self.registry.borrow().catalog.revision;
+        self.query_lexical_candidates_at_revision(project, query, revision)
+    }
+
+    fn query_lexical_candidates_at_revision(
+        &self,
+        project_root: &str,
+        query: &str,
+        expected_revision: u64,
+    ) -> Result<Vec<LexicalCandidateHit>, ApplicationError> {
+        self.lexical_reply(
+            project_root,
+            query,
+            expected_revision,
+            RetrievalMode::Semantic,
+        )
+    }
+
+    fn list_pull_skills_at_revision(
+        &self,
+        project: &str,
+        revision: u64,
+    ) -> Result<Vec<RetrievalSkill>, ApplicationError> {
+        self.revisions
+            .try_answer(&(project.into(), revision, RetrievalMode::Pull))
+            .ok_or_else(routes::stale)
+    }
+
+    fn query_pull_lexical_candidates_at_revision(
+        &self,
+        project_root: &str,
+        query: &str,
+        expected_revision: u64,
+    ) -> Result<Vec<LexicalCandidateHit>, ApplicationError> {
+        self.lexical_reply(project_root, query, expected_revision, RetrievalMode::Pull)
     }
 
     fn load_skill_record(
@@ -325,8 +334,36 @@ impl StateStorePort for MemoryStore {
         &self,
         project: &str,
         revision: u64,
+    ) -> Result<Vec<RetrievalSkill>, ApplicationError> {
+        *self.list_eligible_calls.borrow_mut() += 1;
+        self.revisions
+            .try_answer(&(project.into(), revision, RetrievalMode::Semantic))
+            .ok_or_else(routes::stale)
+    }
+
+    fn list_session_skills_at_revision(
+        &self,
+        session: &SessionRef,
+        revision: u64,
+    ) -> Result<Vec<RetrievalSkill>, ApplicationError> {
+        self.session_revisions
+            .try_answer(&(session.clone(), revision))
+            .ok_or_else(routes::stale)
+    }
+
+    fn hydrate_winners_at_revision(
+        &self,
+        project: &str,
+        revision: u64,
+        keys: &[SkillKey],
     ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
-        Ok(self.revisions.answer((project.into(), revision)))
+        keys.iter()
+            .map(|key| {
+                self.payloads
+                    .try_answer(&(project.into(), revision, key.clone()))
+                    .ok_or_else(routes::stale)
+            })
+            .collect()
     }
 
     fn publish_catalog_atomic(

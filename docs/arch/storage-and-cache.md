@@ -65,7 +65,11 @@ PRAGMA wal_autocheckpoint = 1000;
 
 ## Relational & FTS5 Schema
 
-The canonical schema lives in `crates/adapters/src/sqlite_store/schema.sql` at `PRAGMA user_version = 4`. The migrations in `crates/adapters/src/sqlite_store/migrate.rs` follow `v1 -> v2 -> v3 -> v4`. Adapter tests compare the canonical SQLite catalog from a clean database with the SQL listing below and with independent upgrades from populated v1 and v2 databases. The comparisons require exact agreement on tables, constraints, foreign key actions, virtual tables, indexes including partial-index predicates, and triggers.
+The canonical schema lives in `crates/adapters/src/sqlite_store/schema.sql` at `PRAGMA user_version = 5`. The migrations in `crates/adapters/src/sqlite_store/migrate.rs` follow `v1 -> v2 -> v3 -> v4 -> v5`. Adapter tests compare the canonical SQLite catalog from a clean database with the SQL listing below and with independent upgrades from populated v1 and v2 databases. The comparisons require exact agreement on tables, constraints, foreign key actions, virtual tables, indexes including partial-index predicates, and triggers.
+
+A v4 upgrade classifies each stored description with Rust `trim().is_empty()`, just like a fresh scan. A blank entry remains active for pull and can shadow a lower-priority entry. If the active catalog changes, the migration advances the revision and updates session bindings and native origins in the same transaction. A count-only upgrade preserves the revision.
+
+Both migration and publication start with zero token counts. One scan of `SELECT doc FROM skills_fts_vocab` accumulates counts by row ID. A prepared update writes each nonzero count once, leaving documents with no tokens at zero.
 
 Key design rules:
 - **Scoped catalog identity:** Global `~/.agents` and project `.agents` skills with the same `skill_id` coexist safely without colliding on `UNIQUE(skill_id)`. Every skill row is keyed by `(scope_root_id, skill_id)`.
@@ -124,6 +128,8 @@ CREATE TABLE skills (
     is_muted            INTEGER NOT NULL DEFAULT 0,
     mtime_ns            INTEGER NOT NULL,
     indexed_at_ms       INTEGER NOT NULL,
+    indexed_token_count INTEGER NOT NULL DEFAULT 0,
+    is_recommendable    INTEGER NOT NULL DEFAULT 1,
     UNIQUE (scope_root_id, skill_id),
     UNIQUE (scope_root_id, canonical_dir)
 );
@@ -141,12 +147,14 @@ CREATE VIRTUAL TABLE skills_fts USING fts5(
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
+CREATE VIRTUAL TABLE skills_fts_vocab USING fts5vocab(skills_fts, instance);
+
 CREATE TRIGGER trg_skills_fts_insert AFTER INSERT ON skills BEGIN
     INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text)
     VALUES (new.rowid_id, new.scope_root_id, new.skill_id, new.name, new.description,
             new.search_keywords, new.search_headings, new.search_body);
 END;
-CREATE TRIGGER trg_skills_fts_update AFTER UPDATE ON skills BEGIN
+CREATE TRIGGER trg_skills_fts_update AFTER UPDATE OF scope_root_id, skill_id, name, description, search_keywords, search_headings, search_body ON skills BEGIN
     DELETE FROM skills_fts WHERE rowid = old.rowid_id;
     INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text)
     VALUES (new.rowid_id, new.scope_root_id, new.skill_id, new.name, new.description,

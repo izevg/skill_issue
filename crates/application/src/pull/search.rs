@@ -2,14 +2,15 @@
 
 mod fallback;
 
-use fallback::{lexical_fallback, map_search_error};
+use fallback::{lexical_fallback_direct, map_search_error};
 use skill_issue_domain::activation::Tier;
 use skill_issue_domain::governor::OperationScope;
 use skill_issue_domain::session::{BindingStatus, SessionRef};
 
 use crate::ApplicationError;
 use crate::ports::{
-    DebitSessionFence, GlobalConfig, IndexedSkillRecord, SessionSnapshot, SystemOneEndpointConfig,
+    DebitSessionFence, GlobalConfig, IndexedSkillRecord, RetrievalSkill, SessionSnapshot,
+    SystemOneEndpointConfig,
 };
 use crate::scoring::{
     BatchRequest, BatchRunOutput, ScoringDeps, load_scoped_config, pack_approved_state,
@@ -155,23 +156,36 @@ pub(super) fn hit_from_record(
     }
 }
 
-fn filter_eligible(
+fn is_delivered(snapshot: Option<&SessionSnapshot>, rec: &RetrievalSkill) -> bool {
+    snapshot.is_some_and(|snap| {
+        snap.bindings
+            .iter()
+            .any(|b| b.key == rec.key && b.status == BindingStatus::Delivered)
+    })
+}
+
+pub(super) fn filter_semantic_eligible(
     snapshot: Option<&SessionSnapshot>,
     req: &SearchRequest,
-    raw: Vec<IndexedSkillRecord>,
-) -> Vec<IndexedSkillRecord> {
-    if req.include_delivered {
-        return raw;
-    }
-    let Some(snap) = snapshot else {
-        return raw;
-    };
+    raw: Vec<RetrievalSkill>,
+) -> Vec<RetrievalSkill> {
     raw.into_iter()
         .filter(|rec| {
-            !snap
-                .bindings
-                .iter()
-                .any(|b| b.key == rec.key && b.status == BindingStatus::Delivered)
+            crate::scoring::key_builder::is_semantic_eligible(rec)
+                && (req.include_delivered || !is_delivered(snapshot, rec))
+        })
+        .collect()
+}
+
+pub(super) fn filter_pull_eligible(
+    snapshot: Option<&SessionSnapshot>,
+    req: &SearchRequest,
+    raw: Vec<RetrievalSkill>,
+) -> Vec<RetrievalSkill> {
+    raw.into_iter()
+        .filter(|rec| {
+            crate::scoring::key_builder::is_lexical_pull_eligible(rec)
+                && (req.include_delivered || !is_delivered(snapshot, rec))
         })
         .collect()
 }
@@ -229,7 +243,7 @@ struct SemanticSearchInput<'a> {
     snapshot: Option<&'a SessionSnapshot>,
     catalog_rev: u64,
     req: &'a SearchRequest,
-    eligible: Vec<IndexedSkillRecord>,
+    eligible: Vec<RetrievalSkill>,
 }
 
 fn execute_semantic_search(
@@ -244,7 +258,8 @@ fn execute_semantic_search(
         &input.req.project_root,
         &input.req.query,
         input.cfg.shortlist_max,
-        input.eligible.clone(),
+        input.catalog_rev,
+        input.eligible,
     )?;
     if selected.is_empty() {
         return Ok(SearchResponse {
@@ -301,7 +316,7 @@ fn execute_semantic_search(
     );
     match outcome {
         Ok(out) => build_search_results(input.cfg, input.snapshot, input.req, &selected, out),
-        Err(err) => map_search_error(deps, input.snapshot, input.req, &input.eligible, err),
+        Err(err) => map_search_error(deps, input.snapshot, input.req, input.catalog_rev, err),
     }
 }
 
@@ -336,18 +351,18 @@ pub fn search_skills(
         snap.session.scope.project_root.as_str()
     });
     let cfg = load_scoped_config(deps.config, project)?;
+    if req.offline || !cfg.scorer_enabled {
+        return lexical_fallback_direct(deps, snapshot.as_ref(), req, "scorer_disabled");
+    }
     let (catalog_rev, visible) = match snapshot.as_ref() {
-        Some(snapshot) => (
-            snapshot.catalog_revision,
+        Some(snap) => (
+            snap.catalog_revision,
             deps.store
-                .list_eligible_skills_at_revision(project, snapshot.catalog_revision)?,
+                .list_session_skills_at_revision(&snap.session, snap.catalog_revision)?,
         ),
         None => deps.store.list_eligible_skills_with_revision(project)?,
     };
-    let eligible = filter_eligible(snapshot.as_ref(), req, visible);
-    if req.offline || !cfg.scorer_enabled {
-        return lexical_fallback(deps, snapshot.as_ref(), req, &eligible, "scorer_disabled");
-    }
+    let eligible = filter_semantic_eligible(snapshot.as_ref(), req, visible);
     execute_semantic_search(
         deps,
         SemanticSearchInput {

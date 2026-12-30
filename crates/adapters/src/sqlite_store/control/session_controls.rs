@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use skill_issue_application::{
     ApplicationError,
-    ports::{IndexedSkillRecord, LifecycleCommitOutcome, LifecycleTransition, SessionEventMeta},
+    ports::{LifecycleCommitOutcome, LifecycleTransition, RetrievalSkill, SessionEventMeta},
 };
 use skill_issue_domain::session::SessionRef;
 
@@ -92,7 +92,7 @@ pub(in crate::sqlite_store) fn session_skills(
     db: &Connection,
     target: &SessionRef,
     revision: u64,
-) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+) -> Result<Vec<RetrievalSkill>, ApplicationError> {
     if catalog::revision(db)? != revision {
         return Err(ApplicationError::SessionBindingConflict(
             "Catalog revision changed".into(),
@@ -102,7 +102,7 @@ pub(in crate::sqlite_store) fn session_skills(
         settings(db, &session::pk(&target.key), target.generation)?.ok_or_else(|| {
             ApplicationError::SessionBindingConflict("Session generation changed".into())
         })?;
-    let mut skills = catalog::eligible(db, &target.scope.project_root)?;
+    let mut skills = catalog::winners(db, &target.scope.project_root, false)?;
     for skill in &mut skills {
         let key = skill.key.slot_id();
         skill.pinned |= settings.pinned.contains(&key);

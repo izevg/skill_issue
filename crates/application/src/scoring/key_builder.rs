@@ -1,18 +1,23 @@
 //! Pure builders for `AbstractCacheKey`, redacted opaque handles, and canonical wire bodies.
 
-use std::collections::BTreeMap;
+mod selection;
+pub(crate) use selection::hydrate_selection;
+pub use selection::{
+    is_lexical_pull_eligible, is_semantic_eligible, record_to_shortlist, score_lexical_candidates,
+    score_lexical_candidates_at_revision, select_semantic_shortlist,
+};
 
 use skill_issue_domain::governor::{AbstractCacheKey, ChoiceGroup, OrderedCandidateKey};
 use skill_issue_domain::retrieval::{
-    ApprovedContext, JudgeContextInput, JudgeStateError, ShortlistCandidate,
-    normalize_lexical_scores, pack_judge_state_with_signals, redact_secrets,
+    ApprovedContext, JudgeContextInput, JudgeStateError, pack_judge_state_with_signals,
+    redact_secrets,
 };
 use skill_issue_domain::session::SessionRef;
 
 use crate::ApplicationError;
 use crate::ports::{
     ConfigPort, EndpointPrivacyPolicy, GlobalConfig, IndexedSkillRecord, ScoredCandidateItem,
-    StateStorePort, SystemOneEndpointConfig,
+    SystemOneEndpointConfig,
 };
 
 /// Cache schema version stored in `AbstractCacheKey` (v2: injective scope & group-joined choice).
@@ -268,41 +273,6 @@ pub fn load_scoped_config(
     Ok(cfg)
 }
 
-/// Converts an indexed skill record into a Stage 1 `ShortlistCandidate`.
-pub fn record_to_shortlist(rec: &IndexedSkillRecord) -> ShortlistCandidate {
-    ShortlistCandidate {
-        scope_root_id: rec.key.scope_root_id.clone(),
-        skill_id: rec.key.skill_id.clone(),
-        name: rec.name.clone(),
-        description: rec.description.clone(),
-        keywords: rec.keywords.clone(),
-        lex_score_bps: 0,
-        has_raw_positive_hit: false,
-    }
-}
-
-/// Joins eligible records with FTS5/BM25 lexical evidence and normalizes scores.
-pub fn score_lexical_candidates(
-    store: &dyn StateStorePort,
-    project_root: &str,
-    query: &str,
-    eligible: &[IndexedSkillRecord],
-) -> Result<Vec<ShortlistCandidate>, ApplicationError> {
-    let hits = store.query_lexical_candidates(project_root, query)?;
-    let ev_map: BTreeMap<_, _> = hits
-        .into_iter()
-        .map(|h| (h.record.key.slot_id(), h.evidence))
-        .collect();
-    let pairs: Vec<_> = eligible
-        .iter()
-        .map(|r| {
-            let ev = ev_map.get(&r.key.slot_id()).copied().unwrap_or_default();
-            (record_to_shortlist(r), ev)
-        })
-        .collect();
-    Ok(normalize_lexical_scores(query, &pairs, false)?)
-}
-
 /// Judge state produced by the domain privacy projection.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApprovedJudgeState {
@@ -370,35 +340,4 @@ pub fn pack_approved_state(
         policy: privacy.clone(),
         used_read_domains,
     })
-}
-
-/// Selects the real Stage 1 workload for an online semantic batch.
-pub(crate) fn select_semantic_shortlist(
-    store: &dyn StateStorePort,
-    project_root: &str,
-    query: &str,
-    shortlist_max: usize,
-    records: Vec<IndexedSkillRecord>,
-) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
-    use skill_issue_domain::retrieval::{ShortlistOutcome, Stage1Mode, select_shortlist};
-
-    let inputs = if records.len() <= NOUL_CHUNK_SIZE {
-        records.iter().map(record_to_shortlist).collect()
-    } else {
-        score_lexical_candidates(store, project_root, query, &records)?
-    };
-    let chosen = match select_shortlist(query, &inputs, shortlist_max, Stage1Mode::OnlineSemantic) {
-        ShortlistOutcome::FullPassThrough(items)
-        | ShortlistOutcome::Shortlisted(items)
-        | ShortlistOutcome::LexicalHits(items) => items,
-        ShortlistOutcome::EmptyLexical => Vec::new(),
-    };
-    let mut records: BTreeMap<_, _> = records
-        .into_iter()
-        .map(|rec| (rec.key.slot_id(), rec))
-        .collect();
-    Ok(chosen
-        .into_iter()
-        .filter_map(|candidate| records.remove(&(candidate.scope_root_id, candidate.skill_id)))
-        .collect())
 }

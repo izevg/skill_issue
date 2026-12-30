@@ -1,236 +1,369 @@
-/-!
-Deterministic integer basis-point ranking, tie-breaking, and shortlist proofs.
-Covers THM-RANK-01, THM-RANK-02, THM-RANK-03.
-Matches docs/specs/core/activation-and-formal-invariants.md section 2.
--/
+import SkillIssueFormal.Activation.Ranking.Modes
 
 namespace SkillIssueFormal.Activation
 
-structure RankItem where
-  scopeRootId : Nat
-  skillId : Nat
-  scoreBps : Nat
+/-- One concept's occurrences in the five indexed fields of a document. -/
+structure FieldCounts where
+  name : Nat := 0
+  description : Nat := 0
+  keywords : Nat := 0
+  headings : Nat := 0
+  body : Nat := 0
 deriving BEq, DecidableEq, Repr
 
-def keyOf (a : RankItem) : Nat × Nat := (a.scopeRootId, a.skillId)
+/-- Scoped catalog row carrying precedence, active vs recommendable flags, and token statistics. -/
+structure ScopedRow where
+  projectVisible : Bool
+  active : Bool
+  recommendable : Bool
+  priority : Nat
+  scopeRootId : Nat
+  skillId : Nat
+  relPath : Nat
+  tokenLen : Nat
+  muted : Bool
+  workflowOnly : Bool
+  delivered : Bool
+  counts : List FieldCounts
+deriving BEq, DecidableEq, Repr
 
-def rankLtProp (a b : RankItem) : Prop :=
-  a.scoreBps > b.scoreBps ∨
-  (a.scoreBps = b.scoreBps ∧
-    (a.scopeRootId < b.scopeRootId ∨
-      (a.scopeRootId = b.scopeRootId ∧ a.skillId < b.skillId)))
-
-def rankLt (a b : RankItem) : Bool :=
-  if a.scoreBps > b.scoreBps then true
-  else if a.scoreBps < b.scoreBps then false
+/-- Deterministic precedence comparator (`priority DESC, scopeRootId ASC, relPath ASC`). -/
+def winnerBetter (a b : ScopedRow) : Bool :=
+  if a.priority > b.priority then true
+  else if a.priority < b.priority then false
   else if a.scopeRootId < b.scopeRootId then true
   else if a.scopeRootId > b.scopeRootId then false
-  else decide (a.skillId < b.skillId)
+  else decide (a.relPath < b.relPath)
 
-theorem rankLt_iff (a b : RankItem) : rankLt a b = true ↔ rankLtProp a b := by
-  unfold rankLt rankLtProp
-  by_cases h1 : a.scoreBps > b.scoreBps
-  · simp [h1]
-  · by_cases h2 : a.scoreBps < b.scoreBps
-    · simp [h1, h2]
-      omega
-    · have heq : a.scoreBps = b.scoreBps := by omega
-      simp [heq]
-      by_cases h3 : a.scopeRootId < b.scopeRootId
-      · simp [h3]
-      · by_cases h4 : a.scopeRootId > b.scopeRootId
-        · simp [h3]
-          omega
-        · have heq2 : a.scopeRootId = b.scopeRootId := by omega
-          simp [heq2]
+/-- Inserts one active visible row into a skillId-sorted winner list, keeping the winning row. -/
+def upsertWinner (r : ScopedRow) : List ScopedRow → List ScopedRow
+  | [] => [r]
+  | w :: ws =>
+      if r.skillId = w.skillId then
+        (if winnerBetter r w then r else w) :: ws
+      else if r.skillId < w.skillId then
+        r :: w :: ws
+      else
+        w :: upsertWinner r ws
 
-theorem rankLtProp_irrefl (a : RankItem) : ¬ rankLtProp a a := by
-  unfold rankLtProp
-  omega
+/-- Single visible winner population `V` resolved strictly over `projectVisible && active`. -/
+def resolveWinners (rows : List ScopedRow) : List ScopedRow :=
+  (rows.filter (fun r => r.projectVisible && r.active)).foldl
+    (fun acc r => upsertWinner r acc) []
 
-theorem rankLtProp_trans {a b c : RankItem}
-    (hab : rankLtProp a b) (hbc : rankLtProp b c) : rankLtProp a c := by
-  unfold rankLtProp at *
-  omega
+def scopedDocCount (v : List ScopedRow) : Nat := v.length
+def scopedTotalTokens (v : List ScopedRow) : Nat := (v.map (·.tokenLen)).sum
+def weightedTf (r : ScopedRow) (concept : Nat) : Nat :=
+  let f := r.counts[concept]?.getD {}
+  8*f.name + 3*f.description + 5*f.keywords + 4*f.headings + f.body
 
-theorem rankLtProp_trichotomy {a b : RankItem} (hkey : keyOf a ≠ keyOf b) :
-    rankLtProp a b ∨ rankLtProp b a := by
-  unfold keyOf rankLtProp at *
-  by_cases hs : a.scoreBps = b.scoreBps
-  · by_cases hr : a.scopeRootId = b.scopeRootId
-    · have hsk : a.skillId ≠ b.skillId := by
-        intro h
-        exact hkey (by rw [hr, h])
-      omega
-    · omega
-  · omega
+def scopedDf (v : List ScopedRow) (concept : Nat) : Nat :=
+  (v.filter (fun r => decide (0 < weightedTf r concept))).length
 
-def insertRanked (x : RankItem) : List RankItem → List RankItem
-  | [] => [x]
-  | y :: ys =>
-      if rankLt x y then x :: y :: ys
-      else y :: insertRanked x ys
+def eligible (online includeDelivered : Bool) (r : ScopedRow) : Bool :=
+  r.active && (!online || r.recommendable) && !r.muted && !r.workflowOnly &&
+    (includeDelivered || !r.delivered)
 
-def rank : List RankItem → List RankItem
-  | [] => []
-  | x :: xs => insertRanked x (rank xs)
+private theorem upsertWinner_mem_skillId {r : ScopedRow} {ws : List ScopedRow} {z : ScopedRow}
+    (hz : z ∈ upsertWinner r ws) :
+    z.skillId = r.skillId ∨ ∃ y, y ∈ ws ∧ z.skillId = y.skillId := by
+  induction ws with
+  | nil =>
+      simp [upsertWinner] at hz
+      left; rw [hz]
+  | cons w ws ih =>
+      unfold upsertWinner at hz
+      split at hz
+      case isTrue hEq =>
+        rcases List.mem_cons.mp hz with hhead | htail
+        · subst hhead
+          split
+          · left; rfl
+          · right; exact ⟨w, List.mem_cons_self .., rfl⟩
+        · right; exact ⟨z, List.mem_cons_of_mem w htail, rfl⟩
+      case isFalse hNe =>
+        split at hz
+        case isTrue hLt =>
+          rcases List.mem_cons.mp hz with hhead | htail
+          · subst hhead; left; rfl
+          · right; exact ⟨z, htail, rfl⟩
+        case isFalse hGt =>
+          rcases List.mem_cons.mp hz with hhead | htail
+          · right; exact ⟨w, List.mem_cons_self .., by rw [hhead]⟩
+          · rcases ih htail with h1 | ⟨y, hy, h2⟩
+            · left; exact h1
+            · right; exact ⟨y, List.mem_cons_of_mem w hy, h2⟩
 
-def shortlist (xs : List RankItem) (k : Nat) : List RankItem :=
-  (rank xs).take k
-
-/-- Exact integer half-up quantization of `num / den` into basis points `[0..10000]`. -/
-def quantizeRationalBps (num : Int) (den : Int) : Nat :=
-  if den ≤ 0 then 0
-  else
-    let clamped := if num ≤ 0 then 0 else if num ≥ den then den else num
-    ((2 * 10000 * clamped + den) / (2 * den)).toNat
-
-/-- Signed zero (`-0.0` and `+0.0` share `num = 0, den > 0`) quantizes to `0`. -/
-theorem quantize_zero_bps (den : Int) (hden : den > 0) :
-    quantizeRationalBps 0 den = 0 := by
-  unfold quantizeRationalBps
-  have hnotle : ¬ (den ≤ 0) := by omega
-  simp [hnotle]
-  have hdiv : den / (2 * den) = 0 := Int.ediv_eq_zero_of_lt (by omega) (by omega)
-  simp [hdiv]
-
-theorem insertRanked_perm (x : RankItem) (xs : List RankItem) :
-    (insertRanked x xs).Perm (x :: xs) := by
-  induction xs with
-  | nil => simp [insertRanked]
-  | cons y ys ih =>
-      unfold insertRanked
-      split
-      · exact List.Perm.refl _
-      · exact (List.Perm.cons y ih).trans (List.Perm.swap x y ys)
-
-theorem rank_perm (xs : List RankItem) : (rank xs).Perm xs := by
-  induction xs with
-  | nil => simp [rank]
-  | cons x xs ih =>
-      exact (insertRanked_perm x (rank xs)).trans (List.Perm.cons x ih)
-
-private theorem insertRanked_pairwise {x : RankItem} {xs : List RankItem}
-    (hs : xs.Pairwise rankLtProp) (huniq : ∀ y, y ∈ xs → keyOf x ≠ keyOf y) :
-    (insertRanked x xs).Pairwise rankLtProp := by
-  induction xs with
-  | nil => simp [insertRanked]
-  | cons y ys ih =>
+private theorem upsertWinner_sorted {r : ScopedRow} {ws : List ScopedRow}
+    (hs : ws.Pairwise (fun a b => a.skillId < b.skillId)) :
+    (upsertWinner r ws).Pairwise (fun a b => a.skillId < b.skillId) := by
+  induction ws with
+  | nil => simp [upsertWinner]
+  | cons w ws ih =>
       rw [List.pairwise_cons] at hs
-      unfold insertRanked
+      unfold upsertWinner
       split
-      case isTrue hlt =>
-        rw [rankLt_iff] at hlt
+      case isTrue hEq =>
         rw [List.pairwise_cons]
-        refine ⟨?_, List.pairwise_cons.mpr hs⟩
+        refine ⟨?_, hs.2⟩
         intro z hz
-        rcases List.mem_cons.mp hz with rfl | hz'
-        · exact hlt
-        · exact rankLtProp_trans hlt (hs.1 z hz')
-      case isFalse hnot =>
-        have hlt_yx : rankLtProp y x := by
-          have hne : keyOf x ≠ keyOf y := huniq y (List.mem_cons_self ..)
-          rcases rankLtProp_trichotomy hne with hxy | hyx
-          · exact False.elim (hnot ((rankLt_iff x y).mpr hxy))
-          · exact hyx
-        rw [List.pairwise_cons]
-        refine ⟨?_, ih hs.2 (fun z hz => huniq z (List.mem_cons_of_mem y hz))⟩
-        intro z hz
-        have hzmem : z ∈ x :: ys := (insertRanked_perm x ys).subset hz
-        rcases List.mem_cons.mp hzmem with rfl | hz'
-        · exact hlt_yx
-        · exact hs.1 z hz'
+        have hlt := hs.1 z hz
+        split <;> omega
+      case isFalse hNe =>
+        split
+        case isTrue hLt =>
+          rw [List.pairwise_cons]
+          refine ⟨?_, List.pairwise_cons.mpr hs⟩
+          intro z hz
+          rcases List.mem_cons.mp hz with rfl | hz'
+          · exact hLt
+          · exact Nat.lt_trans hLt (hs.1 z hz')
+        case isFalse hGt =>
+          rw [List.pairwise_cons]
+          refine ⟨?_, ih hs.2⟩
+          intro z hz
+          rcases upsertWinner_mem_skillId hz with hzr | ⟨y, hy, hzy⟩
+          · omega
+          · rw [hzy]; exact hs.1 y hy
 
-theorem rank_pairwise {xs : List RankItem} (hnodup : (xs.map keyOf).Nodup) :
-    (rank xs).Pairwise rankLtProp := by
-  induction xs with
-  | nil => simp [rank]
-  | cons x xs ih =>
-      simp only [List.map_cons, List.nodup_cons] at hnodup
-      refine insertRanked_pairwise (ih hnodup.2) ?_
-      intro y hy hEq
-      have hy' : y ∈ xs := (rank_perm xs).subset hy
-      exact hnodup.1 (by rw [hEq]; exact List.mem_map_of_mem (f := keyOf) hy')
+private theorem foldl_upsert_sorted (rs init : List ScopedRow)
+    (hs : init.Pairwise (fun a b => a.skillId < b.skillId)) :
+    (rs.foldl (fun acc r => upsertWinner r acc) init).Pairwise (fun a b => a.skillId < b.skillId) := by
+  induction rs generalizing init with
+  | nil => exact hs
+  | cons r rs ih =>
+      exact ih (upsertWinner r init) (upsertWinner_sorted hs)
 
-private theorem pairwise_perm_eq {xs ys : List RankItem}
-    (hperm : xs.Perm ys)
-    (hx : xs.Pairwise rankLtProp) (hy : ys.Pairwise rankLtProp) : xs = ys := by
-  induction xs generalizing ys with
-  | nil => exact (hperm.nil_eq)
-  | cons a xs ih =>
-      cases ys with
-      | nil => cases hperm.length_eq
-      | cons b ys =>
-          rw [List.pairwise_cons] at hx hy
-          have hab : a = b := by
-            by_cases hne : a = b
-            · exact hne
-            · have ha_mem : a ∈ b :: ys := hperm.subset (List.mem_cons_self ..)
-              have hb_mem : b ∈ a :: xs := hperm.symm.subset (List.mem_cons_self ..)
-              have ha_ys : a ∈ ys := by
-                rcases List.mem_cons.mp ha_mem with h | h
-                · exact absurd h hne
-                · exact h
-              have hb_xs : b ∈ xs := by
-                rcases List.mem_cons.mp hb_mem with h | h
-                · exact absurd h.symm hne
-                · exact h
-              exact False.elim (rankLtProp_irrefl a (rankLtProp_trans (hx.1 b hb_xs) (hy.1 a ha_ys)))
-          subst hab
-          congr 1
-          exact ih (List.Perm.cons_inv hperm) hx.2 hy.2
+theorem resolveWinners_sorted (rows : List ScopedRow) :
+    (resolveWinners rows).Pairwise (fun a b => a.skillId < b.skillId) :=
+  foldl_upsert_sorted _ [] List.Pairwise.nil
 
-/--
-THM-RANK-01: Strict determinism (permutation invariance) on inputs with unique scoped keys.
--/
-theorem THM_RANK_01 (xs ys : List RankItem)
-    (hperm : xs.Perm ys)
-    (hnodup : (xs.map keyOf).Nodup) :
-    rank xs = rank ys := by
-  have hnodup_y : (ys.map keyOf).Nodup := (hperm.map keyOf).nodup_iff.mp hnodup
-  exact pairwise_perm_eq
-    ((rank_perm xs).trans (hperm.trans (rank_perm ys).symm))
-    (rank_pairwise hnodup)
-    (rank_pairwise hnodup_y)
+private theorem upsertWinner_shadowed_eq {r : ScopedRow} {ws : List ScopedRow}
+    (hs : ws.Pairwise (fun a b => a.skillId < b.skillId))
+    (hshad : ∃ w, w ∈ ws ∧ w.skillId = r.skillId ∧ winnerBetter r w = false) :
+    upsertWinner r ws = ws := by
+  induction ws with
+  | nil =>
+      rcases hshad with ⟨w, hw, _⟩
+      cases hw
+  | cons w0 ws ih =>
+      rw [List.pairwise_cons] at hs
+      rcases hshad with ⟨w, hw, hEq, hNotBetter⟩
+      rcases List.mem_cons.mp hw with rfl | hw'
+      · unfold upsertWinner
+        simp [hEq, hNotBetter]
+      · have hlt : w0.skillId < r.skillId := by
+          have := hs.1 w hw'
+          omega
+        have hne : ¬ (r.skillId = w0.skillId) := by omega
+        have hnlt : ¬ (r.skillId < w0.skillId) := by omega
+        unfold upsertWinner
+        simp only [hne, ↓reduceIte, hnlt]
+        congr 1
+        exact ih hs.2 ⟨w, hw', hEq, hNotBetter⟩
 
-private theorem pairwise_adj {xs : List RankItem} (hp : xs.Pairwise rankLtProp) :
-    ∀ i (hi : i + 1 < xs.length), rankLtProp xs[i] xs[i + 1] := by
-  induction xs with
-  | nil => intro i hi; simp at hi
-  | cons a xs ih =>
-      rw [List.pairwise_cons] at hp
-      intro i hi
-      cases i with
-      | zero =>
-          simp at hi ⊢
-          exact hp.1 xs[0] (List.getElem_mem hi)
-      | succ j =>
-          simp at hi ⊢
-          exact ih hp.2 j (by omega)
+private theorem foldl_upsert_shadowed_eq (extra ws : List ScopedRow)
+    (hs : ws.Pairwise (fun a b => a.skillId < b.skillId))
+    (hshad : ∀ r, r ∈ extra → ∃ w, w ∈ ws ∧ w.skillId = r.skillId ∧ winnerBetter r w = false) :
+    extra.foldl (fun acc r => upsertWinner r acc) ws = ws := by
+  induction extra with
+  | nil => rfl
+  | cons r rs ih =>
+      simp only [List.foldl_cons]
+      have h1 : upsertWinner r ws = ws :=
+        upsertWinner_shadowed_eq hs (hshad r (List.mem_cons_self ..))
+      rw [h1]
+      exact ih (fun x hx => hshad x (List.mem_cons_of_mem r hx))
 
-/--
-THM-RANK-02: Every adjacent pair in `rank xs` strictly obeys integer basis-point order
-with `(scopeRootId, skillId)` tie-breaking, and signed zero quantizes to `0`.
--/
-theorem THM_RANK_02 (xs : List RankItem) (hnodup : (xs.map keyOf).Nodup) :
-    (∀ i (hi : i + 1 < (rank xs).length), rankLtProp (rank xs)[i] (rank xs)[i + 1]) ∧
-    (∀ den : Int, den > 0 → quantizeRationalBps 0 den = 0) :=
-  ⟨pairwise_adj (rank_pairwise hnodup), quantize_zero_bps⟩
+def slot (r : ScopedRow) := (r.scopeRootId, r.skillId)
 
-/--
-THM-RANK-03: Shortlist length bound and exact small-catalog preservation.
--/
-theorem THM_RANK_03 (xs : List RankItem) (k : Nat) :
-    (shortlist xs k).length ≤ min xs.length k ∧
-    (xs.length ≤ k → ∀ x, x ∈ xs → x ∈ shortlist xs k) := by
-  have hlen : (rank xs).length = xs.length := (rank_perm xs).length_eq
-  constructor
-  · simp [shortlist, hlen]
+private theorem better_spec (x y : ScopedRow) : winnerBetter x y = true ↔
+      x.priority > y.priority ∨ (x.priority = y.priority ∧
+      (x.scopeRootId < y.scopeRootId ∨
+        (x.scopeRootId = y.scopeRootId ∧ x.relPath < y.relPath))) := by
+    unfold winnerBetter
+    (repeat' split) <;> simp <;> omega
+
+private theorem choose_swap (a b w : ScopedRow) (h : a.scopeRootId ≠ b.scopeRootId) :
+    (if winnerBetter a (if winnerBetter b w then b else w) then a
+      else (if winnerBetter b w then b else w)) =
+    (if winnerBetter b (if winnerBetter a w then a else w) then b
+      else (if winnerBetter a w then a else w)) := by
+  simp only [better_spec]
+  (repeat' split) <;> first | rfl | omega
+
+private theorem upsert_swap (a b : ScopedRow) (hne : slot a ≠ slot b)
+    (ws : List ScopedRow) :
+    upsertWinner a (upsertWinner b ws) = upsertWinner b (upsertWinner a ws) := by
+  have diff : a.scopeRootId ≠ b.scopeRootId ∨ a.skillId ≠ b.skillId := by
+    simp [slot] at hne
     omega
-  · intro hle x hx
-    unfold shortlist
-    have htake : (rank xs).take k = rank xs := List.take_of_length_le (by omega)
-    rw [htake]
-    exact (rank_perm xs).symm.subset hx
+  have cmp : a.skillId = b.skillId → (winnerBetter a b = true ↔ ¬winnerBetter b a = true) := by
+    simp only [better_spec]
+    omega
+  induction ws with
+  | nil =>
+    simp only [upsertWinner]
+    by_cases h : a.skillId = b.skillId
+    · simp only [h, ↓reduceIte, List.cons.injEq, and_true]
+      simp [cmp h]
+      cases winnerBetter b a <;> rfl
+    · (repeat' split) <;> first | rfl | omega
+  | cons w ws ih =>
+    by_cases ha : a.skillId = w.skillId
+    · by_cases hb : b.skillId = w.skillId
+      · have hr : a.scopeRootId ≠ b.scopeRootId := by omega
+        have pre : ∀ r : ScopedRow, r.skillId = w.skillId →
+            (if winnerBetter r w then r else w).skillId = w.skillId := by
+          intro r h
+          split <;> simp_all only
+        simp only [upsertWinner, ha, hb, pre a ha, pre b hb, ↓reduceIte]
+        rw [choose_swap a b w hr]
+      · simp only [upsertWinner]
+        (repeat' split) <;> simp only [upsertWinner] <;> (repeat' split) <;> first | rfl | omega | grind
+    · simp only [upsertWinner]
+      (repeat' split) <;> simp only [upsertWinner] <;> (repeat' split) <;> first | rfl | omega | grind
+
+private theorem unique_slot {rows : List ScopedRow} (valid : (rows.map slot).Nodup)
+    {a b : ScopedRow} (ha : a ∈ rows) (hb : b ∈ rows) (eq : slot a = slot b) : a = b := by
+  induction rows with
+  | nil => cases ha
+  | cons x xs ih =>
+    simp only [List.map_cons, List.nodup_cons] at valid
+    rcases List.mem_cons.mp ha with rfl | hax <;> rcases List.mem_cons.mp hb with rfl | hbx
+    · rfl
+    · exact False.elim (valid.1 (by rw [eq]; exact List.mem_map_of_mem hbx))
+    · exact False.elim (valid.1 (by rw [← eq]; exact List.mem_map_of_mem hax))
+    · exact ih valid.2 hax hbx
+
+theorem resolveWinners_perm {xs ys : List ScopedRow} (perm : xs.Perm ys)
+    (valid : (xs.map slot).Nodup) : resolveWinners xs = resolveWinners ys := by
+  unfold resolveWinners
+  apply (perm.filter _).foldl_eq'
+  intro x hx y hy acc
+  by_cases h : slot y = slot x
+  · rw [unique_slot valid (List.mem_filter.mp hy).1 (List.mem_filter.mp hx).1 h]
+  · exact upsert_swap y x h acc
+
+private theorem appended_noise
+    (rows noise : List ScopedRow)
+    (hNoise : ∀ n, n ∈ noise →
+      n.projectVisible = false ∨ n.active = false ∨
+      ∃ w, w ∈ resolveWinners rows ∧ w.skillId = n.skillId ∧ winnerBetter n w = false)
+    : resolveWinners (rows ++ noise) = resolveWinners rows := by
+    unfold resolveWinners
+    rw [List.filter_append, List.foldl_append]
+    apply foldl_upsert_shadowed_eq _ _ (resolveWinners_sorted rows)
+    intro r hr
+    have hmem := List.mem_filter.mp hr
+    rcases hNoise r hmem.1 with hvis | hact | hshad
+    · simp [hvis] at hmem
+    · simp [hact] at hmem
+    · exact hshad
+
+def evidence (v : List ScopedRow) (concepts : List Nat) (r : ScopedRow) : List (Nat × Nat) :=
+  (concepts.map (fun c => (weightedTf r c, scopedDf v c))).filter (fun e => decide (0 < e.1))
+
+/-- Only the logarithm and request-specific structural bonus are parameters.
+    The rational kernel uses the same length floors, saturation and half-up
+    normalization as Stage 1. Z3 bounds log values on the Rust fixtures. -/
+structure ScoreModel where
+  log : Rat → Rat
+  bonus : Nat × Nat → Rat
+
+def rawScore (model : ScoreModel) (v : List ScopedRow) (cs : List Nat) (r : ScopedRow) : Rat :=
+  let n : Rat := scopedDocCount v
+  let avg := max 1 ((scopedTotalTokens v : Rat) / n)
+  let norm := (6 / 5 : Rat) * (1 / 4 + 3 / 4 * max 1 (r.tokenLen : Rat) / avg)
+  let contribution := fun p : Nat × Nat =>
+    let tf : Rat := p.1
+    let df : Rat := p.2
+    let idf := model.log (1 + (n - df + 1 / 2) / (df + 1 / 2))
+    idf * (tf * (11 / 5) / (tf + norm))
+  model.bonus (slot r) + ((evidence v cs r).map contribution).sum
+
+def candidates (model : ScoreModel) (v : List ScopedRow) (cs : List Nat)
+    (online includeDelivered : Bool) : List Stage1Candidate :=
+  let rows := v.filter (eligible online includeDelivered)
+  let passThrough := online && decide (rows.length ≤ defaultShortlistMax)
+  let score := fun r => if passThrough then 0 else rawScore model v cs r
+  let base := (rows.map score).foldl max 1
+  rows.map fun r =>
+    let ratio := score r / base
+    let bps := quantizeRationalBps ratio.num ratio.den
+    ⟨⟨r.scopeRootId, r.skillId, bps⟩, decide (0 < score r)⟩
+
+private theorem projected_keys (model : ScoreModel) (v : List ScopedRow) (cs : List Nat)
+    (online d : Bool) :
+    (candidates model v cs online d).map candKeyOf =
+      (v.filter (eligible online d)).map slot := by
+  simp [candidates, List.map_map, Function.comp_def, candKeyOf, keyOf, slot]
+
+private theorem projected_modes (rows : List ScopedRow) (model : ScoreModel)
+    (cs : List Nat) (online d terms : Bool) (k : Nat) :
+    let xs := candidates model (resolveWinners rows) cs online d
+    (xs.map candKeyOf).Nodup ∧ ModeGuarantees terms xs k := by
+  intro xs
+  have uniq : (xs.map candKeyOf).Nodup := by
+    unfold xs
+    rw [projected_keys, List.nodup_iff_pairwise_ne, List.pairwise_map]
+    apply ((resolveWinners_sorted rows).sublist List.filter_sublist).imp
+    intro a b h contra
+    have eq := congrArg Prod.snd contra
+    exact Nat.ne_of_lt h eq
+  exact ⟨uniq, THM_RANK_03_MODES terms xs k uniq⟩
+
+/-- THM-RANK-05. Arbitrary interleaving of distinct slots preserves winners,
+    per-concept evidence, controlled candidates, and both exact mode contracts. -/
+theorem THM_RANK_05_SCOPE_ISOLATION
+    (rows noise : List ScopedRow)
+    (hNoise : ∀ n, n ∈ noise →
+      n.projectVisible = false ∨ n.active = false ∨
+      ∃ w, w ∈ resolveWinners rows ∧ w.skillId = n.skillId ∧ winnerBetter n w = false)
+    (mixed : List ScopedRow) (perm : mixed.Perm (rows ++ noise))
+    (valid : (mixed.map slot).Nodup)
+    (model : ScoreModel) (cs : List Nat) (d hasTerms : Bool) (k limit : Nat) :
+    let v0 := resolveWinners rows
+    let v1 := resolveWinners mixed
+    let project := fun v online => candidates model v cs online d
+    v1 = v0 ∧
+    scopedDocCount v1 = scopedDocCount v0 ∧
+    scopedTotalTokens v1 = scopedTotalTokens v0 ∧
+    (∀ c, scopedDf v1 c = scopedDf v0 c) ∧
+    v1.map (evidence v1 cs) = v0.map (evidence v0 cs) ∧
+    (∀ online, v1.filter (eligible online d) = v0.filter (eligible online d) ∧
+      project v1 online = project v0 online ∧
+      (project v1 online).map candKeyOf = (v0.filter (eligible online d)).map slot ∧
+      ((project v1 online).map candKeyOf).Nodup ∧
+      ModeGuarantees hasTerms (project v1 online) k) ∧
+    selectShortlistOutcome hasTerms (project v1 true) k .onlineSemantic =
+      selectShortlistOutcome hasTerms (project v0 true) k .onlineSemantic ∧
+    selectShortlistOutcome hasTerms (project v1 false) k (.lexicalPull limit) =
+      selectShortlistOutcome hasTerms (project v0 false) k (.lexicalPull limit) ∧
+    (∀ w s, w ∈ v0 → w.recommendable = false → s.skillId = w.skillId → s.priority < w.priority →
+      resolveWinners (rows ++ [s]) = v0) := by
+  intro v0 v1 project
+  have hv : v1 = v0 := (resolveWinners_perm perm valid).trans (appended_noise rows noise hNoise)
+  rw [hv]
+  refine ⟨rfl, rfl, rfl, fun _ => rfl, rfl, ?_, rfl, rfl, ?_⟩
+  · intro online
+    exact ⟨rfl, rfl, projected_keys model v0 cs online d,
+      projected_modes rows model cs online d hasTerms k⟩
+  · intro w s hw _ hId hPri
+    have hNotBetter : winnerBetter s w = false := by
+      unfold winnerBetter
+      have h1 : ¬ (s.priority > w.priority) := by omega
+      have h2 : s.priority < w.priority := hPri
+      simp [h1, h2]
+    have hOne : resolveWinners (rows ++ [s]) = resolveWinners rows := by
+      unfold resolveWinners
+      rw [List.filter_append, List.foldl_append]
+      apply foldl_upsert_shadowed_eq _ _ (resolveWinners_sorted rows)
+      intro r hr
+      have hmem := List.mem_filter.mp hr
+      simp at hmem
+      rcases hmem with ⟨rfl, _⟩
+      exact ⟨w, hw, hId.symm, hNotBetter⟩
+    exact hOne
 
 end SkillIssueFormal.Activation

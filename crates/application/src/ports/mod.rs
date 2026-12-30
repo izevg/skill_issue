@@ -17,9 +17,9 @@ pub use storage::{
     LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit, LoadStageOutcome,
     LoadTerminalCommit, LoadedSkillContent, NativeReadCommit, PermitAdmission, PostDebitRequest,
     PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest, ResourceEntry,
-    RuntimeTelemetry, ScoredTurnCommit, ScorerCachePort, SemanticAnchor, SemanticControls,
-    SessionEventMeta, SessionSnapshot, SkillIssueRecord, SkippedTurnCommit, StateStorePort,
-    StoreHealth,
+    RetrievalSkill, RuntimeTelemetry, ScoredTurnCommit, ScorerCachePort, SemanticAnchor,
+    SemanticControls, SessionEventMeta, SessionSnapshot, SkillIssueRecord, SkippedTurnCommit,
+    StateStorePort, StoreHealth,
 };
 pub use system::{
     ArtifactStat, BackupCreateRequest, ClockPort, ConfigPort, GlobalConfig, GuardedReplaceRequest,

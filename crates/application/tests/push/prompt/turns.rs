@@ -105,3 +105,70 @@ fn unscored_drift_resets_ema_on_the_next_accepted_score() -> Result<(), String> 
     assert!(commit.consume_focus);
     Ok(())
 }
+
+fn send_with_excluded_65th(
+    excluded: skill_issue_application::ports::IndexedSkillRecord,
+) -> Result<(PushOutcome, Vec<String>), String> {
+    let mut records = make_many_records(64);
+    records.push(excluded);
+    let h = PushHarness::with_records(1_000, records)?;
+    h.scorer
+        .set_noul((0..64).collect(), MockScorer::score_single(0, 8_200));
+    let outcome = h.send("p1", "review changes", 1_000);
+    let queries = h.store.lexical_queries.borrow().clone();
+    Ok((outcome, queries))
+}
+
+#[test]
+fn muted_65th_item_preserves_64_item_push_passthrough_without_lexical_query() -> Result<(), String>
+{
+    // Arrange
+    let mut muted = make_skill_record("muted-65", "Muted 65th skill");
+    muted.muted = true;
+
+    // Act
+    let (outcome, queries) = send_with_excluded_65th(muted)?;
+
+    // Assert
+    assert!(matches!(outcome, PushOutcome::Recommended(_)));
+    assert!(queries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn workflow_only_65th_item_preserves_64_item_push_passthrough_without_lexical_query()
+-> Result<(), String> {
+    // Arrange
+    let mut wf = make_skill_record("wf-65", "Workflow 65th skill");
+    wf.workflow_only = true;
+
+    // Act
+    let (outcome, queries) = send_with_excluded_65th(wf)?;
+
+    // Assert
+    assert!(matches!(outcome, PushOutcome::Recommended(_)));
+    assert!(queries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stale_catalog_publish_during_large_push_shortlist_degrades_with_stale_fence()
+-> Result<(), String> {
+    // Arrange
+    let h = PushHarness::with_records(1_000, make_many_records(65))?;
+    h.store.semantic_conflict(1);
+
+    // Act
+    let outcome = h.send("p1", "review changes", 1_000);
+
+    // Assert
+    assert!(matches!(
+        outcome,
+        PushOutcome::Degraded {
+            reason: "stale_fence",
+            ..
+        }
+    ));
+    assert_eq!(h.scorer.total_posts(), 0);
+    Ok(())
+}

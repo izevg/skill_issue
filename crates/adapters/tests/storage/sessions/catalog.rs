@@ -1,9 +1,16 @@
-use std::collections::BTreeMap;
+#[path = "catalog/lexical.rs"]
+mod lexical;
+#[path = "catalog/precedence.rs"]
+mod precedence;
+#[path = "catalog/shortlist.rs"]
+mod shortlist;
+
+use std::{collections::BTreeMap, path::Path};
 
 use rusqlite::Connection;
 use skill_issue_application::{
     ApplicationError,
-    ports::{CatalogPublishRequest, RootKind, SkillIssueRecord, StateStorePort},
+    ports::{CatalogPublishRequest, RootKind, ScopedSkillRoot, SkillIssueRecord, StateStorePort},
 };
 use skill_issue_domain::{
     safety::{SkillIssueCode, SkillIssueSeverity},
@@ -159,8 +166,8 @@ pub(super) fn inspect_canonical_schema(db: &Connection) -> TestResult<CanonicalS
         .prepare(
             "SELECT type, name, sql FROM sqlite_master
              WHERE sql IS NOT NULL
-               AND name NOT LIKE 'sqlite_%'
-               AND name NOT LIKE 'skills_fts_%'
+               AND name NOT GLOB 'sqlite_*'
+               AND (name NOT GLOB 'skills_fts_*' OR sql LIKE 'CREATE VIRTUAL TABLE %')
              ORDER BY type, name",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -227,7 +234,7 @@ fn revision_guard_reports_a_session_binding_conflict() -> TestResult {
 }
 
 #[test]
-fn clean_v4_and_documented_ddl_match_canonically_including_predicates_and_triggers() -> TestResult {
+fn clean_v5_and_documented_ddl_match_canonically_including_predicates_and_triggers() -> TestResult {
     // Arrange
     let (_dir, store, _clock) = database()?;
     let clean_db = Connection::open(store.path())?;
@@ -238,11 +245,16 @@ fn clean_v4_and_documented_ddl_match_canonically_including_predicates_and_trigge
     let doc = inspect_canonical_schema(&doc_conn)?;
     let version: u64 = clean_db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     // Assert
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     assert_eq!(doc, clean);
     assert!(clean.indexes["idx_one_prompt_owner"].contains("WHERE scorer_owner IS NOT NULL"));
     assert!(!clean.tables.contains_key("touch_history"));
     assert!(clean.tables.contains_key("endpoint_clocks"));
+    assert!(clean.virtual_tables.contains_key("skills_fts"));
+    assert_eq!(
+        clean.virtual_tables["skills_fts_vocab"],
+        "CREATE VIRTUAL TABLE skills_fts_vocab USING fts5vocab(skills_fts, instance)"
+    );
     Ok(())
 }
 
@@ -265,5 +277,46 @@ fn punctuation_and_operator_words_are_safe_fts_inputs() -> TestResult {
     assert!(hits.into_iter().all(|hit| {
         hit.is_ok_and(|rows| rows.len() == 1 && rows[0].record.key.skill_id == "format")
     }));
+    Ok(())
+}
+
+pub(super) fn retrieval_root(
+    dir: &Path,
+    kind: RootKind,
+    id: &str,
+    priority: u16,
+    project: Option<&str>,
+) -> TestResult<ScopedSkillRoot> {
+    std::fs::create_dir_all(dir)?;
+    Ok(ScopedSkillRoot {
+        scope_root_id: id.into(),
+        scope_kind: kind,
+        project_key: project.map(str::to_owned),
+        priority,
+        root_path: dir.to_str().ok_or("Non-UTF-8 fixture path")?.into(),
+    })
+}
+
+pub(super) fn write_named_skill(dir: &Path, id: &str, desc: &str, body: &str) -> TestResult {
+    write_custom_skill(dir, id, id, desc, "database", body)
+}
+
+pub(super) fn write_custom_skill(
+    dir: &Path,
+    id: &str,
+    name: &str,
+    desc: &str,
+    keywords: &str,
+    body: &str,
+) -> TestResult {
+    let skill_dir = dir.join(id);
+    std::fs::create_dir_all(&skill_dir)?;
+    let kw_line = if keywords.is_empty() {
+        "keywords: []".to_string()
+    } else {
+        format!("keywords: [{keywords}]")
+    };
+    let text = format!("---\nname: '{name}'\ndescription: '{desc}'\n{kw_line}\n---\n{body}\n");
+    std::fs::write(skill_dir.join("SKILL.md"), text)?;
     Ok(())
 }

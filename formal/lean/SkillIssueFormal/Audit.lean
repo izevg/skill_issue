@@ -20,6 +20,8 @@ elab "#audit" decl:ident : command => do
 #audit SkillIssueFormal.Activation.THM_RANK_01
 #audit SkillIssueFormal.Activation.THM_RANK_02
 #audit SkillIssueFormal.Activation.THM_RANK_03
+#audit SkillIssueFormal.Activation.THM_RANK_03_MODES
+#audit SkillIssueFormal.Activation.THM_RANK_05_SCOPE_ISOLATION
 #audit SkillIssueFormal.Activation.prereq_visit_order_witness
 #audit SkillIssueFormal.Breaker.THM_CB_01
 #audit SkillIssueFormal.Breaker.THM_CB_02

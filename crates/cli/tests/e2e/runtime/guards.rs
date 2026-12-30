@@ -265,3 +265,32 @@ fn live_codex_hook_creates_session_scores_prompt_and_emits_recommendation() -> T
     );
     Ok(())
 }
+
+#[test]
+fn unreadable_commondir_reports_degraded_scope_only_on_stderr() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let gitdir = sandbox.path().join("private/.git/worktrees/test");
+    std::fs::create_dir_all(gitdir.join("commondir"))?;
+    std::fs::write(
+        sandbox.project().join(".git"),
+        format!("gitdir: {}", gitdir.display()),
+    )?;
+    let payload = json!({
+        "hook_event_name":"SessionStart", "session_id":"worktree-io",
+        "cwd": sandbox.project(), "source":"startup"
+    });
+    let mut cmd = sandbox.command();
+    cmd.args(["hook", "codex"]);
+
+    // Act
+    let out = run_input(cmd, &serde_json::to_vec(&payload)?)?;
+    let stderr = String::from_utf8(out.stderr)?;
+
+    // Assert
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(stderr.contains("git_scope_degraded stage=commondir_read"));
+    assert!(!stderr.contains("private"));
+    Ok(())
+}

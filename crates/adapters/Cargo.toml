@@ -29,6 +29,7 @@ rustix = { version = "1", features = ["fs"] }
 same-file = "1"
 
 [dev-dependencies]
+rusqlite = { version = "0.35", features = ["trace"] }
 skill-issue-harness.workspace = true
 
 [lints]

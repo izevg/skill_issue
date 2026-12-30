@@ -1,7 +1,7 @@
 use std::{
     env, fs,
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -117,7 +117,15 @@ pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
             update: None,
         },
     };
-    let parsed_event = adapter.parse_event(&payload).ok();
+    let parsed_event = match adapter.parse_event(&payload) {
+        Ok(event) => Some(event),
+        Err(error) => {
+            diagnostic(&format!(
+                "skill-issue: hook payload pre-parse failed: {error}"
+            ));
+            None
+        }
+    };
     let response = run_hook(adapter.as_ref(), &payload, &deps, |hint| {
         resolve_hook_evidence(&runtime, &deps.lifecycle, parsed_event.as_ref(), hint)
     });
@@ -137,7 +145,13 @@ fn resolve_hook_evidence(
     hint: &SessionHint,
 ) -> Option<HookEventEvidence> {
     let (host_id, key, scope) = build_hook_scope(hint)?;
-    let sessions = runtime.store.list_sessions().ok()?;
+    let sessions = match runtime.store.list_sessions() {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            diagnostic(&format!("skill-issue: hook session lookup failed: {error}"));
+            return None;
+        }
+    };
     let existing = sessions
         .iter()
         .find(|item| item.key == key && item.scope == scope)
@@ -149,7 +163,7 @@ fn resolve_hook_evidence(
         host_id,
         hint.child_id_opt.as_deref(),
     );
-    let now_ms = i64::try_from(runtime.clock.now_ms()).ok()?;
+    let now_ms = i64::try_from(runtime.clock.now_ms()).unwrap_or(i64::MAX);
     let (event_id, host_turn_id) = hook_event_identity(runtime, event, now_ms);
     let session = existing.unwrap_or_else(|| {
         let fresh = SessionRef {
@@ -285,46 +299,83 @@ fn hook_event_identity(
     }
 }
 
+fn git_diagnostic(stage: &str, kind: io::ErrorKind) {
+    diagnostic(&format!(
+        "skill-issue: git_scope_degraded stage={stage} kind={kind:?}"
+    ));
+}
+
 fn resolve_git_scope(path: &Path) -> Option<(String, String)> {
-    let canonical = dunce::canonicalize(path).ok()?;
+    let canonical = git_value("workspace", dunce::canonicalize(path))?;
     for ancestor in canonical.ancestors() {
         let dot_git = ancestor.join(".git");
-        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
-            continue;
+        let meta = match fs::symlink_metadata(&dot_git) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                git_diagnostic("git_metadata", err.kind());
+                return None;
+            }
+            Ok(meta) => meta,
         };
-        let worktree = ancestor.to_str()?.to_owned();
-        if meta.is_dir() {
-            return Some((worktree.clone(), worktree));
-        }
-        if meta.is_file() {
-            let project =
-                resolve_worktree_project(&dot_git, ancestor).unwrap_or_else(|| worktree.clone());
-            return Some((project, worktree));
-        }
+        return git_entry_scope(ancestor, &dot_git, meta);
     }
     let dir = canonical.to_str()?.to_owned();
     Some((dir.clone(), dir))
 }
 
-fn resolve_worktree_project(dot_git: &Path, worktree_root: &Path) -> Option<String> {
-    let text = fs::read_to_string(dot_git).ok()?;
-    let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    let gitdir = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
+fn git_entry_scope(root: &Path, dot_git: &Path, meta: fs::Metadata) -> Option<(String, String)> {
+    let worktree = root.to_str()?.to_owned();
+    let project = if meta.is_dir() {
+        worktree.clone()
+    } else if meta.is_file() {
+        resolve_worktree_project(dot_git, root)?
     } else {
-        worktree_root.join(raw)
+        git_diagnostic("git_metadata", io::ErrorKind::InvalidData);
+        return None;
     };
-    let gitdir = dunce::canonicalize(gitdir).ok()?;
-    let common_git = fs::read_to_string(gitdir.join("commondir"))
-        .ok()
-        .and_then(|rel| dunce::canonicalize(gitdir.join(rel.trim())).ok())
-        .or_else(|| {
-            gitdir
-                .parent()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-        })?;
-    common_git.parent()?.to_str().map(str::to_owned)
+    Some((project, worktree))
+}
+
+fn git_value<T>(stage: &str, result: io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            git_diagnostic(stage, error.kind());
+            None
+        }
+    }
+}
+
+fn resolve_worktree_project(dot_git: &Path, worktree_root: &Path) -> Option<String> {
+    let text = git_value("git_file_read", fs::read_to_string(dot_git))?;
+    let raw = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim);
+    let Some(raw) = raw.filter(|value| !value.is_empty()) else {
+        git_diagnostic("git_file_read", io::ErrorKind::InvalidData);
+        return None;
+    };
+    let gitdir = git_value("gitdir", dunce::canonicalize(worktree_root.join(raw)))?;
+    let common = worktree_common_dir(&gitdir)?;
+    common.parent()?.to_str().map(str::to_owned)
+}
+
+fn worktree_common_dir(gitdir: &Path) -> Option<std::path::PathBuf> {
+    match fs::read_to_string(gitdir.join("commondir")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Some(gitdir.parent()?.parent()?.to_path_buf())
+        }
+        result => {
+            let rel = git_value("commondir_read", result)?;
+            if rel.trim().is_empty() {
+                git_diagnostic("commondir_read", io::ErrorKind::InvalidData);
+                return None;
+            }
+            git_value("commondir", dunce::canonicalize(gitdir.join(rel.trim())))
+        }
+    }
 }
 
 pub(crate) fn mcp() -> Result<(), Failure> {

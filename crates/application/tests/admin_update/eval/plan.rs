@@ -182,3 +182,24 @@ fn online_choice_filters_failed_sentinels_and_ranks_margin_across_groups() -> Re
     assert_eq!(result.total_posts_sent, 3);
     Ok(())
 }
+
+#[test]
+fn stale_catalog_publish_during_large_eval_shortlist_fails_without_posting() -> Result<(), String> {
+    // Arrange
+    let f = EvalFixture::new(65)?;
+    f.store.semantic_conflict(1);
+    let req = online_run(vec![sample_cases().remove(0)]);
+
+    // Act
+    let result = run_online_eval(&f.deps(), &req);
+
+    // Assert
+    assert_eq!(
+        result,
+        Err(ApplicationError::SessionBindingConflict(
+            "Catalog revision changed".into()
+        ))
+    );
+    assert_eq!(f.scorer.total_posts(), 0);
+    Ok(())
+}

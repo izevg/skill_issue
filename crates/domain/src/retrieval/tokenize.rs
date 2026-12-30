@@ -55,16 +55,35 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("\u{0440}\u{0430}\u{0441}\u{0442}", "rust"),
 ];
 
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn is_token_char(ch: char) -> bool {
+    ch.is_alphanumeric() || is_combining_mark(ch)
+}
+
+fn base_char_count(text: &str) -> usize {
+    text.chars().filter(|ch| !is_combining_mark(*ch)).count()
+}
+
 fn is_valid_hyphenated_slug(cleaned: &str) -> bool {
     cleaned.contains('-')
         && cleaned.split('-').all(|segment| {
             segment.chars().any(char::is_alphanumeric)
-                && segment.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                && segment.chars().all(|ch| is_token_char(ch) || ch == '_')
         })
 }
 
 fn push_if_valid_part(part: &str, out: &mut Vec<String>) {
-    if part.chars().count() >= 2 && !STOPWORDS.contains(&part) {
+    if base_char_count(part) >= 2 && !STOPWORDS.contains(&part.to_lowercase().as_str()) {
         out.push(part.to_string());
     }
 }
@@ -72,7 +91,7 @@ fn push_if_valid_part(part: &str, out: &mut Vec<String>) {
 fn push_alnum_parts(slug: &str, out: &mut Vec<String>) {
     let mut start: Option<usize> = None;
     for (idx, ch) in slug.char_indices() {
-        if ch.is_alphanumeric() {
+        if is_token_char(ch) {
             start.get_or_insert(idx);
         } else if let Some(s) = start.take() {
             push_if_valid_part(&slug[s..idx], out);
@@ -88,10 +107,14 @@ fn push_alnum_parts(slug: &str, out: &mut Vec<String>) {
 /// Punctuation-only tokens like `"---"` and malformed slugs like `"-a-"` or `"a--b"`
 /// are never emitted as hyphenated slugs.
 pub fn tokenize_query(text: &str) -> Vec<String> {
-    let lowered = text.to_lowercase();
+    split_query(&text.to_lowercase())
+}
+
+// Keep the caller's spelling until SQLite has applied its own Unicode version.
+fn split_query(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
-    for raw in lowered.split_whitespace() {
-        let cleaned = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+    for raw in text.split_whitespace() {
+        let cleaned = raw.trim_matches(|c: char| !is_token_char(c) && c != '-' && c != '_');
         if cleaned.is_empty() {
             continue;
         }
@@ -111,10 +134,11 @@ pub fn enrich_tokens_ru_en(tokens: &[String]) -> Vec<String> {
         if seen.insert(tok.clone()) {
             out.push(tok.clone());
         }
+        let lookup = tok.to_lowercase();
         for (ru, en) in SYNONYMS {
-            if tok == *ru && seen.insert((*en).to_string()) {
+            if lookup == *ru && seen.insert((*en).to_string()) {
                 out.push((*en).to_string());
-            } else if tok == *en && seen.insert((*ru).to_string()) {
+            } else if lookup == *en && seen.insert((*ru).to_string()) {
                 out.push((*ru).to_string());
             }
         }
@@ -122,10 +146,10 @@ pub fn enrich_tokens_ru_en(tokens: &[String]) -> Vec<String> {
     out
 }
 
-/// Constructs normalized Stage 1 FTS5 query terms: exact terms (quoted if hyphenated)
+/// Constructs original-spelling Stage 1 FTS5 query terms: exact terms (quoted if hyphenated)
 /// plus `<token>*` prefix variants for plain alphanumeric tokens of length `>= 4`.
 pub fn build_fts_terms(text: &str) -> Vec<String> {
-    let tokens = enrich_tokens_ru_en(&tokenize_query(text));
+    let tokens = enrich_tokens_ru_en(&split_query(text));
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for tok in tokens {
@@ -137,7 +161,7 @@ pub fn build_fts_terms(text: &str) -> Vec<String> {
         if seen.insert(exact.clone()) {
             out.push(exact);
         }
-        if !tok.contains('-') && tok.chars().count() >= 4 {
+        if !tok.contains('-') && base_char_count(&tok) >= 4 {
             let prefix = format!("{tok}*");
             if seen.insert(prefix.clone()) {
                 out.push(prefix);

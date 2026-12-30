@@ -67,12 +67,18 @@ fn active(
     mut issues: Issues,
 ) -> Result<Vec<Value>, Failure> {
     let records = match query {
-        Some(query) => runtime
-            .store
-            .query_lexical_candidates(project, query)?
-            .into_iter()
-            .map(|hit| hit.record)
-            .collect(),
+        Some(query) => {
+            let revision = runtime.store.health_check()?.catalog_revision;
+            let keys = runtime
+                .store
+                .query_lexical_candidates_at_revision(project, query, revision)?
+                .into_iter()
+                .map(|hit| hit.record.key)
+                .collect::<Vec<_>>();
+            runtime
+                .store
+                .hydrate_winners_at_revision(project, revision, &keys)?
+        }
         None => runtime.store.list_eligible_skills(project)?,
     };
     Ok(records
@@ -129,7 +135,7 @@ fn skill_json(record: &IndexedSkillRecord, diagnostics: Vec<Value>) -> Value {
     let repairable = is_repairable(&diagnostics);
     json!({
         "scope_root_id":record.key.scope_root_id,"path":record.rel_path,
-        "skill_id":record.key.skill_id,"name":record.name,"available":record.available,
+        "skill_id":record.key.skill_id,"name":record.name,"available":record.available && record.recommendable,
         "description":record.description,"version":record.version,"token_estimate":record.token_estimate,
         "keywords":record.keywords,"content_fingerprint":record.key.version_hash,"resource_count":record.resource_count,
         "repairable":repairable,"validation_issues":diagnostics,

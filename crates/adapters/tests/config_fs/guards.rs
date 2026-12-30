@@ -294,3 +294,42 @@ fn cache_identity_lookup_failure_refuses_repair_before_replacement() -> TestResu
     assert_eq!(after, original);
     Ok(())
 }
+
+#[test]
+fn regular_skills_file_does_not_expand_global_scope() -> TestResult {
+    // Arrange
+    let lib = library()?;
+    let root = Path::new(&lib.root.root_path);
+    fs::rename(root.join("skills"), root.join("unrelated"))?;
+    fs::write(root.join("skills"), "not a directory")?;
+
+    // Act
+    let result = lib.adapter.scan_root(&lib.root);
+
+    // Assert
+    assert!(matches!(
+        result,
+        Err(ApplicationError::ContainmentDenied { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn broken_skills_directory_does_not_expand_global_scope() -> TestResult {
+    // Arrange
+    let lib = library()?;
+    let root = Path::new(&lib.root.root_path);
+    fs::rename(root.join("skills"), root.join("unrelated"))?;
+    std::os::unix::fs::symlink("missing", root.join("skills"))?;
+
+    // Act
+    let result = lib.adapter.scan_root(&lib.root);
+
+    // Assert
+    assert!(matches!(
+        result,
+        Err(ApplicationError::ContainmentDenied { .. })
+    ));
+    Ok(())
+}

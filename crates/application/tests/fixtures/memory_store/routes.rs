@@ -1,6 +1,10 @@
 //! Exact request fixtures. Arranging an answer never observes prior calls.
 use super::MemoryStore;
-use skill_issue_application::{ApplicationError, ports::PermitAdmission};
+use crate::fixtures::PROJECT_ROOT;
+use skill_issue_application::{
+    ApplicationError,
+    ports::{IndexedSkillRecord, LexicalCandidateHit, PermitAdmission, RetrievalSkill},
+};
 use skill_issue_domain::governor::{CommittedPermit, OperationScope};
 use skill_issue_domain::session::SessionRef;
 use std::cell::RefCell;
@@ -23,6 +27,14 @@ impl<K: PartialEq + std::fmt::Debug, V: Clone> Routes<K, V> {
         routes.push((key, value));
     }
 
+    pub(super) fn try_answer(&self, key: &K) -> Option<V> {
+        self.0
+            .borrow()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+
     pub(super) fn answer(&self, key: K) -> V {
         self.0
             .borrow()
@@ -33,6 +45,19 @@ impl<K: PartialEq + std::fmt::Debug, V: Clone> Routes<K, V> {
                 panic!("Unregistered fixture request {key:?}"); // test-panic: fail visibly on an unplanned request
             })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetrievalMode {
+    Semantic,
+    Pull,
+}
+
+type Evidence = Result<Vec<LexicalCandidateHit>, ApplicationError>;
+pub(super) type EvidenceTable = Routes<(String, u64, RetrievalMode), Evidence>;
+
+pub(super) fn stale() -> ApplicationError {
+    ApplicationError::SessionBindingConflict("Catalog revision changed".into())
 }
 
 pub type Admission = Result<PermitAdmission, ApplicationError>;
@@ -66,6 +91,99 @@ pub fn bound(session: &SessionRef, operation_id: &str) -> OperationScope {
 }
 
 impl MemoryStore {
+    pub fn with_catalog(
+        skills: Vec<skill_issue_application::ports::IndexedSkillRecord>,
+        catalog: skill_issue_domain::session::ActiveCatalog,
+    ) -> Self {
+        let revision = catalog.revision;
+        let store = Self {
+            registry: RefCell::new(skill_issue_domain::session::SessionRegistry::new(catalog)),
+            skills: RefCell::new(skills.clone()),
+            roots: RefCell::new(vec![crate::fixtures::global_root()]),
+            wal_and_fts_ok: RefCell::new(true),
+            ..Self::default()
+        };
+        store.breakers.set(
+            FIRST.into(),
+            skill_issue_domain::breaker::BreakerState::closed(),
+        );
+        store.catalog_route(revision, RetrievalMode::Semantic, &skills);
+        store.catalog_route(revision, RetrievalMode::Pull, &skills);
+        store
+    }
+
+    pub fn catalog_route(&self, rev: u64, mode: RetrievalMode, records: &[IndexedSkillRecord]) {
+        let key = (PROJECT_ROOT.to_owned(), rev, mode);
+        self.revisions
+            .set(key.clone(), self.register_payloads(rev, records));
+        self.evidence.set(key, Ok(Vec::new()));
+    }
+
+    fn register_payloads(&self, rev: u64, records: &[IndexedSkillRecord]) -> Vec<RetrievalSkill> {
+        records
+            .iter()
+            .map(|r| {
+                self.payloads
+                    .set((PROJECT_ROOT.into(), rev, r.key.clone()), r.clone());
+                RetrievalSkill::from(r)
+            })
+            .collect()
+    }
+
+    pub fn session_route(&self, session: &SessionRef, rev: u64, records: &[IndexedSkillRecord]) {
+        self.session_revisions
+            .set((session.clone(), rev), self.register_payloads(rev, records));
+    }
+
+    pub fn semantic_conflict(&self, rev: u64) {
+        self.evidence.set(
+            (PROJECT_ROOT.into(), rev, RetrievalMode::Semantic),
+            Err(stale()),
+        );
+    }
+
+    pub fn lexical_hits(&self, rev: u64, mode: RetrievalMode, hits: Vec<LexicalCandidateHit>) {
+        self.evidence
+            .set((PROJECT_ROOT.into(), rev, mode), Ok(hits));
+    }
+
+    pub(super) fn lexical_reply(
+        &self,
+        project: &str,
+        query: &str,
+        rev: u64,
+        mode: RetrievalMode,
+    ) -> Evidence {
+        self.lexical_queries.borrow_mut().push(query.to_owned());
+        self.evidence
+            .try_answer(&(project.into(), rev, mode))
+            .ok_or_else(stale)?
+    }
+
+    pub fn healthy_empty() -> Self {
+        Self::with_catalog(
+            Vec::new(),
+            skill_issue_domain::session::ActiveCatalog::default(),
+        )
+    }
+
+    pub fn publisher() -> Self {
+        let store = Self::default();
+        store.publications.set(
+            (0, 1),
+            skill_issue_application::ports::CatalogPublishOutcome::Published { revision: 1 },
+        );
+        store
+    }
+
+    pub fn permit_count_for(&self, endpoint_key: &str) -> usize {
+        self.admit_calls
+            .borrow()
+            .iter()
+            .filter(|req| req.endpoint_key == endpoint_key)
+            .count()
+    }
+
     pub fn allow_turn(&self, session: &SessionRef, id: &str, seq: u64, now_ms: u64) {
         self.reserve(id, seq, super::prompt::snapshot(session));
         self.debounce.set(session.clone(), Ok(None));

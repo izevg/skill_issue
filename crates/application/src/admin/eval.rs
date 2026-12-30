@@ -5,10 +5,10 @@ use skill_issue_domain::retrieval::baseline_keyword_rank;
 
 use crate::ApplicationError;
 use crate::ports::{
-    DebitSessionFence, EndpointPrivacyPolicy, GlobalConfig, IndexedSkillRecord,
+    DebitSessionFence, EndpointPrivacyPolicy, GlobalConfig, IndexedSkillRecord, RetrievalSkill,
     ScoredCandidateItem, SystemOneEndpointConfig,
 };
-use crate::scoring::key_builder::select_semantic_shortlist;
+use crate::scoring::key_builder::{is_semantic_eligible, select_semantic_shortlist};
 use crate::scoring::{
     ApprovedJudgeState, BatchRequest, BatchRunError, ScoringDeps, load_scoped_config,
     pack_approved_state, record_to_shortlist, redact_and_build_candidates, resolve_scored_handles,
@@ -170,6 +170,7 @@ struct OnlinePlanContext {
     cfg: GlobalConfig,
     endpoint: SystemOneEndpointConfig,
     privacy: EndpointPrivacyPolicy,
+    catalog_rev: u64,
     catalog_fp: String,
 }
 
@@ -198,11 +199,13 @@ fn online_context(
     let privacy = deps
         .config
         .load_endpoint_privacy(endpoint.canonical_identity())?;
-    let catalog_fp = format!("rev:{}", deps.store.health_check()?.catalog_revision);
+    let catalog_rev = deps.store.health_check()?.catalog_revision;
+    let catalog_fp = format!("rev:{catalog_rev}");
     Ok(OnlinePlanContext {
         cfg,
         endpoint,
         privacy,
+        catalog_rev,
         catalog_fp,
     })
 }
@@ -210,18 +213,28 @@ fn online_context(
 fn plan_case<'a>(
     deps: &EvalDeps<'_>,
     req: &'a ParityCaseRequest,
-    eligible: &[IndexedSkillRecord],
+    catalog: &EvalCatalog,
     context: Option<&OnlinePlanContext>,
 ) -> Result<EvalCasePlan<'a>, ApplicationError> {
     let Some(context) = context.filter(|_| req.arm == EvalArmMode::FullE5) else {
-        return Ok(EvalCasePlan::Baseline(run_baseline_case(req, eligible)));
+        return Ok(EvalCasePlan::Baseline(run_baseline_case(
+            req,
+            &catalog.baseline,
+        )));
     };
+    let semantic_eligible: Vec<RetrievalSkill> = catalog
+        .online
+        .iter()
+        .filter(|rec| is_semantic_eligible(rec))
+        .cloned()
+        .collect();
     let selected = select_semantic_shortlist(
         deps.store,
         &req.project_root,
         &req.query,
         context.cfg.shortlist_max,
-        eligible.to_vec(),
+        context.catalog_rev,
+        semantic_eligible,
     )?;
     let candidates = redact_and_build_candidates(&selected, &context.privacy)?;
     check_eval_budget_preflight(
@@ -310,6 +323,33 @@ fn execute_online_case(
     })
 }
 
+struct EvalCatalog {
+    online: Vec<RetrievalSkill>,
+    baseline: Vec<IndexedSkillRecord>,
+}
+
+fn load_eval_catalog(
+    deps: &EvalDeps<'_>,
+    project: &str,
+    context: Option<&OnlinePlanContext>,
+    needs_baseline: bool,
+) -> Result<EvalCatalog, ApplicationError> {
+    let online = match context {
+        Some(ctx) => deps
+            .store
+            .list_eligible_skills_at_revision(project, ctx.catalog_rev)?,
+        None => Vec::new(),
+    };
+    // E1 examines all names, descriptions and keywords. Mixed runs are fenced
+    // again by verify_run_plan before any online scoring.
+    let baseline = if needs_baseline {
+        deps.store.list_eligible_skills(project)?
+    } else {
+        Vec::new()
+    };
+    Ok(EvalCatalog { online, baseline })
+}
+
 fn plan_run<'a>(
     deps: &EvalDeps<'_>,
     run_id: &str,
@@ -330,7 +370,10 @@ fn plan_run<'a>(
         .any(|case| case.arm == EvalArmMode::FullE5)
         .then(|| online_context(deps, project))
         .transpose()?;
-    let eligible = deps.store.list_eligible_skills(project)?;
+    let baseline = requests
+        .iter()
+        .any(|case| case.arm == EvalArmMode::BaselineE1);
+    let eligible = load_eval_catalog(deps, project, context.as_ref(), baseline)?;
     let cases = requests
         .iter()
         .map(|case| plan_case(deps, case, &eligible, context.as_ref()))

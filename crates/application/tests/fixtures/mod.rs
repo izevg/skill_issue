@@ -108,6 +108,7 @@ pub fn make_skill_record(id: &str, desc: &str) -> IndexedSkillRecord {
         digest: format!("sha256:file-{id}"),
         bytes: 64,
         available: true,
+        recommendable: !desc.trim().is_empty(),
         token_estimate: 16,
         resource_count: 1,
         resources: Vec::new(),
@@ -220,6 +221,7 @@ pub fn started_store(
         .then_some(())
         .ok_or_else(|| format!("expected Applied start_session, got {started:?}"))?;
     let store = memory_store::MemoryStore::with_catalog(records, reg.catalog.clone());
+    store.session_route(sref, 1, &store.skills.borrow());
     *store.registry.borrow_mut() = reg;
     store
         .snapshots

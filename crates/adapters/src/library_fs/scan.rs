@@ -66,7 +66,7 @@ impl Scanner<'_> {
             skills.push(self.skill(dir, rel, root_id)?);
             return Ok(true);
         }
-        let scoped = self.scoped_global_names(rel, root_id, &names);
+        let scoped = self.scoped_global_names(rel, root_id, &names)?;
         let (found_skill, has_resource_dir) = self.scan_children(
             rel,
             scoped.as_deref().unwrap_or(&names),
@@ -85,32 +85,42 @@ impl Scanner<'_> {
         rel: &str,
         root_id: &str,
         names: &[String],
-    ) -> Option<Vec<String>> {
+    ) -> Result<Option<Vec<String>>, ApplicationError> {
+        // A successful directory listing establishes absence. Once present, a
+        // broken or inaccessible skills entry must never broaden the scan.
         if !rel.is_empty() || root_id != "global" || !names.iter().any(|name| name == "skills") {
-            return None;
+            return Ok(None);
         }
-        let skills_dir = walk::resolve(self.anchor.duplicate().ok()?, "skills").ok()?;
-        if !skills_dir.node.is_dir {
-            return None;
+        let skills = walk::resolve(self.anchor.duplicate()?, "skills")?;
+        if !skills.node.is_dir {
+            return Err(denied(WalkOutcome::InvalidFileType));
         }
-        let kept = names
-            .iter()
-            .filter(|name| name.as_str() == "skills" || self.is_direct_skill_dir(name))
-            .cloned()
-            .collect();
-        Some(kept)
+        self.global_skill_dirs(names).map(Some)
     }
 
-    fn is_direct_skill_dir(&self, name: &str) -> bool {
-        let Ok(dup) = self.anchor.duplicate() else {
-            return false;
+    fn global_skill_dirs(&self, names: &[String]) -> Result<Vec<String>, ApplicationError> {
+        let mut kept = Vec::new();
+        for name in names {
+            if name == "skills" || self.is_direct_skill_dir(name)? {
+                kept.push(name.clone());
+            }
+        }
+        Ok(kept)
+    }
+
+    fn is_direct_skill_dir(&self, name: &str) -> Result<bool, ApplicationError> {
+        let entry = match walk::resolve(self.anchor.duplicate()?, name) {
+            Ok(entry) => entry,
+            Err(error @ ApplicationError::ContainmentDenied { .. }) => {
+                eprintln!("Skipping skill library sibling {name:?}: {error}");
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         };
-        let Ok(entry) = walk::resolve(dup, name) else {
-            return false;
-        };
-        entry.node.is_dir
-            && walk::list(&entry.node)
-                .is_ok_and(|items| items.iter().any(|item| item == "SKILL.md"))
+        Ok(entry.node.is_dir
+            && walk::list(&entry.node)?
+                .iter()
+                .any(|item| item == "SKILL.md"))
     }
 
     fn scan_children(

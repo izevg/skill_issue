@@ -8,6 +8,45 @@ use crate::{DomainError, activation::quantize_score_bps};
 pub const DEFAULT_SHORTLIST_MAX: usize = 64;
 /// Hard ceiling matching two `noul` chunks.
 pub const MAX_SHORTLIST_CAP: usize = 128;
+/// Frozen Stage 1 field weights (`name=8, description=3, keywords=5, headings=4, body=1`).
+pub const STAGE1_FIELD_WEIGHTS: [f64; 5] = [8.0, 3.0, 5.0, 4.0, 1.0];
+
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+
+/// Computes scope-isolated Okapi/Lucene BM25 strictly over visible winner population `V`.
+///
+/// Each entry in `term_hits` is `(weighted_tf, visible_df)` for one query concept.
+/// Returns the negated positive score (`<= 0.0`) to preserve SQLite FTS5's sign convention.
+pub fn scoped_bm25_score(
+    doc_len: u32,
+    avgdl: f64,
+    visible_doc_count: u32,
+    term_hits: &[(f64, u32)],
+) -> f64 {
+    if visible_doc_count == 0 || term_hits.is_empty() {
+        return 0.0;
+    }
+    let n = f64::from(visible_doc_count);
+    let dl = f64::from(doc_len.max(1));
+    let avg = avgdl.max(1.0);
+    let length_norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avg));
+    let mut total = 0.0_f64;
+    for &(weighted_tf, visible_df) in term_hits {
+        if !weighted_tf.is_finite() || weighted_tf <= 0.0 || visible_df == 0 {
+            continue;
+        }
+        let df = f64::from(visible_df.min(visible_doc_count));
+        let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+        let tf_sat = (weighted_tf * (BM25_K1 + 1.0)) / (weighted_tf + length_norm);
+        total += idf * tf_sat;
+    }
+    if total > 0.0 && total.is_finite() {
+        -total
+    } else {
+        0.0
+    }
+}
 
 /// Minimal candidate metadata for Stage 1 shortlisting and lexical scoring.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,5 +226,36 @@ pub fn select_shortlist(
             ranked.truncate(limit);
             ShortlistOutcome::LexicalHits(ranked)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ShortlistCandidate, compare_canonical};
+    use std::cmp::Ordering;
+
+    #[test]
+    fn canonical_ties_prioritize_scope_before_skill_id() {
+        // Arrange
+        let extra = ShortlistCandidate {
+            scope_root_id: "extra:b".into(),
+            skill_id: "z-skill".into(),
+            name: String::new(),
+            description: String::new(),
+            keywords: Vec::new(),
+            lex_score_bps: 3646,
+            has_raw_positive_hit: true,
+        };
+        let global = ShortlistCandidate {
+            scope_root_id: "global".into(),
+            skill_id: "a-skill".into(),
+            ..extra.clone()
+        };
+
+        // Act
+        let order = compare_canonical(&extra, &global);
+
+        // Assert
+        assert_eq!(order, Ordering::Less);
     }
 }

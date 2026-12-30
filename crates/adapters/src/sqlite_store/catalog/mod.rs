@@ -1,36 +1,31 @@
+mod lexical;
 mod publish;
+mod snapshot;
+#[cfg(test)]
+pub(super) use snapshot::tests::observe_queries;
 mod text;
+pub(super) use snapshot::{current, hydrate, winners};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use skill_issue_application::{
     ApplicationError,
     ports::{
-        IndexedSkillRecord, LexicalCandidateHit, ResourceEntry, RootKind, ScopedSkillRoot,
-        SkillIssueRecord, StoreHealth,
+        IndexedSkillRecord, ResourceEntry, RootKind, ScopedSkillRoot, SkillIssueRecord, StoreHealth,
     },
 };
 use skill_issue_domain::{
-    retrieval::{LexicalEvidence, build_fts_terms},
     safety::{SkillIssueCode, SkillIssueSeverity},
     session::{ActiveCatalog, CatalogEntry, SkillKey},
 };
 
 use super::{rows, sql_error};
 
-pub(super) use publish::publish;
+pub(super) use lexical::query_scoped;
+use lexical::ranked_visible_winners;
+pub(in crate::sqlite_store) use publish::backfill_indexed_token_counts;
+pub(super) use publish::{persist_publication, publish};
 pub(super) use text::prepare;
-
-const VISIBLE: &str = "WITH ranked AS (
-    SELECT s.*, r.priority, r.project_key, ROW_NUMBER() OVER (
-      PARTITION BY s.skill_id ORDER BY r.priority DESC, r.scope_root_id, s.rel_path
-    ) AS rank
-    FROM skills s JOIN skill_roots r USING (scope_root_id)
-    WHERE s.is_active = 1
-      AND (r.scope_kind = 'global'
-           OR (r.scope_kind = 'extra' AND (r.project_key IS NULL OR r.project_key = ?1))
-           OR (r.scope_kind = 'project' AND r.project_key = ?1))
-)";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(remote = "ResourceEntry")]
@@ -53,6 +48,8 @@ fn field<T: serde::de::DeserializeOwned>(row: &Row<'_>, name: &str) -> rusqlite:
 }
 
 fn read_record(row: &Row<'_>) -> rusqlite::Result<IndexedSkillRecord> {
+    #[cfg(test)]
+    snapshot::tests::record_decode();
     let metadata = Metadata::read(row)?;
     let index = IndexFields::read(row)?;
     let resources = field::<Vec<ResourceRow>>(row, "resources_json")?
@@ -74,6 +71,7 @@ fn read_record(row: &Row<'_>) -> rusqlite::Result<IndexedSkillRecord> {
         pinned: index.pinned,
         muted: index.muted,
         available: index.active,
+        recommendable: index.recommendable,
         digest: row.get("file_sha256")?,
         bytes: row.get("body_bytes")?,
         token_estimate: row.get("token_estimate")?,
@@ -119,6 +117,7 @@ struct IndexFields {
     pinned: bool,
     muted: bool,
     active: bool,
+    recommendable: bool,
 }
 
 impl IndexFields {
@@ -132,6 +131,7 @@ impl IndexFields {
             pinned: row.get("is_pinned")?,
             muted: row.get("is_muted")?,
             active: row.get("is_active")?,
+            recommendable: row.get("is_recommendable")?,
         })
     }
 }
@@ -140,9 +140,18 @@ pub(super) fn eligible(
     db: &Connection,
     project: &str,
 ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+    let ranked = ranked_visible_winners("s.rowid_id");
     rows(
         db,
-        &format!("{VISIBLE} SELECT * FROM ranked WHERE rank = 1 ORDER BY skill_id"),
+        &format!(
+            "{ranked}
+             SELECT s.*, r.priority, r.project_key
+             FROM ranked
+             JOIN skills s USING (rowid_id)
+             JOIN skill_roots r USING (scope_root_id)
+             WHERE ranked.rank = 1 AND s.is_recommendable = 1
+             ORDER BY s.skill_id"
+        ),
         [project],
         read_record,
     )
@@ -152,11 +161,13 @@ pub(super) fn static_catalog_token_estimate(
     db: &Connection,
     project: &str,
 ) -> Result<u64, ApplicationError> {
+    let ranked = ranked_visible_winners("s.rowid_id");
     db.query_row(
         &format!(
-            "{VISIBLE} SELECT COALESCE(SUM(
-            (length(CAST(name AS BLOB)) + length(CAST(description AS BLOB)) + 3) / 4
-        ), 0) FROM ranked WHERE rank = 1"
+            "{ranked} SELECT COALESCE(SUM(
+            (length(CAST(s.name AS BLOB)) + length(CAST(s.description AS BLOB)) + 3) / 4
+        ), 0) FROM ranked JOIN skills s USING (rowid_id)
+        WHERE ranked.rank = 1 AND s.is_recommendable = 1"
         ),
         [project],
         |row| row.get(0),
@@ -186,43 +197,21 @@ pub(super) fn record(
     project: &str,
     skill: &str,
 ) -> Result<Option<IndexedSkillRecord>, ApplicationError> {
+    let ranked = ranked_visible_winners("s.rowid_id");
     db.query_row(
-        &format!("{VISIBLE} SELECT * FROM ranked WHERE rank = 1 AND skill_id = ?2"),
+        &format!(
+            "{ranked}
+             SELECT s.*, r.priority, r.project_key
+             FROM ranked
+             JOIN skills s USING (rowid_id)
+             JOIN skill_roots r USING (scope_root_id)
+             WHERE ranked.rank = 1 AND s.skill_id = ?2"
+        ),
         params![project, skill],
         read_record,
     )
     .optional()
     .map_err(sql_error)
-}
-
-pub(super) fn lexical(
-    db: &Connection,
-    project: &str,
-    query: &str,
-) -> Result<Vec<LexicalCandidateHit>, ApplicationError> {
-    let terms = build_fts_terms(query).join(" OR ");
-    if terms.is_empty() {
-        return Ok(Vec::new());
-    }
-    let sql = format!(
-        "{VISIBLE}
-        SELECT ranked.*, bm25(skills_fts, 0, 0, 8, 3, 5, 4, 1) AS bm,
-          COALESCE(ranked.project_key = ?1, 0) AS project_match
-        FROM skills_fts JOIN ranked ON ranked.rowid_id = skills_fts.rowid
-        WHERE skills_fts MATCH ?2 AND ranked.rank = 1
-        ORDER BY bm, ranked.skill_id, ranked.scope_root_id, ranked.rel_path"
-    );
-    rows(db, &sql, params![project, terms], |row| {
-        Ok(LexicalCandidateHit {
-            record: read_record(row)?,
-            evidence: LexicalEvidence {
-                bm25: row.get("bm")?,
-                project_scope_match: row.get("project_match")?,
-                active_continuity: false,
-                active_prereq: false,
-            },
-        })
-    })
 }
 
 fn parse_root_kind(kind: &str) -> Result<RootKind, ApplicationError> {

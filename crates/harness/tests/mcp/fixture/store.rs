@@ -8,21 +8,24 @@ use skill_issue_application::{
         IndexedSkillRecord, LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition,
         LoadStageCommit, LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission,
         PostDebitRequest, PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest,
-        ScopedSkillRoot, ScoredTurnCommit, SessionSnapshot, SkippedTurnCommit, StateStorePort,
-        StoreHealth,
+        RetrievalSkill, ScopedSkillRoot, ScoredTurnCommit, SessionSnapshot, SkippedTurnCommit,
+        StateStorePort, StoreHealth,
     },
 };
 use skill_issue_domain::{
     activation::PackReason,
     breaker::BreakerState,
     governor::{CommittedPermit, TouchSet},
-    retrieval::LexicalEvidence,
     session::{CommittedTurnDecision, SessionRef, SessionRegistry, SkillKey, TransitionOutcome},
 };
 
 use super::{BODY, CATALOG, Error, PROJECT, SKILL, fs, session, unused_port};
 
+mod catalog;
+use catalog::{CatalogRoutes, Mode};
+
 pub struct Store {
+    routes: CatalogRoutes,
     records: BTreeMap<(String, String), IndexedSkillRecord>,
     roots: BTreeMap<String, ScopedSkillRoot>,
     pub session: SessionRef,
@@ -41,7 +44,8 @@ pub struct Store {
 
 impl Store {
     pub fn new(root: ScopedSkillRoot) -> Result<Self, Error> {
-        Ok(Self {
+        let mut store = Self {
+            routes: BTreeMap::new(),
             records: BTreeMap::from([((PROJECT.into(), SKILL.into()), record())]),
             roots: BTreeMap::from([(root.scope_root_id.clone(), root)]),
             session: session()?,
@@ -63,7 +67,9 @@ impl Store {
             touches: RefCell::default(),
             staged: RefCell::default(),
             lifecycle: RefCell::default(),
-        })
+        };
+        store.refresh_routes();
+        Ok(store)
     }
 }
 
@@ -121,8 +127,15 @@ impl StateStorePort for Store {
     fn list_eligible_skills_with_revision(
         &self,
         project: &str,
-    ) -> Result<(u64, Vec<IndexedSkillRecord>), ApplicationError> {
-        Ok((2, self.list_eligible_skills(project)?))
+    ) -> Result<(u64, Vec<RetrievalSkill>), ApplicationError> {
+        Ok((2, self.projection(project, 2, Mode::Semantic)?))
+    }
+
+    fn list_pull_skills_with_revision(
+        &self,
+        project: &str,
+    ) -> Result<(u64, Vec<RetrievalSkill>), ApplicationError> {
+        Ok((2, self.projection(project, 2, Mode::Pull)?))
     }
 
     fn list_skill_roots(&self) -> Result<Vec<ScopedSkillRoot>, ApplicationError> {
@@ -132,9 +145,25 @@ impl StateStorePort for Store {
     fn list_eligible_skills_at_revision(
         &self,
         project: &str,
-        _revision: u64,
-    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
-        self.list_eligible_skills(project)
+        revision: u64,
+    ) -> Result<Vec<RetrievalSkill>, ApplicationError> {
+        self.projection(project, revision, Mode::Semantic)
+    }
+
+    fn list_pull_skills_at_revision(
+        &self,
+        project: &str,
+        revision: u64,
+    ) -> Result<Vec<RetrievalSkill>, ApplicationError> {
+        self.projection(project, revision, Mode::Pull)
+    }
+
+    fn list_session_skills_at_revision(
+        &self,
+        session: &SessionRef,
+        revision: u64,
+    ) -> Result<Vec<RetrievalSkill>, ApplicationError> {
+        self.projection(&session.scope.project_root, revision, Mode::Session)
     }
 
     fn query_lexical_candidates(
@@ -142,20 +171,43 @@ impl StateStorePort for Store {
         project: &str,
         query: &str,
     ) -> Result<Vec<LexicalCandidateHit>, ApplicationError> {
-        Ok(self
-            .records
-            .get(&(project.into(), query.into()))
-            .map(|record| LexicalCandidateHit {
-                record: record.clone(),
-                evidence: LexicalEvidence {
-                    bm25: -3.0,
-                    project_scope_match: true,
-                    active_continuity: false,
-                    active_prereq: false,
-                },
+        self.evidence(project, query, 2, Mode::Semantic)
+    }
+
+    fn query_lexical_candidates_at_revision(
+        &self,
+        project: &str,
+        query: &str,
+        expected_revision: u64,
+    ) -> Result<Vec<LexicalCandidateHit>, ApplicationError> {
+        self.evidence(project, query, expected_revision, Mode::Semantic)
+    }
+
+    fn query_pull_lexical_candidates_at_revision(
+        &self,
+        project: &str,
+        query: &str,
+        expected_revision: u64,
+    ) -> Result<Vec<LexicalCandidateHit>, ApplicationError> {
+        self.evidence(project, query, expected_revision, Mode::Pull)
+    }
+
+    fn hydrate_winners_at_revision(
+        &self,
+        project: &str,
+        revision: u64,
+        keys: &[SkillKey],
+    ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+        let records = self.route(project, revision, Mode::Payload)?;
+        keys.iter()
+            .map(|key| {
+                records
+                    .iter()
+                    .find(|r| &r.key == key)
+                    .cloned()
+                    .ok_or_else(unused_port)
             })
-            .into_iter()
-            .collect())
+            .collect()
     }
 
     fn load_skill_record(
@@ -293,6 +345,7 @@ impl Store {
                 ((PROJECT.into(), id.into()), record)
             })
             .collect();
+        self.refresh_routes();
     }
 
     pub fn replace_content(&mut self, bytes: u64, digest: &str, fingerprint: &str) {
@@ -301,6 +354,7 @@ impl Store {
             record.digest = digest.into();
             record.key.version_hash = fingerprint.into();
         });
+        self.refresh_routes();
     }
 
     pub fn add_resources(&mut self, paths: &[&str]) {
@@ -315,6 +369,7 @@ impl Store {
             }));
             record.resource_count = record.resources.len();
         });
+        self.refresh_routes();
     }
 }
 
@@ -336,6 +391,7 @@ fn record() -> IndexedSkillRecord {
         digest: format!("sha256:{}", fs::FILE_SHA),
         bytes: BODY.len() as u64,
         available: true,
+        recommendable: true,
         token_estimate: 9,
         resource_count: 2,
         resources: fs::resources(),
