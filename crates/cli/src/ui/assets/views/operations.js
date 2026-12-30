@@ -44,7 +44,7 @@ function readiness(report) {
   if (report.harnesses?.length) {
     children.push(table('Harness readiness', [
       ['Harness', 'harness_id'], ['Scope', 'scope'], ['Detected', item => yesNo(item.detected)],
-      ['Installed', item => yesNo(item.installed)], ['Divergent roots', item => item.divergent_skill_roots.join(', ') || '—'],
+      ['Installed', item => yesNo(item.installed)], ['Divergent roots', item => item.divergent_skill_roots.join(', ') || '-'],
     ], report.harnesses));
   }
   if (report.remediation_hints?.length) {

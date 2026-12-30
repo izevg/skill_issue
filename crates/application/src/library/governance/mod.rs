@@ -3,6 +3,7 @@
 pub mod aliases;
 pub mod audit;
 pub mod compile;
+pub mod health;
 
 pub use aliases::{
     AliasApplyGuard, AliasApplyOutcome, AliasPlanReport, AliasStatusReport, AliasUpsertInput,
@@ -17,3 +18,4 @@ pub use compile::{
     apply_overlay_to_records, compile_from_live_digests, compile_library_overlay,
     empty_alias_set_digest, namespace_bindings_for_roots, scope_tier_for_kind,
 };
+pub use health::count_winner_health;

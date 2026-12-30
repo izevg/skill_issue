@@ -30,8 +30,9 @@ pub use audit::{
     aggregate_hygiene, detect_scope_collisions,
 };
 pub use facets::{
-    CANONICAL_DOMAINS, MAX_DOMAIN_CHARS, MAX_ROLE_CHARS, MAX_ROLES_PER_ENTRY, ScopeTier,
-    SkillFacets, is_canonical_domain, normalize_domain, normalize_roles,
+    CANONICAL_DOMAINS, DomainInferenceInput, MAX_DOMAIN_CHARS, MAX_ROLE_CHARS, MAX_ROLES_PER_ENTRY,
+    ScopeTier, SkillFacets, infer_advisory_domain, is_canonical_domain, normalize_domain,
+    normalize_roles,
 };
 pub use overlay::{
     AliasOverlayEntry, AliasOverlayFile, CompiledAliasEntry, EffectiveEvidenceStatus, EvidencePins,

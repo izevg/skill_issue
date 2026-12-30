@@ -1,6 +1,6 @@
 use skill_issue_domain::governance::{
-    AuditSkillInput, CollisionRelation, aggregate_hygiene, detect_scope_collisions,
-    is_canonical_domain, normalize_domain,
+    AuditSkillInput, CollisionRelation, DomainInferenceInput, aggregate_hygiene,
+    detect_scope_collisions, infer_advisory_domain, is_canonical_domain, normalize_domain,
 };
 use skill_issue_domain::safety::{SkillIssueCode, SkillIssueSeverity};
 
@@ -167,4 +167,125 @@ fn domain_vocabulary_accepts_canonical_defaults_and_custom_labels() {
     assert!(is_canonical_domain("architecture"));
     assert_eq!(custom, Some(Some("bioinformatics".into())));
     assert!(!is_canonical_domain("bioinformatics"));
+}
+
+#[test]
+fn advisory_domain_infers_from_parent_subfolder_before_slug_and_cues() {
+    // Arrange
+    let input = DomainInferenceInput {
+        rel_path: "skills/architectural/react-testing-unit/SKILL.md",
+        skill_id: "react-testing-unit",
+        description: "CSS responsive design tokens.",
+        keywords: &[],
+        tags: &[],
+    };
+
+    // Act
+    let inferred = infer_advisory_domain(&input);
+
+    // Assert
+    assert_eq!(inferred.as_deref(), Some("architecture"));
+}
+
+#[test]
+fn advisory_domain_infers_from_slug_patterns_with_testing_preceding_team() {
+    // Arrange
+    let cases = [
+        (
+            "skills/team-testing-e2e/SKILL.md",
+            "team-testing-e2e",
+            Some("testing"),
+        ),
+        (
+            "skills/react-testing-unit/SKILL.md",
+            "react-testing-unit",
+            Some("testing"),
+        ),
+        ("skills/pytest/SKILL.md", "pytest", Some("testing")),
+        (
+            "skills/antislop-ui/SKILL.md",
+            "antislop-ui",
+            Some("frontend"),
+        ),
+        ("skills/orca-cli/SKILL.md", "orca-cli", Some("workflow")),
+        (
+            "skills/tavily-search/SKILL.md",
+            "tavily-search",
+            Some("research"),
+        ),
+        (
+            "skills/ctf-reverse-engineering/SKILL.md",
+            "ctf-reverse-engineering",
+            Some("security"),
+        ),
+        (
+            "skills/specular-lite/SKILL.md",
+            "specular-lite",
+            Some("architecture"),
+        ),
+        (
+            "skills/family-office/SKILL.md",
+            "family-office",
+            Some("finance"),
+        ),
+        (
+            "skills/mathematical-statistics/SKILL.md",
+            "mathematical-statistics",
+            Some("data"),
+        ),
+        (
+            "skills/1c-bsl-best-practices/SKILL.md",
+            "1c-bsl-best-practices",
+            Some("erp"),
+        ),
+    ];
+
+    // Act
+    let actual: Vec<Option<String>> = cases
+        .iter()
+        .map(|(path, id, _)| {
+            infer_advisory_domain(&DomainInferenceInput {
+                rel_path: path,
+                skill_id: id,
+                description: "",
+                keywords: &[],
+                tags: &[],
+            })
+        })
+        .collect();
+
+    // Assert
+    let expected: Vec<Option<String>> = cases
+        .iter()
+        .map(|(_, _, dom)| dom.map(str::to_owned))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn advisory_domain_infers_from_cues_and_leaves_unclassifiable_skills_none() {
+    // Arrange
+    let keywords = vec!["kubernetes".to_owned(), "terraform".to_owned()];
+    let classifiable = DomainInferenceInput {
+        rel_path: "skills/cluster-helper/SKILL.md",
+        skill_id: "cluster-helper",
+        description: "Manage helm releases and deployment pipelines.",
+        keywords: &keywords,
+        tags: &[],
+    };
+    let unclassifiable = DomainInferenceInput {
+        rel_path: "skills/lint-notes/SKILL.md",
+        skill_id: "lint-notes",
+        description: "Review changelog punctuation.",
+        keywords: &[],
+        tags: &[],
+    };
+
+    // Act
+    let devops = infer_advisory_domain(&classifiable);
+    let none = infer_advisory_domain(&unclassifiable);
+
+    // Assert
+    assert_eq!(devops.as_deref(), Some("devops"));
+    assert_eq!(none, None);
 }

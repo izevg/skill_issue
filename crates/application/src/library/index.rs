@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use skill_issue_domain::governance::{AliasOverlayFile, OverlayStatus, QuarantinedAliasEntry};
+use skill_issue_domain::governance::{
+    AliasOverlayFile, DomainInferenceInput, OverlayStatus, QuarantinedAliasEntry,
+    infer_advisory_domain,
+};
 use skill_issue_domain::safety::{SkillFrontmatter, SkillIssueCode, SkillIssueSeverity};
 use skill_issue_domain::session::{ActiveCatalog, CatalogEntry, SkillKey};
 
@@ -80,10 +83,19 @@ fn record_from_raw(
         rel_path: raw.rel_path.clone(),
     };
     let text_digest = raw.file_sha256.clone();
+    let domain = fm.domain.or_else(|| {
+        infer_advisory_domain(&DomainInferenceInput {
+            rel_path: &raw.rel_path,
+            skill_id: &key.skill_id,
+            description: &description,
+            keywords: &fm.keywords,
+            tags: &fm.tags,
+        })
+    });
     let governance = SkillGovernanceMeta {
         text_digest,
         roles: fm.roles,
-        domain: fm.domain,
+        domain,
         scope_tier: scope_tier_for_kind(root.scope_kind),
         effective_aliases: Vec::new(),
         overlay_status: OverlayStatus::None,

@@ -136,6 +136,7 @@ fn facets_json(report: &GovernanceAuditReport) -> Value {
             let mut base = json!({
                 "scope_root_id": rec.key.scope_root_id,
                 "skill_id": rec.key.skill_id,
+                "path": rec.rel_path,
                 "name": rec.name,
                 "content_fingerprint": rec.key.version_hash,
             });
@@ -155,6 +156,8 @@ fn facets_json(report: &GovernanceAuditReport) -> Value {
         "by_domain": report.facets.by_domain,
         "by_role": report.facets.by_role,
         "canonical_domains": report.facets.canonical_domains,
+        "healthy_skills": report.facets.healthy_skills,
+        "affected_skills": report.facets.affected_skills,
         "skills": skills,
     })
 }

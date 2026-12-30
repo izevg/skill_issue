@@ -1,14 +1,16 @@
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { authorSource, seedGovernance } from '../../fixtures/governance/seed.mjs';
-import { api, readReady, sandbox, start } from '../../support/runtime.mjs';
+import { api, readReady, sandbox, start, write } from '../../support/runtime.mjs';
 import { seedSession } from '../../support/session.mjs';
 import { browserPage, cleanupStack } from '../chromium.mjs';
 
-async function connect({ seedSibling = false, width = 375 } = {}) {
+async function connect({ seedSibling = false, width = 375, prepare = null } = {}) {
   const cleanup = cleanupStack();
   const fixture = await sandbox(cleanup);
   const seed = await seedGovernance(fixture);
+  if (prepare) await prepare(fixture, seed);
   if (seedSibling) await seedSession(fixture, { cwd: seed.sibling });
   const ready = start(fixture, cleanup, ['ui', '--port', '0', '--json-ready']);
   const [line] = await ready.output;
@@ -16,6 +18,11 @@ async function connect({ seedSibling = false, width = 375 } = {}) {
   const handoff = await api(connection, 'auth/browser-handoff', {});
   const browser = await browserPage(cleanup);
   const { page, diagnostics } = browser;
+  const apiRequests = [];
+  page.on('request', request => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith('/api/')) apiRequests.push(pathname);
+  });
   page.on('response', response => {
     if (response.status() >= 500) diagnostics.push(['response', response.status(), response.url()]);
   });
@@ -26,7 +33,7 @@ async function connect({ seedSibling = false, width = 375 } = {}) {
   await page.setViewportSize({ width, height: 812 });
   await page.goto(handoff.url);
   await page.getByText('Connected', { exact: true }).waitFor();
-  return { ...seed, ...browser };
+  return { ...seed, ...browser, apiRequests, fixture };
 }
 
 const nav = (page, name) => page.getByRole('button', { name, exact: true });
@@ -41,10 +48,26 @@ async function readGroup(page, value, label) {
 }
 
 test('Library combines governance facets, search and grouping at narrow width', async () => {
-  const { page, diagnostics } = await connect();
+  const { page, diagnostics, apiRequests, fixture } = await connect();
+  const initialActiveId = await page.evaluate(() => document.activeElement?.id ?? '');
   await nav(page, 'Library').click();
   await page.getByRole('table', { name: 'Indexed skills' }).waitFor();
   const search = page.getByRole('searchbox', { name: 'Filter skills' });
+  const domainButton = page.locator('#group-bar button[data-group-key="domain"]');
+  await domainButton.focus();
+  await domainButton.press('Enter');
+  const retainedFocus = await page.evaluate(() => ({
+    key: document.activeElement?.dataset?.groupKey ?? '',
+    pressed: document.activeElement?.getAttribute('aria-pressed') ?? '',
+  }));
+  const [, session] = await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === '/api/v1/snapshot' && res.ok()),
+    seedSession(fixture),
+  ]);
+  // renderCatalog updates the session selector and grouped tables in the same render.
+  await page.locator(`#session option[value="${session}"]`).waitFor({ state: 'attached' });
+  await page.getByRole('table', { name: 'data', exact: true }).waitFor();
+  const focusAfterRefresh = await page.evaluate(() => document.activeElement?.dataset?.groupKey ?? '');
 
   const domain = await readGroup(page, 'domain', 'data');
   const role = await readGroup(page, 'role', 'reviewer');
@@ -56,14 +79,23 @@ test('Library combines governance facets, search and grouping at narrow width', 
   await page.getByLabel('Overlay', { exact: true }).selectOption('active');
   await search.fill('reviewer');
   const filtered = await readGroup(page, 'flat', 'Indexed skills');
+  const filteredCounts = await page.locator('#group-bar button').allTextContents();
+  await search.fill('no-such-skill-match');
+  const emptyCounts = await page.locator('#group-bar button').allTextContents();
   const overflows = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
 
+  expect(initialActiveId).not.toBe('view-title');
+  expect(apiRequests).not.toContain('/api/v1/metrics/summary');
+  expect(retainedFocus).toEqual({ key: 'domain', pressed: 'true' });
+  expect(focusAfterRefresh).toBe('domain');
   expect(domain).toHaveLength(2);
   expect(role).toEqual(domain);
   expect(tier).toHaveLength(3);
   expect(severity).toEqual([expect.stringContaining('pdf-tables')]);
   expect(filtered).toEqual([expect.stringContaining('Reviewed (untested)')]);
   expect(filtered[0]).toContain('extractpdf');
+  expect(filteredCounts).toEqual(['Domain (1)', 'Role (2)', 'Scope tier (1)', 'Severity (1)', 'Flat (1)']);
+  expect(emptyCounts).toEqual(['Domain (0)', 'Role (0)', 'Scope tier (0)', 'Severity (0)', 'Flat (0)']);
   expect(overflows).toBe(false);
   expect(diagnostics).toEqual([]);
 });
@@ -148,5 +180,41 @@ test('Keyword repair previews a guarded edit and restores the exact backup', asy
   expect(afterApply).toContain('release notes');
   expect(afterApply.replace(/^keywords:.*\n/m, '')).toBe(authorSource);
   expect(restored).toBe(authorSource);
+  expect(diagnostics).toEqual([]);
+});
+
+test('Governance tables sort multi-row hygiene metrics via keyboard controls and update aria-sort', async () => {
+  const { page, diagnostics } = await connect({
+    width: 1280,
+    prepare: async fixture => {
+      const root = join(fixture.home, '.agents', 'skills');
+      await write(
+        join(root, 'missing-ref-a', 'SKILL.md'),
+        '---\nname: missing-ref-a\ndescription: Skill with missing ref one.\nkeywords: [refs]\n---\nSee [guide](references/missing-a.md).\n',
+      );
+      await write(
+        join(root, 'missing-ref-b', 'SKILL.md'),
+        '---\nname: missing-ref-b\ndescription: Skill with missing ref two.\nkeywords: [refs]\n---\nSee [guide](references/missing-b.md).\n',
+      );
+      await fixture.run(['index', 'refresh', '--json']);
+    },
+  });
+  await nav(page, 'Governance').click();
+  const hygiene = page.getByRole('table', { name: 'Hygiene', exact: true });
+  await hygiene.waitFor();
+  const warningsHeader = hygiene.locator('th').filter({ hasText: 'Warnings' });
+  const sortButton = warningsHeader.getByRole('button', { name: 'Warnings' });
+
+  const initialSort = await warningsHeader.getAttribute('aria-sort');
+  const initialCodes = await hygiene.locator('tbody tr td:first-child').allTextContents();
+  await sortButton.focus();
+  await sortButton.press('Enter');
+  const toggledSort = await warningsHeader.getAttribute('aria-sort');
+  const toggledCodes = await hygiene.locator('tbody tr td:first-child').allTextContents();
+
+  expect(initialSort).toBe('descending');
+  expect(initialCodes).toEqual(['RESOURCE_MISSING_REF', 'MISSING_KEYWORDS']);
+  expect(toggledSort).toBe('ascending');
+  expect(toggledCodes).toEqual(['MISSING_KEYWORDS', 'RESOURCE_MISSING_REF']);
   expect(diagnostics).toEqual([]);
 });

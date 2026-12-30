@@ -27,4 +27,28 @@ pub const ORCA_PLUGIN_FILES: &[(&str, &[u8])] = &[
         "src/governance/request.ts",
         include_bytes!("plugin/src/governance/request.ts"),
     ),
+    (
+        "src/metrics/cards.tsx",
+        include_bytes!("plugin/src/metrics/cards.tsx"),
+    ),
+    (
+        "src/metrics/format.ts",
+        include_bytes!("plugin/src/metrics/format.ts"),
+    ),
+    (
+        "src/metrics/ring.tsx",
+        include_bytes!("plugin/src/metrics/ring.tsx"),
+    ),
+    (
+        "src/tabs/health.tsx",
+        include_bytes!("plugin/src/tabs/health.tsx"),
+    ),
+    (
+        "src/tabs/sessions.tsx",
+        include_bytes!("plugin/src/tabs/sessions.tsx"),
+    ),
+    (
+        "src/tabs/workspace.tsx",
+        include_bytes!("plugin/src/tabs/workspace.tsx"),
+    ),
 ];

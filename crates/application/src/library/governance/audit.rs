@@ -3,13 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use skill_issue_domain::governance::{
-    AuditSkillInput, CANONICAL_DOMAINS, CollisionCandidate, CompiledAliasEntry,
-    EffectiveEvidenceStatus, HygieneSummary, OVERLAY_SCHEMA_VERSION, OverlayCompilation,
-    QuarantinedAliasEntry, aggregate_hygiene, detect_scope_collisions,
+    AuditSkillInput, CollisionCandidate, CompiledAliasEntry, EffectiveEvidenceStatus,
+    HygieneSummary, OVERLAY_SCHEMA_VERSION, OverlayCompilation, QuarantinedAliasEntry,
+    aggregate_hygiene, detect_scope_collisions,
 };
 use skill_issue_domain::safety::SkillIssueSeverity;
 
 use super::compile::{compile_from_live_digests, empty_alias_set_digest};
+use super::health::build_facets_report;
 use crate::ApplicationError;
 use crate::ports::{
     AliasOverlayStorePort, GovernanceAuditSnapshot, GovernanceScopeObservation, IndexedSkillRecord,
@@ -69,6 +70,8 @@ pub struct AuditFacetsReport {
     pub by_domain: BTreeMap<String, usize>,
     pub by_role: BTreeMap<String, usize>,
     pub canonical_domains: Vec<String>,
+    pub healthy_skills: usize,
+    pub affected_skills: usize,
     pub skills: Vec<IndexedSkillRecord>,
 }
 
@@ -126,36 +129,6 @@ fn to_audit_input(rec: &IndexedSkillRecord) -> AuditSkillInput {
             .iter()
             .map(|(_, id)| id.clone())
             .collect(),
-    }
-}
-
-fn build_facets_report(winners: Vec<IndexedSkillRecord>) -> AuditFacetsReport {
-    let mut by_scope_tier = BTreeMap::new();
-    let mut by_domain = BTreeMap::new();
-    let mut by_role = BTreeMap::new();
-    for rec in &winners {
-        *by_scope_tier
-            .entry(rec.governance.scope_tier.as_str().to_owned())
-            .or_insert(0) += 1;
-        let domain_key = rec
-            .governance
-            .domain
-            .clone()
-            .unwrap_or_else(|| "unassigned".to_owned());
-        *by_domain.entry(domain_key).or_insert(0) += 1;
-        for role in &rec.governance.roles {
-            *by_role.entry(role.clone()).or_insert(0) += 1;
-        }
-    }
-    AuditFacetsReport {
-        by_scope_tier,
-        by_domain,
-        by_role,
-        canonical_domains: CANONICAL_DOMAINS
-            .iter()
-            .map(|&name| name.to_owned())
-            .collect(),
-        skills: winners,
     }
 }
 
@@ -381,6 +354,7 @@ pub fn audit_library(
     } else {
         snapshot.alias_set_digest
     };
+    let facets = build_facets_report(snapshot.visible_winners, &issues, &blockers);
     Ok(GovernanceAuditReport {
         project_root: project_root.to_owned(),
         catalog_revision: snapshot.catalog_revision,
@@ -388,7 +362,7 @@ pub fn audit_library(
         blockers,
         collisions,
         hygiene,
-        facets: build_facets_report(snapshot.visible_winners),
+        facets,
         overlay,
         observations: GovernanceObservationsReport {
             advisory_only: true,

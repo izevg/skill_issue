@@ -1,4 +1,4 @@
-import { action, element, emptyState, panel, pill } from '/dashboard.js';
+import { action, element, emptyState, panel, pill } from '../dashboard.js';
 import { groupedSkills, matchesFacets, skillBadges } from './governance/facets.js';
 
 function setting(session, field, skill) {
@@ -111,10 +111,15 @@ function noMatches(state, query, filter) {
   return emptyState('No indexed skills', 'Refresh the skill index to make skills available here.');
 }
 
+export function filterSkills(state) {
+  const query = (state.search ?? '').trim().toLowerCase();
+  return (state.skills ?? []).filter(skill =>
+    matchesFilter(skill, state.session, state.filter) && matchesFacets(skill, state.facets ?? {}, query));
+}
+
 export function library(state, client) {
   const query = state.search.trim().toLowerCase();
-  const shown = state.skills.filter(skill =>
-    matchesFilter(skill, state.session, state.filter) && matchesFacets(skill, state.facets, query));
+  const shown = filterSkills(state);
   const columns = [['Skill', skillCell], ['Actions', skill => libraryActions(skill, state, client)]];
   const content = shown.length ? groupedSkills(shown, state.grouping, columns) :
     noMatches(state, query, state.filter);

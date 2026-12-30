@@ -21,6 +21,22 @@ async function installedAction(fixture, cleanup) {
   return { action, capability, url };
 }
 
+async function savingsBounds(page) {
+  const bounds = [];
+  for (const width of [320, 816]) {
+    await page.setViewportSize({ width, height: 812 });
+    const edges = await page.locator('.metric .ring-value').evaluate(value => {
+      const range = document.createRange();
+      range.selectNodeContents(value);
+      const text = range.getBoundingClientRect();
+      const card = value.closest('.metric').getBoundingClientRect();
+      return { percent: value.textContent, fits: text.width > 0 && text.right < card.right };
+    });
+    bounds.push({ width, ...edges });
+  }
+  return bounds;
+}
+
 async function shortButtonSizes(page) {
   const sizes = [];
   for (const viewport of [320, 1440]) {
@@ -163,6 +179,7 @@ test('installed T3 preview hands off once and controls a real session from Chrom
   await input.fill(capability);
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await page.getByRole('option', { name: 'codex / browser-session' }).waitFor({ state: 'attached' });
+  const savings = await savingsBounds(page);
   const library = await exerciseLibrary(page, session, { url, token });
   const result = await performDoctor(page);
   const responsive = await exerciseResponsiveLibrary(page);
@@ -173,6 +190,10 @@ test('installed T3 preview hands off once and controls a real session from Chrom
   expect(beforeConnect).toEqual({ visible: false, requests: [] });
   expect(unauthenticated.status()).toBe(401);
   expect(Object.hasOwn(denied, 'sessions')).toBe(false);
+  expect(savings).toEqual([
+    { width: 320, percent: '-960.0%', fits: true },
+    { width: 816, percent: '-960.0%', fits: true },
+  ]);
   expect(library.routingReason).toBe('required_match');
   expect(library.preview).toBe(skillSource);
   expect(library.viewHeading).toBe('H2');

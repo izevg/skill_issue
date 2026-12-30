@@ -1,8 +1,8 @@
 import { element, overview, sessionLabel } from '/dashboard.js';
 import { closePanel, connection, frames, initTheme, notify, onPanelEscape, openPanel, renderDetails } from '/views/chrome.js';
 import { auditReader, governance } from '/views/governance/audit.js';
-import { updateFacetOptions } from '/views/governance/facets.js';
-import { library } from '/views/library.js';
+import { renderGroupBar, updateFacetOptions } from '/views/governance/facets.js';
+import { filterSkills, library } from '/views/library.js';
 import { setup, worktrees } from '/views/operations.js';
 import { repairPanel } from '/views/repair/keywords.js';
 
@@ -25,6 +25,7 @@ const libraryTools = document.querySelector('#library-tools');
 const search = document.querySelector('#skill-search');
 const filters = [...libraryTools.querySelectorAll('button')];
 const grouping = document.querySelector('#skill-grouping');
+const groupBar = document.querySelector('#group-bar');
 const facetSelects = [...libraryTools.querySelectorAll('[data-facet]')];
 
 let bearer;
@@ -32,7 +33,7 @@ let page = 'overview';
 let feed;
 let inspectionRequest;
 const state = {
-  sessions: [], skills: [], health: {}, events: [], search: '', filter: 'all', worktree: '', probeQuery: '',
+  sessions: [], skills: [], health: {}, metrics: null, events: [], search: '', filter: 'all', worktree: '', probeQuery: '',
   grouping: grouping.value, facets: {},
 };
 const views = { overview, library, governance, worktrees, setup };
@@ -68,7 +69,17 @@ async function read(path, options) {
 }
 
 function show() {
-  renderDetails(details, views[page](state, client));
+  renderGroupBar(groupBar, grouping, filterSkills(state), state.grouping, next => {
+    state.grouping = next;
+    grouping.value = next;
+    show();
+  });
+  const nodes = views[page](state, client);
+  if (state.viewTransition) {
+    for (const node of nodes) node.classList?.add('view-enter');
+    state.viewTransition = false;
+  }
+  renderDetails(details, nodes);
   state.newEvents = null;
 }
 
@@ -127,7 +138,10 @@ async function refresh(selected, signal) {
   }
   const skills = await catalog(projectQuery(session), signal);
   signal.throwIfAborted();
-  renderCatalog({ sessions: recent?.sessions ?? snapshot.sessions, session, health, skills });
+  renderCatalog({
+    sessions: recent?.sessions ?? snapshot.sessions,
+    session, health, metrics: snapshot.metrics ?? null, skills,
+  });
   return String(snapshot.snapshot_event_seq);
 }
 
@@ -323,7 +337,7 @@ async function setupInfo() {
   }
 }
 
-async function connectBrowser(capability) {
+async function connectBrowser(capability, { manual = false } = {}) {
   if (connect.disabled || bearer) return;
   connect.disabled = true;
   input.value = '';
@@ -349,7 +363,7 @@ async function connectBrowser(capability) {
   welcome.hidden = true;
   navigation.hidden = false;
   dashboard.hidden = false;
-  title.focus();
+  if (manual) title.focus();
   subscribe();
   setupInfo();
 }
@@ -360,6 +374,7 @@ function activate(tab) {
   audit.cancel();
   notify('');
   page = tab.dataset.page;
+  state.viewTransition = true;
   title.textContent = tab.textContent;
   for (const item of tabs) item.removeAttribute('aria-current');
   tab.setAttribute('aria-current', 'page');
@@ -385,19 +400,10 @@ for (const filter of filters) {
     show();
   });
 }
-search.addEventListener('input', () => {
-  state.search = search.value;
-  show();
-});
-grouping.addEventListener('change', () => {
-  state.grouping = grouping.value;
-  show();
-});
+search.addEventListener('input', () => { state.search = search.value; show(); });
+grouping.addEventListener('change', () => { state.grouping = grouping.value; show(); });
 for (const select of facetSelects) {
-  select.addEventListener('change', () => {
-    state.facets[select.dataset.facet] = select.value;
-    show();
-  });
+  select.addEventListener('change', () => { state.facets[select.dataset.facet] = select.value; show(); });
 }
 worktreeSelector.addEventListener('change', () => {
   state.worktree = worktreeSelector.value;
@@ -405,12 +411,6 @@ worktreeSelector.addEventListener('change', () => {
   subscribe();
 });
 selector.addEventListener('change', subscribe);
-handoff.addEventListener('submit', event => {
-  event.preventDefault();
-  connectBrowser(input.value.trim());
-});
-if (bootstrap) {
-  connectBrowser(bootstrap);
-} else {
-  welcome.hidden = false;
-}
+handoff.addEventListener('submit', event => { event.preventDefault(); connectBrowser(input.value.trim(), { manual: true }); });
+if (bootstrap) connectBrowser(bootstrap);
+else welcome.hidden = false;

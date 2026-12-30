@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mockHost, mount, test } from 'orca/testing'
 import * as panel from './src/panel'
-import { healthInfo, tokenStats, type Dashboard, type Session, type Skill } from './src/protocol'
+import { healthInfo, parseSession, tokenStats, type Dashboard, type Session, type Skill } from './src/protocol'
 
 const session: Session = {
   key: 'session', pk: 'session', harness: 'codex', host: 'host', child: null, worktree: '/fixture', generation: 1,
@@ -45,7 +45,7 @@ const governance: Dashboard['governance'] = {
   }]
 }
 
-test('Health groups the native catalog and shows the reviewed evidence', async () => {
+test('Health groups the native catalog with segmented controls and shows reviewed evidence', async () => {
   const rendered = await mount(panel, { host: mockHost({
     requests: {
       'skill-issue.dashboard': { ...dashboard, governance },
@@ -53,22 +53,139 @@ test('Health groups the native catalog and shows the reviewed evidence', async (
       'skill-issue.session': [skill]
     }
   }) })
-  const grouping = { type: 'Select', label: 'Group skills by' }
+  const roleButton = { type: 'Button', text: 'Role' }
   const role = { type: 'Collapsible', label: 'reviewer (1)' }
 
   await rendered.select({ type: 'Tabs', label: 'Dashboard views' }, 'health')
-  await rendered.select(grouping, 'role')
+  await rendered.press(roleButton)
   await rendered.toggle(role)
-  const selected = rendered.valueOf(grouping)
+  const stratification = rendered.find({ type: 'Table', label: 'Library stratification' })
   const evidence = rendered.find({ type: 'Badge', text: 'Replay verified' })
   const refresh = rendered.find({ type: 'Callout', label: 'Refresh required' })
   await rendered.unmount()
 
-  assert.equal(selected, 'role')
+  assert.ok(stratification)
   assert.ok(evidence)
   assert.ok(refresh)
   assert.deepEqual(rendered.errors, [])
   assert.deepEqual(rendered.warnings, [])
+})
+
+test('Sessions collapses inactive skills into a closed table and reveals row identities when expanded', async () => {
+  const resumeUnknown: Skill = {
+    root: 'global', id: 'resume-null-skill', standing: 'unknown', reason: null,
+    probability: null, coherence: null, tier: null, pinned: false, muted: false
+  }
+  const highScoreUnknown: Skill = {
+    root: 'global', id: 'high-score-unknown', standing: 'unknown', reason: 'abstain',
+    probability: 9200, coherence: null, tier: null, pinned: false, muted: false
+  }
+  const discoveredSkill: Skill = {
+    root: 'global', id: 'discovered-idle', standing: 'discovered', reason: 'abstain',
+    probability: 100, coherence: null, tier: 'abstain', pinned: false, muted: false
+  }
+  const rendered = await mount(panel, { host: mockHost({
+    requests: {
+      'skill-issue.dashboard': { ...dashboard, governance },
+      'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest' },
+      'skill-issue.session': [resumeUnknown, highScoreUnknown, discoveredSkill, skill]
+    }
+  }) })
+  const toggle = { type: 'Collapsible', label: 'Abstained / inactive (3)' }
+  const tableSelector = { type: 'Table', label: 'Abstained or inactive skills' }
+
+  const primarySkill = rendered.find({ type: 'Text', text: 'inspect-worktree' })
+  const beforeExpand = rendered.find(tableSelector)
+  await rendered.toggle(toggle)
+  const afterExpand = rendered.find(tableSelector)
+  const rows = (afterExpand?.props.rows as Array<{ cells: Record<string, string> }> | undefined) ?? []
+  await rendered.unmount()
+
+  assert.ok(primarySkill)
+  assert.equal(beforeExpand, null)
+  assert.deepEqual(
+    rows.map(row => [row.cells.skill, row.cells.state]),
+    [['high-score-unknown', 'Unknown'], ['discovered-idle', 'Discovered'], ['resume-null-skill', 'Unknown']]
+  )
+  assert.deepEqual(rendered.errors, [])
+  assert.deepEqual(rendered.warnings, [])
+})
+
+test('Health renders a compact disabled overlay row without zero-count evidence badges', async () => {
+  const offOverlay = {
+    ...governance,
+    blockers: 0,
+    collisions: [],
+    overlay: {
+      enabled: false, active: 0, quarantined: 0, refreshRequired: false,
+      evidence: { operator_reviewed_untested: 0, local_replay_verified: 0, stale_unverified: 0 },
+      entries: []
+    }
+  }
+  const rendered = await mount(panel, { host: mockHost({
+    requests: {
+      'skill-issue.dashboard': { ...dashboard, governance: offOverlay },
+      'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest' },
+      'skill-issue.session': [skill]
+    }
+  }) })
+
+  await rendered.select({ type: 'Tabs', label: 'Dashboard views' }, 'health')
+  const compactOff = rendered.find({ type: 'Text', text: 'Alias overlay · Off' })
+  const zeroBadge = rendered.find({ type: 'Badge', text: 'Reviewed (untested) 0' })
+  await rendered.unmount()
+
+  assert.ok(compactOff)
+  assert.equal(zeroBadge, null)
+  assert.deepEqual(rendered.errors, [])
+  assert.deepEqual(rendered.warnings, [])
+})
+
+test('Sessions computes its savings rate from the selected session baseline regardless of global 24h baseline', async () => {
+  const sessionA = parseSession({
+    session_pk: 'a', harness_id: 'codex', host_session_id: 'host', worktree_path: '/fixture',
+    context_generation: 1, net_tokens_saved_est: 7094, static_baseline_est: 7200
+  })
+  const rendered = await mount(panel, { host: mockHost({
+    requests: {
+      'skill-issue.dashboard': {
+        ...dashboard,
+        sessions: [sessionA],
+        tokenStats: tokenStats({ net_tokens_saved_est: 14188, static_baseline_est: 14400 })
+      },
+      'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest' },
+      'skill-issue.session': [skill]
+    }
+  }) })
+
+  const rate = rendered.find({ type: 'Text', text: '98.5%' })
+  const wrongRate = rendered.find({ type: 'Text', text: '49.3%' })
+  const caption = rendered.find({ type: 'Text', text: '7.1K of 7.2K baseline' })
+  await rendered.unmount()
+
+  assert.ok(rate)
+  assert.equal(wrongRate, null)
+  assert.ok(caption)
+})
+
+test('Sessions suppresses the session savings ring when the selected session has no same-scope baseline', async () => {
+  const sessionWithoutBaseline: Session = { ...session, saved: 7094, baseline: null }
+  const rendered = await mount(panel, { host: mockHost({
+    requests: {
+      'skill-issue.dashboard': {
+        ...dashboard,
+        sessions: [sessionWithoutBaseline],
+        tokenStats: tokenStats({ net_tokens_saved_est: 14188, static_baseline_est: 14400 })
+      },
+      'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest' },
+      'skill-issue.session': [skill]
+    }
+  }) })
+
+  const ringHeading = rendered.find({ type: 'Text', text: 'Session savings' })
+  await rendered.unmount()
+
+  assert.equal(ringHeading, null)
 })
 
 test('Opening the panel applies its deferred background update', async () => {
@@ -133,7 +250,7 @@ test('The connected panel renders every native tab and opens read-only actions',
   await rendered.press({ type: 'Button', text: 'Back to focused' })
   await rendered.press({ type: 'Button', text: 'Run doctor' })
   await rendered.press({ type: 'Button', text: 'Web UI' })
-  const latency = rendered.find({ type: 'Text', text: '1.5 / 4 ms' })
+  const latency = rendered.find({ type: 'Text', text: 'p50 1.5 ms · p95 4 ms' })
   const report = rendered.find({ type: 'CodeView', label: 'Doctor report' })
   await rendered.select(tabs, 'settings')
   await rendered.press({ type: 'Button', text: 'Save settings' })

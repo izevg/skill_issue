@@ -1,3 +1,8 @@
+import {
+  formatCompactCount, formatDurationMs, partitionSessionSkills, savingsRatio, savingsTone,
+} from './views/metrics/format.js';
+import { ringGauge } from './views/metrics/ring.js';
+
 export function element(tag, text, className) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
@@ -15,12 +20,12 @@ export function action(label, run, disabled = false, focusKey = label) {
 }
 
 export function pill(label, tone = '') {
-  return element('span', label, `pill ${tone}`);
+  return element('span', label, `pill ${tone}`.trim());
 }
 
 function updateCell(cell, value) {
   if (value instanceof Node) cell.append(value);
-  else cell.textContent = value ?? '—';
+  else cell.textContent = value ?? '-';
 }
 
 export function table(title, columns, records, layout = 'wide') {
@@ -86,17 +91,13 @@ export function probeText(doctor, health) {
   return 'Awaiting a live probe';
 }
 
-const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
-const displayNumber = value => value == null ? '—' : number.format(value);
+const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const displayNumber = value => value == null ? '-' : number.format(value);
 
 function metric(title, ...content) {
   const card = element('section', undefined, 'metric');
   card.append(element('h3', title), ...content);
   return card;
-}
-
-function latency(value) {
-  return value == null ? '—' : `${displayNumber(value)} ms`;
 }
 
 function scopedSessions(state) {
@@ -105,22 +106,71 @@ function scopedSessions(state) {
     : state.sessions;
 }
 
+function statPair(label, value) {
+  const span = element('span');
+  span.append(`${label} `, element('strong', value));
+  return span;
+}
+
+function tokenSavingsPairs(saved, baseline, scorer) {
+  const pair = element('div', undefined, 'metric-pair');
+  pair.append(
+    statPair('Saved', formatCompactCount(saved)),
+    statPair('Baseline', formatCompactCount(baseline)),
+  );
+  if (scorer !== null) pair.append(statPair('Scorer', formatCompactCount(scorer)));
+  return pair;
+}
+
+function tokenMetricCard(tokenMetrics) {
+  const title = 'Token savings (24h global)';
+  if (!tokenMetrics || typeof tokenMetrics !== 'object') {
+    return metric(title,
+      element('p', '-', 'metric-value metric-number'),
+      element('p', 'Token accounting unavailable', 'metric-description'));
+  }
+  const saved = tokenMetrics.net_tokens_saved_est ?? null;
+  const baseline = tokenMetrics.static_baseline_est ?? null;
+  const scorer = tokenMetrics.scorer_tokens_est ?? null;
+  const ratio = savingsRatio(saved, baseline);
+  if (ratio !== null) {
+    const suffix = saved < 0 ? ' (overrun)' : '';
+    return metric(title,
+      ringGauge({
+        fraction: ratio,
+        label: title,
+        caption: `${formatCompactCount(saved)} of ${formatCompactCount(baseline)}${suffix}`,
+        tone: savingsTone(ratio),
+      }),
+      tokenSavingsPairs(saved, baseline, scorer));
+  }
+  const detail = scorer !== null
+    ? `Scorer ${formatCompactCount(scorer)} tokens`
+    : 'No completed sessions in the last 24h';
+  return metric(title,
+    element('p', formatCompactCount(saved), 'metric-value metric-number'),
+    element('p', detail, 'metric-description metric-number'));
+}
+
 function metrics(state, client) {
-  const { health, doctor } = state;
+  const { health, doctor, metrics: tokenMetrics } = state;
   const scorer = health.model_pin ?? 'Model pin unavailable';
   const issues = health.issue_count === 1 ? 'issue' : 'issues';
   const sessions = scopedSessions(state);
   const strip = element('div', undefined, 'metrics');
   strip.append(
-    metric('Scorer', element('p', `${scorer} · ${probeText(doctor, health)}`, 'scorer-detail'),
+    metric('Scorer',
+      element('p', `${scorer} · ${probeText(doctor, health)}`, 'scorer-detail'),
       doctorControl(state, client)),
-    metric('Library', element('p', displayNumber(health.indexed_skills), 'metric-value metric-number'),
+    tokenMetricCard(tokenMetrics),
+    metric('Library',
+      element('p', formatCompactCount(health.indexed_skills), 'metric-value metric-number'),
       element('p', 'Indexed skills', 'metric-description'),
-      pill(`${displayNumber(health.issue_count)} ${issues}`, health.issue_count ? 'issue' : '')),
-    metric('Latency', element('p', latency(health.p50_ms), 'metric-value metric-number'),
-      element('p', `p50 · p95 ${latency(health.p95_ms)}`, 'metric-description metric-number')),
-    metric('Sessions', element('p', displayNumber(sessions.length), 'metric-value metric-number'),
-      element('p', state.worktree ? 'Sessions in worktree' : 'Recorded sessions', 'metric-description')),
+      pill(`${formatCompactCount(health.issue_count)} ${issues}`, health.issue_count ? 'issue' : 'ready')),
+    metric('Latency & Sessions',
+      element('p', formatDurationMs(health.p50_ms), 'metric-value metric-number'),
+      element('p', `p50 · p95 ${formatDurationMs(health.p95_ms)}`, 'metric-description metric-number'),
+      pill(`${formatCompactCount(sessions.length)} ${sessions.length === 1 ? 'session' : 'sessions'}`)),
   );
   return strip;
 }
@@ -157,25 +207,40 @@ function sessionPicker(sessions, client) {
 }
 
 const deliveryLabels = {
-  recommended: 'Recommended', load_requested: 'Load requested',
-  delivered: 'Delivered', unknown: 'Unknown delivery', stale: 'Stale',
+  delivered: ['Delivered', 'ready'],
+  load_requested: ['Load requested', ''],
+  recommended: ['Recommended', ''],
+  stale: ['Stale', 'warn'],
+  discovered: ['Discovered', ''],
+  eligible: ['Eligible', ''],
+  unknown: ['Unknown', ''],
 };
+
+const summaryCountFields = ['delivered', 'load_requested', 'recommended', 'stale', 'unknown'];
+
+function deliveryPill(state) {
+  const [label, tone] = deliveryLabels[state] ?? [state ?? 'Unknown', ''];
+  return pill(label, tone);
+}
 
 function sessionSummary(session) {
   const summary = element('div', undefined, 'session-summary');
   const deliveries = element('div', undefined, 'delivery-counts');
-  for (const [field, label] of Object.entries(deliveryLabels)) {
+  for (const field of summaryCountFields) {
+    const [label, tone] = deliveryLabels[field];
     const count = session.counts?.[field];
-    if (count != null) deliveries.append(pill(`${label} ${displayNumber(count)}`));
+    if (count != null) deliveries.append(pill(`${label} ${formatCompactCount(count)}`, count > 0 ? tone : ''));
   }
-  summary.append(pill(session.active_phase ?? 'Phase unavailable'),
-    element('p', `Est. net tokens saved ${displayNumber(session.net_tokens_saved_est)}`, 'session-savings'),
-    deliveries);
+  summary.append(
+    pill(session.active_phase ?? 'Phase unavailable'),
+    element('p', `Est. net tokens saved ${formatCompactCount(session.net_tokens_saved_est)}`, 'session-savings'),
+    deliveries,
+  );
   return summary;
 }
 
 function score(value, label, skill) {
-  if (value == null) return '—';
+  if (value == null) return '-';
   const percent = value / 100;
   const bar = element('progress');
   bar.max = 100;
@@ -186,20 +251,46 @@ function score(value, label, skill) {
   return result;
 }
 
+function abstainedSection(rows) {
+  if (!rows.length) return null;
+  const details = element('details', undefined, 'abstained-details');
+  details.dataset.disclosure = 'session-abstained';
+  const summary = element('summary', `Abstained / inactive (${rows.length})`);
+  summary.dataset.focusKey = 'session-abstained';
+  const columns = [
+    ['Skill', 'skill_id'], ['Scope', 'scope_root_id'],
+    ['Delivery', row => deliveryPill(row.delivery_state)],
+    ['Score', row => row.last_probability_bps == null ? '-' : `${displayNumber(row.last_probability_bps / 100)}%`],
+    ['Routing reason', 'last_reason'],
+  ];
+  details.append(summary, table('Abstained or inactive skills', columns, rows));
+  return details;
+}
+
 function sessionActivity(session) {
   const activity = element('div');
   const summary = element('div', undefined, 'panel-body');
   summary.append(sessionSummary(session));
+  const { primary, abstained } = partitionSessionSkills(session.skills);
   const columns = [
-    ['Skill', 'skill_id'], ['Scope', 'scope_root_id'], ['Delivery', 'delivery_state'],
+    ['Skill', 'skill_id'], ['Scope', 'scope_root_id'],
+    ['Delivery', row => deliveryPill(row.delivery_state)],
     ['Delivered via', 'delivered_via'],
     ['Score', row => score(row.last_probability_bps, 'Score', row.skill_id)],
     ['Smoothed score', row => score(row.ema_probability_bps, 'Smoothed score', row.skill_id)],
     ['Routing reason', 'last_reason'],
   ];
-  const rows = session.skills.length ? table('Session skills', columns, session.skills) :
-    emptyState('No tracked skills', 'Routing decisions will appear here when this session evaluates skills.');
+  const rows = primary.length
+    ? table('Session skills', columns, primary)
+    : emptyState(
+        abstained.length ? 'No active or recommended skills' : 'No tracked skills',
+        abstained.length
+          ? 'All tracked skills in this session are abstained or inactive. Expand the table below to inspect them.'
+          : 'Routing decisions will appear here when this session evaluates skills.',
+      );
   activity.append(summary, rows);
+  const collapsed = abstainedSection(abstained);
+  if (collapsed) activity.append(collapsed);
   return activity;
 }
 
@@ -223,7 +314,7 @@ function probeResults(probe) {
   meta.append(
     pill(`Ranker: ${probe.ranker}`),
     pill(`Mode: ${probe.method}`),
-    pill(`${displayNumber(probe.latency_ms)} ms`),
+    pill(formatDurationMs(probe.latency_ms)),
   );
   if (probe.degraded_reason) meta.append(pill(`Degraded: ${probe.degraded_reason}`, 'issue'));
   const columns = [

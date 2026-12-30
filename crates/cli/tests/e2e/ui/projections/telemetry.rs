@@ -191,6 +191,8 @@ fn parent_and_child_summaries_agree_across_cli_sessions_and_snapshot() -> TestRe
             "recommended":0,"load_requested":0,"delivered":0,"unknown":0,"stale":0,
         })
     );
+    assert_eq!(parent["static_baseline_est"], 90);
+    assert_eq!(child["static_baseline_est"], 40);
     assert_eq!(parent["net_tokens_saved_est"], 70);
     assert_eq!(child["net_tokens_saved_est"], 40);
     assert_eq!(parent["tokens_saved_est"], parent["net_tokens_saved_est"]);

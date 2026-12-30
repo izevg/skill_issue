@@ -8,11 +8,11 @@ const sessions = [
   parseSession({ ...base, session_pk: 's1' }),
   parseSession({ ...base, session_pk: 's2', child_id_opt: 'worker' }),
 ]
-const skill = { scope_root_id: `project:${'a'.repeat(64)}`, skill_id: 'sql-opt' }
+const skill = { scope_root_id: `project:${'a'.repeat(64)}`, skill_id: 'sql-opt', delivery_state: 'recommended' }
 const selector = { type: 'Select', label: 'Session' }
 const controls = { type: 'Button', text: /^(Preview|Pin|Mute)$/ }
 
-function panelFixture() {
+function panelFixture(binding: Record<string, unknown> = skill) {
   const reads: string[] = []
   const mutations: Control[] = []
   const data: Dashboard = {
@@ -25,7 +25,7 @@ function panelFixture() {
       'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest' },
       'skill-issue.session': ({ key }) => {
         reads.push(key)
-        return parseSkills({ skills: [skill] })
+        return parseSkills({ skills: [binding] })
       },
       'skill-issue.control': input => {
         mutations.push(input)
@@ -83,4 +83,34 @@ test('Orca panel sends a control for the selected child tuple and generation', a
     workspaceId: 'w1', key, generation: 7, root: skill.scope_root_id,
     skill: 'sql-opt', action: 'pin', enabled: true,
   }])
+})
+
+test('A resumed muted unknown binding exposes its routing reason and guarded Unmute action', async t => {
+  // Arrange
+  const binding = { ...skill, delivery_state: 'unknown', muted: true, last_reason: 'muted_by_operator' }
+  const { view, mutations } = panelFixture(binding)
+  const panel = await view
+  t.after(() => panel.unmount())
+  await panel.select(selector, 'session-1')
+  const table = { type: 'Table', label: 'Abstained or inactive skills' }
+
+  // Act
+  await panel.toggle({ type: 'Collapsible', label: 'Abstained / inactive (1)' })
+  const rows = panel.find(table)?.props.rows as Array<{ key: string }>
+  await panel.selectRows(table, [rows[0].key])
+  const reason = panel.find({ type: 'Text', text: binding.last_reason })
+  const preview = panel.find({ type: 'Button', text: 'Preview' })
+  const pin = panel.find({ type: 'Button', text: 'Pin' })
+  await panel.press({ type: 'Button', text: 'Unmute' })
+
+  // Assert
+  assert.ok(reason)
+  assert.ok(preview)
+  assert.ok(pin)
+  assert.deepEqual(mutations, [{
+    workspaceId: 'w1', key: sessions[1].key, generation: 7, root: skill.scope_root_id,
+    skill: 'sql-opt', action: 'mute', enabled: false,
+  }])
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
 })

@@ -1,4 +1,4 @@
-import { element, pill, table } from '../../dashboard.js';
+import { action, element, pill, table } from '../../dashboard.js';
 
 export const evidenceLabels = {
   operator_reviewed_untested: 'Reviewed (untested)',
@@ -13,6 +13,14 @@ const dimensions = {
   overlay_status: skill => [skill.overlay_status ?? 'none'],
   severity: skill => [severity(skill)],
 };
+
+const groupChoices = [
+  ['domain', 'Domain'],
+  ['role', 'Role'],
+  ['scope_tier', 'Scope tier'],
+  ['severity', 'Severity'],
+  ['flat', 'Flat'],
+];
 
 function severity(skill) {
   if (skill.overlay_status === 'quarantined' ||
@@ -64,6 +72,39 @@ export function updateFacetOptions(selects, skills) {
   }
 }
 
+function bucketCount(skills, key) {
+  if (key === 'flat') return skills.length;
+  return new Set(skills.flatMap(dimensions[key])).size;
+}
+
+const groupHandlers = new WeakMap();
+
+function ensureGroupButtons(container) {
+  const existing = [...container.querySelectorAll('button[data-group-key]')];
+  if (existing.length === groupChoices.length) return existing;
+  const buttons = groupChoices.map(([key, label]) => {
+    const button = action(label, () => groupHandlers.get(container)?.(key), false, `group:${key}`);
+    button.dataset.groupKey = key;
+    return button;
+  });
+  container.replaceChildren(...buttons);
+  return buttons;
+}
+
+export function renderGroupBar(container, select, skills, current, onChange) {
+  if (!container) return;
+  groupHandlers.set(container, onChange);
+  const buttons = ensureGroupButtons(container);
+  for (let index = 0; index < groupChoices.length; index += 1) {
+    const [key, label] = groupChoices[index];
+    const button = buttons[index];
+    const text = `${label} (${bucketCount(skills, key)})`;
+    if (button.textContent !== text) button.textContent = text;
+    button.setAttribute('aria-pressed', String(current === key));
+  }
+  if (select && select.value !== current) select.value = current;
+}
+
 function groupTable(group, rows, columns) {
   const area = element('section', undefined, 'library-group');
   const grid = table(group, columns, rows, 'library');
@@ -88,7 +129,12 @@ export function groupedSkills(skills, grouping, columns) {
   const body = element('div');
   const order = grouping === 'severity'
     ? ['Blockers', 'Warnings', 'Healthy'].filter(name => groups.has(name))
-    : [...groups.keys()].sort();
+    : [...groups.keys()].sort((left, right) => {
+        if (left === 'Unassigned') return 1;
+        if (right === 'Unassigned') return -1;
+        const diff = (groups.get(right)?.length ?? 0) - (groups.get(left)?.length ?? 0);
+        return diff !== 0 ? diff : left.localeCompare(right);
+      });
   body.append(...order.map(name => groupTable(name, groups.get(name), columns)));
   return body;
 }

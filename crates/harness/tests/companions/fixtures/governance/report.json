@@ -80,6 +80,7 @@
         {
           "scope_root_id": "global",
           "skill_id": "lint-notes",
+          "path": "skills/lint-notes/SKILL.md",
           "name": "lint-notes",
           "content_fingerprint": "sha256:30934a8531ed456f224abd6b2a17628cef2486c5506b93c47c1088e466fa9170",
           "text_digest": "sha256:d2f98830a8a0b3e971906b03e80e913971b90eef964f1f8eaf7afeaa88b1ab59",
@@ -93,6 +94,7 @@
         {
           "scope_root_id": "global",
           "skill_id": "pdf-extract",
+          "path": "skills/pdf-extract/SKILL.md",
           "name": "pdf-extract",
           "content_fingerprint": "sha256:8d7c8d1d993129fa5a282ef7784deafb680e4180c7ce4475be8898c80ee93f04",
           "text_digest": "sha256:e63998913f9dfbe49320f4ce2252652cc0c6283533c812a5f33972d8ca8facea",
@@ -111,6 +113,7 @@
         {
           "scope_root_id": "global",
           "skill_id": "pdf-tables",
+          "path": "skills/pdf-tables/SKILL.md",
           "name": "pdf-tables",
           "content_fingerprint": "sha256:b76bd2f5ab091ab812c3257378c6ecb7fe2d3f34092edd9aed054d60135b2bbe",
           "text_digest": "sha256:88578f1578c88cec52e266e5370760733cbe1129f3ce942677d5b42663924e35",

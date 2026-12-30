@@ -150,6 +150,7 @@ pub(crate) fn session_status(state: &SessionState, snapshot: &UiSnapshot) -> Val
     let settings = snapshot.skill_settings.get(&session_pk);
     let metadata = snapshot.skill_metadata.get(&session_pk);
     let summary = snapshot.session_summaries.get(&session_pk);
+    let baseline = summary.and_then(|row| row.static_baseline_est);
     let savings = summary.and_then(|row| row.net_tokens_saved_est);
     let bindings: Vec<_> = state
         .bindings
@@ -163,7 +164,7 @@ pub(crate) fn session_status(state: &SessionState, snapshot: &UiSnapshot) -> Val
         "parent_session_pk":summary.and_then(|row| row.parent_session_pk.as_deref()),
         "active_phase":summary.map(|row| row.active_phase.as_str()),
         "counts":summary.map(delivery_counts),
-        "net_tokens_saved_est":savings,"tokens_saved_est":savings,
+        "static_baseline_est":baseline,"net_tokens_saved_est":savings,"tokens_saved_est":savings,
         "last_event_at_ms":summary.and_then(|row| row.last_event_at_ms),
         "is_pinned":state.pinned,"skills":bindings,
         "updated_at_ms":summary.map_or(state.last_activity_ms, |row| row.updated_at_ms),

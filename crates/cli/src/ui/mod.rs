@@ -209,70 +209,89 @@ fn handle(server: &Server, mut stream: TcpStream) -> io::Result<()> {
     api::handle(server, request, stream)
 }
 
+const HTML_MIME: &str = "text/html; charset=utf-8";
+const JS_MIME: &str = "text/javascript; charset=utf-8";
+const CSS_MIME: &str = "text/css; charset=utf-8";
+const SVG_MIME: &str = "image/svg+xml";
+
+const STATIC_ASSETS: &[(&str, &str, &[u8])] = &[
+    ("/", HTML_MIME, include_bytes!("assets/index.html")),
+    ("/app.js", JS_MIME, include_bytes!("assets/app.js")),
+    (
+        "/dashboard.js",
+        JS_MIME,
+        include_bytes!("assets/dashboard.js"),
+    ),
+    ("/app.css", CSS_MIME, include_bytes!("assets/app.css")),
+    (
+        "/views/chrome.js",
+        JS_MIME,
+        include_bytes!("assets/views/chrome.js"),
+    ),
+    (
+        "/views/library.js",
+        JS_MIME,
+        include_bytes!("assets/views/library.js"),
+    ),
+    (
+        "/views/governance/audit.js",
+        JS_MIME,
+        include_bytes!("assets/views/governance/audit.js"),
+    ),
+    (
+        "/views/governance/facets.js",
+        JS_MIME,
+        include_bytes!("assets/views/governance/facets.js"),
+    ),
+    (
+        "/views/repair/keywords.js",
+        JS_MIME,
+        include_bytes!("assets/views/repair/keywords.js"),
+    ),
+    (
+        "/views/operations.js",
+        JS_MIME,
+        include_bytes!("assets/views/operations.js"),
+    ),
+    (
+        "/views/metrics/format.js",
+        JS_MIME,
+        include_bytes!("assets/views/metrics/format.js"),
+    ),
+    (
+        "/views/metrics/ring.js",
+        JS_MIME,
+        include_bytes!("assets/views/metrics/ring.js"),
+    ),
+    (
+        "/views/metrics/visuals.css",
+        CSS_MIME,
+        include_bytes!("assets/views/metrics/visuals.css"),
+    ),
+    (
+        "/views/panels.css",
+        CSS_MIME,
+        include_bytes!("assets/views/panels.css"),
+    ),
+    (
+        "/favicon.svg",
+        SVG_MIME,
+        include_bytes!("../../../../docs/assets/icon.svg"),
+    ),
+    (
+        "/banner.svg",
+        SVG_MIME,
+        include_bytes!("../../../../docs/assets/banner.svg"),
+    ),
+];
+
 fn static_content(request: &Request) -> Option<Response> {
-    const HTML: &str = "text/html; charset=utf-8";
-    const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
-    const CSS: &str = "text/css; charset=utf-8";
-    const SVG: &str = "image/svg+xml";
-    const ASSETS: &[(&str, &str, &[u8])] = &[
-        ("/", HTML, include_bytes!("assets/index.html")),
-        ("/app.js", JAVASCRIPT, include_bytes!("assets/app.js")),
-        (
-            "/dashboard.js",
-            JAVASCRIPT,
-            include_bytes!("assets/dashboard.js"),
-        ),
-        ("/app.css", CSS, include_bytes!("assets/app.css")),
-        (
-            "/views/chrome.js",
-            JAVASCRIPT,
-            include_bytes!("assets/views/chrome.js"),
-        ),
-        (
-            "/views/library.js",
-            JAVASCRIPT,
-            include_bytes!("assets/views/library.js"),
-        ),
-        (
-            "/views/governance/audit.js",
-            JAVASCRIPT,
-            include_bytes!("assets/views/governance/audit.js"),
-        ),
-        (
-            "/views/governance/facets.js",
-            JAVASCRIPT,
-            include_bytes!("assets/views/governance/facets.js"),
-        ),
-        (
-            "/views/repair/keywords.js",
-            JAVASCRIPT,
-            include_bytes!("assets/views/repair/keywords.js"),
-        ),
-        (
-            "/views/operations.js",
-            JAVASCRIPT,
-            include_bytes!("assets/views/operations.js"),
-        ),
-        (
-            "/views/panels.css",
-            CSS,
-            include_bytes!("assets/views/panels.css"),
-        ),
-        (
-            "/favicon.svg",
-            SVG,
-            include_bytes!("../../../../docs/assets/icon.svg"),
-        ),
-        (
-            "/banner.svg",
-            SVG,
-            include_bytes!("../../../../docs/assets/banner.svg"),
-        ),
-    ];
     if request.method != "GET" {
         return None;
     }
-    let &(_, mime, bytes) = ASSETS.iter().find(|(path, _, _)| *path == request.path)?;
+    let &(_, mime, bytes) = STATIC_ASSETS
+        .iter()
+        .find(|(path, _, _)| *path == request.path)?;
     Some(Response {
         status: 200,
         mime,

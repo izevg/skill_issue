@@ -27,13 +27,16 @@ type Collision = {
   overlap: number
 }
 
+type Blocker = { target: string; code: string; message: string }
 type Quarantine = { namespace: string; skill: string; code: string; message: string }
 
 export type Governance = {
   blockers: number
+  blockerEntries?: Blocker[]
   collisions: Collision[]
   warnings: number
   uniqueFiles: number
+  healthySkills?: number | null
   overlay: {
     enabled: boolean
     active: number
@@ -72,6 +75,15 @@ function collision(value: unknown): Collision {
   }
 }
 
+function blockerEntry(value: unknown): Blocker {
+  const row = record(value)
+  const id = nonempty(row.skill_id)
+  const root = nonempty(row.scope_root_id)
+  const path = nonempty(row.path)
+  const target = root && id ? `${root} / ${id}` : (path ?? id ?? root ?? nonempty(row.namespace) ?? 'Catalog')
+  return { target, code: text(row.code), message: text(row.message) }
+}
+
 function quarantine(value: unknown): Quarantine {
   const row = record(value)
   const id = nonempty(row.skill_id)
@@ -107,14 +119,40 @@ function slot(row: Record<string, unknown>): string {
   return JSON.stringify([row.scope_root_id, row.skill_id])
 }
 
-function diagnosticSkills(blockers: unknown[], diagnosed: unknown[]): Map<string, CatalogSkill['severity']> {
+type WireRow = Record<string, unknown>
+
+function fileKey(row: WireRow): string {
+  return JSON.stringify([row.scope_root_id, row.path])
+}
+
+function matchesFile(issue: WireRow, winner: WireRow): boolean {
+  return (issue.scope_root_id ?? winner.scope_root_id) === winner.scope_root_id &&
+    (issue.path ?? winner.path) === winner.path &&
+    (issue.skill_id ?? winner.skill_id) === winner.skill_id
+}
+
+function validationSeverity(row: WireRow, winner: WireRow): CatalogSkill['severity'] {
+  const issues = arrayField(row, 'validation_issues').map(record).filter(issue => matchesFile(issue, winner))
+  if (issues.some(issue => issue.severity === 'error')) return 'Blockers'
+  return issues.some(issue => issue.severity === 'warning') ? 'Warnings' : 'Healthy'
+}
+
+function diagnosticSkills(winners: WireRow[], blockers: unknown[], diagnosed: unknown[]) {
+  const files = new Map(winners.filter(row => nonempty(row.path)).map(row => [fileKey(row), row]))
   const severities = new Map<string, CatalogSkill['severity']>()
   for (const value of diagnosed) {
     const row = record(value)
-    const issues = arrayField(row, 'validation_issues').map(record)
-    if (issues.some(issue => issue.severity === 'warning')) severities.set(slot(row), 'Warnings')
+    const winner = files.get(fileKey(row))
+    if (!winner || !matchesFile(row, winner)) continue
+    const severity = validationSeverity(row, winner)
+    const key = slot(winner)
+    if (severity !== 'Healthy' && severities.get(key) !== 'Blockers') severities.set(key, severity)
   }
-  for (const blocker of blockers) severities.set(slot(record(blocker)), 'Blockers')
+  for (const value of blockers) {
+    const row = record(value)
+    const winner = row.path == null ? row : files.get(fileKey(row))
+    if (winner && matchesFile(row, winner)) severities.set(slot(winner), 'Blockers')
+  }
   return severities
 }
 
@@ -138,13 +176,18 @@ function catalogSkill(value: unknown, severities: Map<string, CatalogSkill['seve
 
 export function parseGovernance(data: Record<string, unknown>, issues: Record<string, unknown>): Governance {
   const hygiene = record(data.hygiene)
+  const facets = record(data.facets)
   const blockers = arrayField(data, 'blockers')
-  const severities = diagnosticSkills(blockers, arrayField(issues, 'skills'))
+  const winners = arrayField(facets, 'skills').map(record)
+  const severities = diagnosticSkills(winners, blockers, arrayField(issues, 'skills'))
+  const healthyRaw = integer(facets.healthy_skills)
   return {
     blockers: blockers.length,
+    blockerEntries: blockers.map(blockerEntry),
     collisions: arrayField(data, 'collisions').map(collision),
     warnings: count(hygiene.total_warnings), uniqueFiles: count(hygiene.unique_affected_files),
+    healthySkills: healthyRaw !== null && healthyRaw >= 0 ? healthyRaw : null,
     overlay: overlay(record(data.overlay)),
-    skills: arrayField(record(data.facets), 'skills').map(value => catalogSkill(value, severities))
+    skills: winners.map(value => catalogSkill(value, severities))
   }
 }

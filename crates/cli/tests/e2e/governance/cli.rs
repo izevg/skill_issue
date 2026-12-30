@@ -258,3 +258,149 @@ fn library_audit_isolates_collisions_to_active_project_scope() -> TestResult {
     assert_eq!(foreign_json["collisions"][0]["relation"], "alternative");
     Ok(())
 }
+
+fn facet_domain<'a>(audit: &'a serde_json::Value, skill_id: &str) -> Option<&'a str> {
+    audit["facets"]["skills"]
+        .as_array()?
+        .iter()
+        .find(|row| row["skill_id"] == skill_id)
+        .and_then(|row| row["domain"].as_str())
+}
+
+#[test]
+fn library_audit_applies_advisory_domain_precedence_through_real_refresh() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    sandbox.write(
+        ".agents/skills/jira-tickets/SKILL.md",
+        "---\nname: jira-tickets\ndescription: Track sprint issues.\nkeywords: [sprint]\ndomain: finance\n---\nBody\n",
+    )?;
+    sandbox.write(
+        ".agents/skills/architectural/react-helper/SKILL.md",
+        "---\nname: react-helper\ndescription: Helper notes.\nkeywords: [helper]\n---\nBody\n",
+    )?;
+    sandbox.write(
+        ".agents/skills/react-testing-unit/SKILL.md",
+        "---\nname: react-testing-unit\ndescription: Neutral metadata.\nkeywords: [helper]\n---\nBody\n",
+    )?;
+    sandbox.write(
+        ".agents/skills/pytest/SKILL.md",
+        "---\nname: pytest\ndescription: Neutral metadata.\nkeywords: [helper]\n---\nBody\n",
+    )?;
+    sandbox.write(
+        ".agents/skills/orca-cli/SKILL.md",
+        "---\nname: orca-cli\ndescription: Workspace orchestration.\nkeywords: [workspace]\n---\nBody\n",
+    )?;
+    sandbox.write(
+        ".agents/skills/lint-notes/SKILL.md",
+        "---\nname: lint-notes\ndescription: Review changelog punctuation.\nkeywords: [changelog]\n---\nBody\n",
+    )?;
+    enable_overlay_config(&sandbox, "")?;
+    sandbox.run(&["index", "refresh", "--json"])?;
+    let plan = json_response(&sandbox.run(&[
+        "library",
+        "aliases",
+        "plan",
+        "--namespace",
+        "global",
+        "--skill",
+        "orca-cli",
+        "--alias",
+        "orcactl",
+        "--domain",
+        "devops",
+        "--json",
+    ])?)?;
+    sandbox.run(&[
+        "library",
+        "aliases",
+        "apply",
+        "--plan-id",
+        plan["plan_id"].as_str().ok_or("missing plan_id")?,
+        "--expect-sha256",
+        plan["pre_image_sha256"].as_str().ok_or("missing pre_sha")?,
+        "--confirm-maintenance",
+        "--namespace",
+        "global",
+        "--skill",
+        "orca-cli",
+        "--alias",
+        "orcactl",
+        "--domain",
+        "devops",
+        "--json",
+    ])?;
+
+    // Act
+    let audit = json_response(&sandbox.run(&["library", "audit", "--json"])?)?;
+
+    // Assert
+    assert_eq!(facet_domain(&audit, "jira-tickets"), Some("finance"));
+    assert_eq!(facet_domain(&audit, "react-helper"), Some("architecture"));
+    assert_eq!(facet_domain(&audit, "react-testing-unit"), Some("testing"));
+    assert_eq!(facet_domain(&audit, "pytest"), Some("testing"));
+    assert_eq!(facet_domain(&audit, "orca-cli"), Some("devops"));
+    assert_eq!(facet_domain(&audit, "lint-notes"), None);
+    Ok(())
+}
+
+#[test]
+fn library_audit_counts_visible_winner_health_without_penalizing_excluded_files() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    sandbox.write(
+        ".agents/skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: Clean alpha skill.\nkeywords: [alpha]\n---\nBody\n",
+    )?;
+    sandbox.write(
+        ".agents/skills/beta/SKILL.md",
+        "---\nname: beta\ndescription: Warning and quarantined winner.\n---\nBody\n",
+    )?;
+    sandbox.write(".agents/skills/broken/SKILL.md", "---\n: broken: [yaml\n")?;
+    enable_overlay_config(&sandbox, "")?;
+    sandbox.run(&["index", "refresh", "--json"])?;
+    sandbox.write(
+        "config/skill-issue/aliases.toml",
+        "schema_version = 1\n\n[[entries]]\nnamespace = \"global\"\nskill_id = \"beta\"\nexpected_text_digest = \"deadbeef\"\naliases = [\"betax\"]\n",
+    )?;
+    sandbox.run(&["index", "refresh", "--json"])?;
+
+    // Act
+    let audit = json_response(&sandbox.run(&["library", "audit", "--json"])?)?;
+
+    // Assert
+    assert_eq!(audit["facets"]["skills"].as_array().map(Vec::len), Some(2));
+    assert_eq!(audit["facets"]["healthy_skills"], 1);
+    assert_eq!(audit["facets"]["affected_skills"], 1);
+    assert_eq!(audit["blockers"].as_array().map(Vec::len), Some(2));
+    assert_eq!(audit["hygiene"]["unique_affected_files"], 1);
+    Ok(())
+}
+
+#[test]
+fn library_audit_keeps_clean_winner_healthy_when_excluded_file_has_same_id() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    sandbox.write(
+        ".agents/skills/pdf-extract/SKILL.md",
+        "---\nname: pdf-extract\ndescription: Extract PDF text.\nkeywords: [pdf]\n---\nBody\n",
+    )?;
+    sandbox.write(
+        ".agents/skills/other/pdf-extract/SKILL.md",
+        "---\n: broken: [yaml\n",
+    )?;
+
+    // Act
+    sandbox.run(&["index", "refresh", "--json"])?;
+    let audit = json_response(&sandbox.run(&["library", "audit", "--json"])?)?;
+
+    // Assert
+    let facets = &audit["facets"];
+    let blocker = &audit["blockers"][0];
+    assert_eq!(blocker["skill_id"], "pdf-extract");
+    assert_eq!(blocker["path"], "skills/other/pdf-extract/SKILL.md");
+    assert_eq!(facets["healthy_skills"], 1);
+    assert_eq!(facets["affected_skills"], 0);
+    assert_eq!(facets["skills"][0]["path"], "skills/pdf-extract/SKILL.md");
+    Ok(())
+}

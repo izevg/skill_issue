@@ -73,7 +73,7 @@ test('Orca panel renders live session counts and pins the explicitly selected ch
   await user.selectOptions(picker, 'session-' + child);
   await user.click(await screen.findByText('Pin', pin));
 
-  const expectedSaved = 'Session tokens saved: ' + sessions[child].saved;
+  const expectedSaved = 'Saved ' + sessions[child].saved;
   expect(before).toBeNull();
   expect(screen.getByText(expectedSaved).textContent).toBe(expectedSaved);
   expect(screen.getByText(/Delivered 0 · Recommended 1/).textContent).toContain('Stale 0');
@@ -105,6 +105,21 @@ test('Orca refresh announces the request and updates the timestamp even without 
   expect(screen.queryByRole('status')).toBeNull();
   expect(screen.getByText(/Updated/).querySelector('time').dateTime).not.toBe(initial);
   expect(dashboard).toHaveBeenCalledTimes(2);
+});
+
+test('Orca clamps RelativeTime at render time when the wall clock moves backward after refresh', async () => {
+  const initialTime = 1_750_000_060_000;
+  const skewedTime = initialTime - 33_000;
+  const now = vi.spyOn(Date, 'now').mockReturnValue(initialTime);
+  const dashboard = vi.fn().mockResolvedValue(sampleDashboard());
+  const user = await mountPanel({ 'skill-issue.dashboard': dashboard });
+
+  now.mockReturnValue(skewedTime);
+  await user.click(screen.getByRole('tab', { name: 'Worktrees' }));
+  const renderedAt = Date.parse(screen.getByText(/Updated/).querySelector('time').dateTime);
+
+  expect(dashboard).toHaveBeenCalledTimes(1);
+  expect(renderedAt).toBeLessThanOrEqual(skewedTime);
 });
 
 test('Orca background refresh keeps the loaded timestamp and actions available', async () => {
@@ -204,17 +219,17 @@ async function mountGovernance(governance = parseGovernance(auditFixture.governa
 }
 
 test.each([
-  ['domain', 'data (2)', 'Replay verified'],
-  ['role', 'reviewer (2)', 'Replay verified'],
-  ['scope', 'global (3)', 'Replay verified'],
-  ['severity', 'Blockers (1)', 'Quarantined'],
-])('Orca groups Health skills by %s', async (mode, group, badge) => {
+  ['Domain', 'data (2)', 'Replay verified'],
+  ['Role', 'reviewer (2)', 'Replay verified'],
+  ['Scope', 'global (3)', 'Replay verified'],
+  ['Severity', 'Blockers (1)', 'Quarantined'],
+])('Orca groups Health skills by %s', async (buttonLabel, group, badge) => {
   const report = parseGovernance(auditFixture.governance, auditFixture.issues);
   report.skills.find(skill => skill.id === 'pdf-extract').evidence = 'local_replay_verified';
   const { user, health } = await mountGovernance(report);
   const card = within(health).getByRole('region', { name: 'Governance' });
 
-  await user.selectOptions(within(card).getByLabelText('Group skills by'), mode);
+  await user.click(within(card).getByRole('button', { name: buttonLabel, exact: true }));
   const row = within(card).getByText(group, { selector: 'summary' }).parentElement;
   const labels = row.textContent;
 
@@ -265,10 +280,10 @@ test('Orca Health preserves index and scorer information without governance', as
 
   const content = within(health);
   const fallback = content.getByText('Governance is unavailable on this server.').textContent;
-  const scorer = content.getByRole('heading', { name: 'Index & Scorer' }).textContent;
+  const scorer = content.getByRole('heading', { name: 'Token Economics & Scorer' }).textContent;
 
   expect(fallback).toBe('Governance is unavailable on this server.');
-  expect(scorer).toBe('Index & Scorer');
+  expect(scorer).toBe('Token Economics & Scorer');
 });
 
 test('Orca keeps the last loaded snapshot visible when a background request fails', async () => {
@@ -363,7 +378,7 @@ test('Orca tabs show structured details and a dismissible read-only skill previe
   const closed = screen.queryByText('# Skill instructions');
   await user.click(screen.getByRole('tab', { name: 'Health' }));
   const health = within(screen.getByRole('tabpanel', { name: 'Health' }));
-  const stats = ['Indexed skills', 'Circuit breaker', 'Scorer tokens', 'fixture@1.0.0']
+  const stats = ['Indexed skills', 'Circuit', 'Scorer tokens', 'fixture@1.0.0']
     .map(label => health.getByText(label).textContent);
   await user.click(screen.getByRole('tab', { name: 'Settings' }));
   const settings = within(screen.getByRole('tabpanel', { name: 'Settings' }));
@@ -376,7 +391,7 @@ test('Orca tabs show structured details and a dismissible read-only skill previe
   expect(closePosition & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   expect(closed).toBeNull();
   expect(control).toHaveBeenCalledWith(expect.objectContaining({ action: 'preview', key: session.key }));
-  expect(stats).toEqual(['Indexed skills', 'Circuit breaker', 'Scorer tokens', 'fixture@1.0.0']);
+  expect(stats).toEqual(['Indexed skills', 'Circuit', 'Scorer tokens', 'fixture@1.0.0']);
   expect(harness).toBe('codex');
   expect(executable).toBe('skill-issue');
   expect(screen.getByRole('tabpanel', { name: 'Sessions' })).toBeTruthy();

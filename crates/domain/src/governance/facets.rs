@@ -3,9 +3,12 @@
 //! Facets are strictly descriptive metadata. They never alter Stage 1 eligibility,
 //! `workflow_only` flags, or lexical winner ordering.
 
+mod infer;
+
 pub use crate::safety::skill_doc::{
     MAX_DOMAIN_CHARS, MAX_ROLE_CHARS, MAX_ROLES_PER_ENTRY, normalize_domain, normalize_roles,
 };
+pub use infer::{DomainInferenceInput, infer_advisory_domain};
 
 /// Reviewed canonical default domains (open vocabulary; custom/unknown values remain allowed).
 pub const CANONICAL_DOMAINS: &[&str] = &[

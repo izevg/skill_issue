@@ -6,6 +6,7 @@
       "indexed_skills": 1,
       "issue_count": 0,
       "catalog_revision": 1,
+      "alias_set_digest": "sha256:561d0748f03d50cd034ffa58d8ee0d116000f399520f114aa646cc4334e418b5",
       "root_count": 1,
       "wal_and_fts_ok": true,
       "db_size_bytes": 1,
@@ -40,6 +41,7 @@
             "unknown": 0,
             "stale": 0
           },
+          "static_baseline_est": 10,
           "net_tokens_saved_est": -96,
           "tokens_saved_est": -96,
           "last_event_at_ms": 1,
@@ -82,6 +84,7 @@
             "unknown": 0,
             "stale": 0
           },
+          "static_baseline_est": 10,
           "net_tokens_saved_est": -96,
           "tokens_saved_est": -96,
           "last_event_at_ms": 1,
@@ -131,6 +134,7 @@
             "unknown": 0,
             "stale": 0
           },
+          "static_baseline_est": 10,
           "net_tokens_saved_est": -96,
           "tokens_saved_est": -96,
           "last_event_at_ms": 1,
@@ -173,6 +177,7 @@
             "unknown": 0,
             "stale": 0
           },
+          "static_baseline_est": 10,
           "net_tokens_saved_est": -96,
           "tokens_saved_est": -96,
           "last_event_at_ms": 1,
@@ -208,7 +213,14 @@
           "skill_id": "pdf-extract",
           "name": "pdf-extract",
           "description": "Extract PDF tables into CSV.",
-          "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d"
+          "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
+          "text_digest": "sha256:28937b4495c05ac1433f6fd217809ccf430fd1d47950e040586a08f69f3c8a79",
+          "roles": [],
+          "domain": null,
+          "scope_tier": "global",
+          "effective_aliases": [],
+          "overlay_status": "none",
+          "evidence_status": null
         }
       ],
       "metrics": {
@@ -382,7 +394,14 @@
           "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
           "resource_count": 0,
           "repairable": false,
-          "validation_issues": []
+          "validation_issues": [],
+          "text_digest": "sha256:28937b4495c05ac1433f6fd217809ccf430fd1d47950e040586a08f69f3c8a79",
+          "roles": [],
+          "domain": null,
+          "scope_tier": "global",
+          "effective_aliases": [],
+          "overlay_status": "none",
+          "evidence_status": null
         }
       ],
       "schema_version": "1",
@@ -423,6 +442,7 @@
         "unknown": 0,
         "stale": 0
       },
+      "static_baseline_est": 10,
       "net_tokens_saved_est": -96,
       "tokens_saved_est": -96,
       "last_event_at_ms": 1,

@@ -304,14 +304,17 @@ test('Orca deactivation cancels a queued reconnect', async () => {
 });
 
 test('Orca dashboard decodes the binary session summary and authenticates its requests', async () => {
-  const hosts = fixture.http.sessions.sessions.map(row => ({ ...row, tokens_saved_est: -1 }));
+  const hosts = fixture.http.sessions.sessions.map(row => ({
+    ...row, tokens_saved_est: -1, static_baseline_est: 7200,
+  }));
   const host = await attach({ sessions: { ...fixture.http.sessions, sessions: hosts } });
   const dashboard = host.panels.get('skill-issue.dashboard');
 
   const result = await dashboard();
 
   expect(result.sessions.find(row => row.child === 'agent')).toMatchObject({
-    standing: child.active_phase, counts: child.counts, saved: child.net_tokens_saved_est, lastEvent: child.last_event_at_ms,
+    standing: child.active_phase, counts: child.counts, saved: child.net_tokens_saved_est, baseline: 7200,
+    lastEvent: child.last_event_at_ms,
   });
   expect(host.reads).toContainEqual(['sessions', 'Bearer ' + token]);
   expect(result.health).toContain('Scorer: closed circuit; pin: fixture@1.0.0.');

@@ -17,6 +17,7 @@ export type Session = {
   counts: DeliveryCounts
   lastEvent: number | null
   saved: number | null
+  baseline?: number | null
 }
 
 export type Skill = {
@@ -153,7 +154,8 @@ export function parseSession(value: unknown): Session {
   return {
     key: JSON.stringify([harness, host, child]), pk: segment(pk), harness, host, child, worktree, generation,
     standing: nonempty(data.active_phase) ?? 'unknown', counts: deliveryCounts(data.counts),
-    lastEvent: integer(data.last_event_at_ms), saved: integer(data.net_tokens_saved_est)
+    lastEvent: integer(data.last_event_at_ms), saved: integer(data.net_tokens_saved_est),
+    baseline: integer(data.static_baseline_est)
   }
 }
 

@@ -1,6 +1,10 @@
 import { existsSync } from 'node:fs';
 import { chromium } from 'playwright-core';
-import { onTestFinished } from 'vitest';
+import { beforeAll, onTestFinished } from 'vitest';
+import { seederBinary } from '../support/session.mjs';
+
+// Every journey uses the Rust fixture. Keep a cold build outside individual test timeouts.
+beforeAll(async () => { await seederBinary(); }, 150_000);
 
 export function cleanupStack() {
   const stack = [];

@@ -2,6 +2,7 @@ import {
   atom, Badge, Button, Callout, Heading, plugin, read, RelativeTime, Row, set, shell, Spinner, Stack,
   Tab, Tabs, Text, Toolbar, type Atom, type PanelContext
 } from 'orca'
+import { clampPastTimestamp } from './metrics/format'
 import {
   canonicalJson, controlTarget, dashboardFromWorker, errorMessage, preferredKey, selectedSession,
   type Control, type Dashboard, type LookupResult, type Skill
@@ -125,7 +126,7 @@ async function loadDashboard(request: number, silent: boolean) {
   const detail = data && next ? await requestSession(data, next, silent) : null
   if (request !== revision) return
   const changed = applyDashboard(data, next, detail)
-  if (!data || !silent || changed) setIfChanged(refreshedAt, data ? Date.now() : null)
+  if (!data || !silent || changed) setIfChanged(refreshedAt, data ? clampPastTimestamp(Date.now()) : null)
 }
 
 async function refresh(focusChanged = false) {
@@ -364,7 +365,7 @@ function Header({ data }: { data: Dashboard | null }) {
 
 function RefreshStatus({ at }: { at: number | null }) {
   if (read(refreshing)) return <Spinner label="Refreshing status…" />
-  if (at !== null) return <Text size="sm" muted>Updated <RelativeTime at={at} format="short" muted /></Text>
+  if (at !== null) return <Text size="sm" muted>Updated <RelativeTime at={clampPastTimestamp(at)} format="short" muted /></Text>
   return null
 }
 
@@ -388,7 +389,8 @@ function DashboardTabs({ data }: { data: Dashboard }) {
       <WorktreesView data={data} onSelect={inspectWorktree} />
     </Tab>
     <Tab value="health" label="Health" icon="gauge">
-      <HealthView data={data} diagnostics={<DoctorDiagnostics />} />
+      <HealthView data={data} diagnostics={<DoctorDiagnostics />}
+        onOpenWebUi={data.uiUrl ? () => openWebUi(data.uiUrl) : undefined} />
     </Tab>
     <Tab value="settings" label="Settings" icon="settings"><PluginSettings /></Tab>
   </Tabs>
@@ -409,10 +411,6 @@ function DoctorDiagnostics() {
   return <Diagnostics busy={read(doctorBusy)} report={read(doctorReport)} />
 }
 
-function RecoveryDiagnostics() {
-  return read(doctorBusy) || read(doctorReport) ? <DoctorDiagnostics /> : null
-}
-
 function Offline({ error }: { error: string }) {
   return <Callout tone="warning" title="Dashboard offline">
     <Stack gap="sm">
@@ -431,6 +429,6 @@ export default function Panel() {
     {!data && error ? <Offline error={error} /> : null}
     {data && <DashboardTabs data={data} />}
     {!data && !error && !read(refreshing) && <Text muted>Focus a local worktree.</Text>}
-    {!data && <RecoveryDiagnostics />}
+    {!data && (read(doctorBusy) || read(doctorReport)) && <DoctorDiagnostics />}
   </Stack>
 }

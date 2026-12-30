@@ -15,6 +15,7 @@ pub struct UiSessionSummary {
     pub delivered_count: u64,
     pub unknown_count: u64,
     pub deactivated_count: u64,
+    pub static_baseline_est: Option<i64>,
     pub net_tokens_saved_est: Option<i64>,
     pub updated_at_ms: i64,
     pub last_event_at_ms: Option<u64>,
@@ -24,7 +25,8 @@ pub(super) fn sessions(
     db: &Connection,
     now_ms: i64,
 ) -> Result<BTreeMap<String, UiSessionSummary>, ApplicationError> {
-    let all = rows(db,
+    let all = rows(
+        db,
         "WITH bindings AS (
             SELECT session_pk,
                 COUNT(*) FILTER (WHERE delivery_state = 'recommended') AS recommended,
@@ -34,10 +36,12 @@ pub(super) fn sessions(
                 COUNT(*) FILTER (WHERE delivery_state = 'stale') AS deactivated
             FROM session_skill_states GROUP BY session_pk
          ), savings AS (
-            SELECT session_pk, SUM(tokens_saved_est) FILTER (WHERE event_kind = 'static_baseline')
-                               - COALESCE(SUM(tokens_spent_est) FILTER (
-                                    WHERE event_kind IN ('recommendation', 'loaded_skill', 'scorer_call')
-                                 ), 0) AS net
+            SELECT session_pk,
+                   SUM(tokens_saved_est) FILTER (WHERE event_kind = 'static_baseline') AS baseline,
+                   SUM(tokens_saved_est) FILTER (WHERE event_kind = 'static_baseline')
+                   - COALESCE(SUM(tokens_spent_est) FILTER (
+                        WHERE event_kind IN ('recommendation', 'loaded_skill', 'scorer_call')
+                     ), 0) AS net
             FROM telemetry_events WHERE session_pk IS NOT NULL GROUP BY session_pk
          ), events AS (
             SELECT session_pk, MAX(created_at_ms) AS last_at
@@ -55,10 +59,12 @@ pub(super) fn sessions(
                 ELSE s.active_phase
             END,
             COALESCE(b.recommended, 0), COALESCE(b.pending, 0), COALESCE(b.delivered, 0),
-            COALESCE(b.unknown, 0), COALESCE(b.deactivated, 0), savings.net, s.updated_at_ms, events.last_at
+            COALESCE(b.unknown, 0), COALESCE(b.deactivated, 0), savings.baseline, savings.net,
+            s.updated_at_ms, events.last_at
          FROM sessions s LEFT JOIN bindings b USING (session_pk)
          LEFT JOIN savings USING (session_pk) LEFT JOIN events USING (session_pk)",
-        [now_ms], summary,
+        [now_ms],
+        summary,
     )?;
     Ok(all.into_iter().collect())
 }
@@ -81,9 +87,10 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<(String, UiSessionSummary)> {
             delivered_count,
             unknown_count,
             deactivated_count,
-            net_tokens_saved_est: row.get(8)?,
-            updated_at_ms: row.get(9)?,
-            last_event_at_ms: row.get(10)?,
+            static_baseline_est: row.get(8)?,
+            net_tokens_saved_est: row.get(9)?,
+            updated_at_ms: row.get(10)?,
+            last_event_at_ms: row.get(11)?,
         },
     ))
 }

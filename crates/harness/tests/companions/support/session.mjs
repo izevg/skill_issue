@@ -7,7 +7,7 @@ const exec = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '../../../../..');
 let seederPromise;
 
-async function seederBinary() {
+export async function seederBinary() {
   if (!seederPromise) {
     seederPromise = (async () => {
       await exec('cargo', [
