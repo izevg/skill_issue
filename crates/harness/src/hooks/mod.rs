@@ -25,6 +25,10 @@ impl HarnessAdapter for CommandHook {
     fn render(&self, event: &SkillEvent, outcome: &SkillOutcome) -> Response {
         match outcome {
             SkillOutcome::FailOpen { diagnostic } => self.fail_open(Some(event), diagnostic),
+            SkillOutcome::SessionPolicy {
+                model_text,
+                user_text,
+            } => session_policy(self.0, event, model_text, user_text.as_deref()),
             SkillOutcome::UserNotice { user_text }
                 if matches!(event, SkillEvent::SessionStart { .. }) =>
             {
@@ -44,6 +48,59 @@ fn notice(id: HarnessId, text: &str) -> Response {
     match id {
         HarnessId::Claude => Response::json(json!({ "systemMessage": text })),
         _ => Response::default().with_diagnostic(text),
+    }
+}
+
+fn session_policy(
+    id: HarnessId,
+    event: &SkillEvent,
+    model_text: &str,
+    user_text: Option<&str>,
+) -> Response {
+    if !matches!(
+        event,
+        SkillEvent::SessionStart { .. } | SkillEvent::Compact { .. }
+    ) {
+        return Response::default();
+    }
+    let notice_text = matches!(event, SkillEvent::SessionStart { .. })
+        .then_some(user_text)
+        .flatten();
+    if id == HarnessId::Cursor {
+        return attach_stderr_notice(
+            Response::json(json!({ "additional_context": model_text })),
+            notice_text,
+        );
+    }
+    let Some(name) = policy_channel(id, event) else {
+        return notice_text.map_or_else(Response::default, |text| notice(id, text));
+    };
+    let hook_output = json!({ "hookEventName": name, "additionalContext": model_text });
+    match (id, notice_text) {
+        (HarnessId::Claude, Some(text)) => Response::json(json!({
+            "hookSpecificOutput": hook_output,
+            "systemMessage": text
+        })),
+        (_, maybe_text) => attach_stderr_notice(
+            Response::json(json!({ "hookSpecificOutput": hook_output })),
+            maybe_text,
+        ),
+    }
+}
+
+fn attach_stderr_notice(response: Response, notice_text: Option<&str>) -> Response {
+    match notice_text {
+        Some(text) => response.with_diagnostic(text),
+        None => response,
+    }
+}
+
+fn policy_channel(id: HarnessId, event: &SkillEvent) -> Option<&'static str> {
+    match event {
+        SkillEvent::SessionStart { .. } => Some("SessionStart"),
+        SkillEvent::Compact { .. } if id == HarnessId::Claude => None,
+        SkillEvent::Compact { .. } => Some("SessionStart"),
+        _ => None,
     }
 }
 

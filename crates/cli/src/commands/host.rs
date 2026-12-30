@@ -214,10 +214,11 @@ fn build_hook_scope(hint: &SessionHint) -> Option<(&str, SessionKey, ScopeKey)> 
 }
 
 fn should_autostart(event: &SkillEvent) -> bool {
-    matches!(
-        event,
-        SkillEvent::PromptSubmit { .. } | SkillEvent::Compact { .. }
-    )
+    match event {
+        SkillEvent::PromptSubmit { .. } | SkillEvent::Compact { .. } => true,
+        SkillEvent::SessionStart { source, .. } => source.as_deref() == Some("clear"),
+        _ => false,
+    }
 }
 
 fn autostart_session(

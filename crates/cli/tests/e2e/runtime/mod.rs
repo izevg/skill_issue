@@ -1,6 +1,7 @@
 mod guards;
 mod maintenance;
 mod mcp_delivery;
+mod session_policy;
 
 use std::fs;
 

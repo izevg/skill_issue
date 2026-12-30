@@ -58,18 +58,50 @@ function observation(name: string, input: Fields, cwd: string): Fields | undefin
   if (name === "write" || name === "edit") return { event: "edit", files: [input.path] };
 }
 
+function emitNotice(ctx: ExtensionContext, text?: string) {
+  if (!text) return;
+  if (ctx.hasUI) {
+    ctx.ui.notify(text, "warning");
+    return;
+  }
+  process.stderr.write("skill-issue: " + text.trimEnd() + "\n");
+}
+
+function recordLifecycle(
+  policies: Map<string, string>,
+  ctx: ExtensionContext,
+  event: Fields,
+) {
+  const reply = callHook(ctx, event);
+  emitNotice(ctx, reply?.user_text);
+  if (!reply?.model_text) return;
+  if (policies.size >= 128) policies.clear();
+  policies.set(ctx.sessionManager.getSessionId(), reply.model_text);
+}
+
 export default function skillIssue(pi: ExtensionAPI) {
+  const policies = new Map<string, string>();
   pi.on("session_start", async (event, ctx) => {
     if (event.reason === "reload") return;
-    callHook(ctx, { event: "start", source: event.reason });
+    recordLifecycle(policies, ctx, { event: "start", source: event.reason });
   });
-  pi.on("session_compact", async (_event, ctx) => { callHook(ctx, { event: "compact" }); });
+  pi.on("session_compact", async (_event, ctx) => {
+    recordLifecycle(policies, ctx, { event: "compact" });
+  });
+  pi.on("before_agent_start", async (event, ctx) => {
+    const policy = policies.get(ctx.sessionManager.getSessionId());
+    if (!policy || event.systemPrompt.includes(policy)) return;
+    const systemPrompt = event.systemPrompt
+      ? event.systemPrompt + "\n\n" + policy
+      : policy;
+    return { systemPrompt };
+  });
   pi.on("agent_end", async (_event, ctx) => { callHook(ctx, { event: "stop" }); });
   pi.on("tool_result", async (event, ctx) => {
     const input = observation(event.toolName, event.input, ctx.cwd);
     if (!input) return;
     const reply = callHook(ctx, { ...input, is_error: event.isError, tool_id: event.toolCallId });
-    if (reply?.user_text && ctx.hasUI) ctx.ui.notify(reply.user_text, "warning");
+    emitNotice(ctx, reply?.user_text);
     if (reply?.model_text) {
       return { content: [...event.content, { type: "text", text: reply.model_text }] };
     }

@@ -339,8 +339,17 @@ fn hook_runner_uses_verified_event_metadata_for_lifecycle() -> Result<(), Error>
     let response = fixture.run_start(start, binding);
 
     // Assert
+    let frame: serde_json::Value = serde_json::from_str(&response.stdout)?;
     assert_eq!(response.exit_code, 0);
-    assert_eq!(response.stdout, "");
+    assert_eq!(
+        frame,
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": skill_issue_harness::SESSION_START_SKILL_POLICY
+            }
+        })
+    );
     assert_eq!(response.stderr, "");
     let events = fixture.lifecycle();
     assert_eq!(events.len(), 1);

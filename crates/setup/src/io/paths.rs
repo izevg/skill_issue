@@ -155,7 +155,7 @@ fn codex(toml: &Path, json: &Path) -> Vec<TargetFile> {
 }
 
 fn hermes(root: &Path) -> Vec<TargetFile> {
-    const MANIFEST: &str = "name: skill-issue\nversion: \"1.0\"\ndescription: Advisory skill recommendations\nprovides_hooks:\n  - on_session_start\n  - transform_tool_result\n";
+    const MANIFEST: &str = "name: skill-issue\nversion: \"1.0\"\ndescription: Advisory skill recommendations\nprovides_hooks:\n  - on_session_start\n  - on_session_end\n  - pre_llm_call\n  - transform_tool_result\n";
     let plugin_root = root.join("plugins/skill-issue");
     let mut files = vec![
         plugin(&plugin_root, "plugin.py", HERMES_PLUGIN),

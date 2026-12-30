@@ -7,7 +7,7 @@ use skill_issue_domain::{
     session::{HarnessNamespace, SessionRef},
     update::{Event, Target, Version},
 };
-use skill_issue_harness::protocol::HookBinding;
+use skill_issue_harness::{HarnessId, SESSION_START_SKILL_POLICY, protocol::HookBinding};
 
 const PROMPT: &str = r#"{"hook_event_name":"UserPromptSubmit","session_id":"root","prompt":"Improve SQL queries","prompt_id":"p-1"}"#;
 const START: &str = r#"{"hook_event_name":"SessionStart","session_id":"root","source":"startup"}"#;
@@ -85,7 +85,7 @@ fn notice_port_failure_fails_open_without_disclosing_error_details() -> Result<(
     let stale = session()?.with_generation(2);
     let other = HookBinding::from_verified_launcher(stale, "root".into(), None)
         .ok_or("invalid test session")?;
-    let reason = FailedNotice::new()?;
+    let reason = StubNotice::failing()?;
 
     // Act
     let reply = fixture.run_hook(START, other, None, Some(&reason));
@@ -318,19 +318,91 @@ fn native_frame(input: &str) -> String {
     input.into()
 }
 
-struct FailedNotice(Version);
+#[test]
+fn session_start_with_pending_update_notice_preserves_both_channels_on_claude_and_codex()
+-> Result<(), Error> {
+    // Arrange
+    let fixture = Fixture::new()?;
+    let codex_binding = fixture.binding()?;
+    let mut claude_session = session()?;
+    claude_session.key.harness = HarnessNamespace::Claude;
+    let claude_binding = HookBinding::from_verified_launcher(claude_session, "root".into(), None)
+        .ok_or("invalid claude binding")?;
+    let event = Event::Available {
+        version: "0.2.0".into(),
+    };
+    let expected_notice = event.to_string();
+    let notice = StubNotice::pending(event)?;
 
-impl FailedNotice {
-    fn new() -> Result<Self, Error> {
-        Ok(Self(
-            Version::parse("1.0.0").map_err(|error| format!("{error:?}"))?,
-        ))
+    // Act
+    let claude = fixture.run_hook_for(
+        HarnessId::Claude,
+        START,
+        claude_binding,
+        "start-claude",
+        None,
+        Some(&notice),
+    );
+    let codex = fixture.run_hook_for(
+        HarnessId::Codex,
+        START,
+        codex_binding,
+        "start-codex",
+        None,
+        Some(&notice),
+    );
+
+    // Assert
+    let claude_frame: serde_json::Value = serde_json::from_str(&claude.stdout)?;
+    let codex_frame: serde_json::Value = serde_json::from_str(&codex.stdout)?;
+    assert_eq!(
+        claude_frame,
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": SESSION_START_SKILL_POLICY
+            },
+            "systemMessage": expected_notice
+        })
+    );
+    assert_eq!(claude.stderr, "");
+    assert_eq!(
+        codex_frame,
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": SESSION_START_SKILL_POLICY
+            }
+        })
+    );
+    assert_eq!(codex.stderr, format!("skill-issue: {expected_notice}\n"));
+    Ok(())
+}
+
+struct StubNotice {
+    version: Version,
+    pending: Option<Event>,
+}
+
+impl StubNotice {
+    fn failing() -> Result<Self, Error> {
+        Ok(Self {
+            version: Version::parse("1.0.0").map_err(|error| format!("{error:?}"))?,
+            pending: None,
+        })
+    }
+
+    fn pending(event: Event) -> Result<Self, Error> {
+        Ok(Self {
+            version: Version::parse("0.1.0").map_err(|error| format!("{error:?}"))?,
+            pending: Some(event),
+        })
     }
 }
 
-impl UpdatePort for FailedNotice {
+impl UpdatePort for StubNotice {
     fn current_version(&self) -> Version {
-        self.0
+        self.version
     }
     fn current_target(&self) -> Option<Target> {
         None
@@ -347,8 +419,9 @@ impl UpdatePort for FailedNotice {
         ))
     }
     fn claim_pending_notice(&self, _: &str) -> Result<Option<Event>, ApplicationError> {
-        Err(ApplicationError::StoreUnavailable(
-            "private update detail".into(),
-        ))
+        self.pending
+            .clone()
+            .map(Some)
+            .ok_or_else(|| ApplicationError::StoreUnavailable("private update detail".into()))
     }
 }

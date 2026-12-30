@@ -52,6 +52,12 @@ function identity(ctx) {
   return { session_id: parent ?? session, child_id: parent ? session : undefined, is_subagent: ctx?.isSubagent };
 }
 
+function policyKey(info) {
+  const id = identity(info);
+  if (!id.session_id) return;
+  return id.child_id ? id.session_id + "\0" + id.child_id : id.session_id;
+}
+
 function appendAdvisory(result, reply, warn) {
   if (typeof reply?.user_text === "string") warn(reply.user_text);
   if (typeof reply?.model_text === "string" && Array.isArray(result?.content)) {
@@ -59,16 +65,79 @@ function appendAdvisory(result, reply, warn) {
   }
 }
 
+function evictOldest(collection) {
+  if (collection.size < 128) return;
+  const oldest = collection.keys().next().value;
+  if (oldest !== undefined) collection.delete(oldest);
+}
+
+function recordPolicy(policies, key, text) {
+  if (!key || !text) return;
+  policies.delete(key);
+  evictOldest(policies);
+  policies.set(key, text);
+}
+
+function markEnded(ended, key) {
+  if (!key) return;
+  ended.delete(key);
+  evictOldest(ended);
+  ended.add(key);
+}
+
+function applyLifecycleReply(event, key, reply, policies, warn) {
+  if (typeof reply?.user_text === "string") warn(reply.user_text);
+  const policyEvent = event === "start" || event === "compact";
+  if (policyEvent && typeof reply?.model_text === "string") {
+    recordPolicy(policies, key, reply.model_text);
+  }
+}
+
+function resolvePromptPolicy(policies, ended, ctx, warn) {
+  const key = policyKey(ctx);
+  if (!key || ended.has(key)) return;
+  const cached = policies.get(key);
+  if (cached) {
+    recordPolicy(policies, key, cached);
+    return { appendSystemContext: cached };
+  }
+  const cwd = ctx?.workspaceDir ?? ctx?.cwd ?? process.cwd();
+  const reply = callHook(cwd, { event: "start", source: "resume", ...identity(ctx) }, warn);
+  applyLifecycleReply("start", key, reply, policies, warn);
+  const recovered = policies.get(key);
+  if (recovered) return { appendSystemContext: recovered };
+}
+
+function resetLifecycleCache(event, key, policies, ended) {
+  if (!key) return;
+  if (event === "start" || event === "compact") ended.delete(key);
+  if (event === "compact") policies.delete(key);
+}
+
 export default {
   id: "skill-issue",
   name: "skill-issue",
   register(api) {
     const warn = (text) => api.logger.warn(text);
+    const policies = new Map();
+    const ended = new Set();
     const lifecycle = (event) => (info, ctx) => {
-      const cwd = ctx?.workspaceDir ?? info.cwd ?? process.cwd();
-      callHook(cwd, { event, ...identity({ ...info, ...ctx }) }, warn);
+      const merged = { ...info, ...ctx };
+      const cwd = ctx?.workspaceDir ?? info?.cwd ?? process.cwd();
+      const key = policyKey(merged);
+      resetLifecycleCache(event, key, policies, ended);
+      const reply = callHook(cwd, { event, ...identity(merged) }, warn);
+      applyLifecycleReply(event, key, reply, policies, warn);
     };
     api.on("session_start", lifecycle("start"));
+    api.on("after_compaction", lifecycle("compact"));
+    api.on("before_prompt_build", (_event, ctx) => resolvePromptPolicy(policies, ended, ctx, warn));
+    api.on("session_end", (info, ctx) => {
+      const key = policyKey({ ...info, ...ctx });
+      if (!key) return;
+      policies.delete(key);
+      markEnded(ended, key);
+    });
     api.on("before_agent_finalize", lifecycle("stop"));
     api.registerAgentToolResultMiddleware(async (event, ctx) => {
       const cwd = event.cwd ?? ctx?.workspaceDir ?? process.cwd();

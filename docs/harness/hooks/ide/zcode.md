@@ -65,7 +65,8 @@ All responses exit **`0`**.
 
 | Scenario | Exit | Stdout JSON | Stderr |
 | --- | --- | --- | --- |
-| Silent pass / `Ignore` / `SessionStart` pass | `0` | *(empty)* | *(empty)* |
+| Silent pass / `Ignore` | `0` | *(empty)* | *(empty)* |
+| `SessionStart` anti-bypass policy injection | `0` | `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"..."}}` | *(optional one-time update notice)* |
 | `PostToolUse` context injection (non-blocking) | `0` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"..."}}` | *(empty)* |
 | First `Stop` fail (Hookah blocking) | `0` | `{"decision":"block","reason":"..."}` | *(empty)* |
 | Repeat `Stop` fail (`stop_hook_active == true`) | `0` | *(empty)* | Summary warning |

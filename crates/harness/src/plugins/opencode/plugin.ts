@@ -5,17 +5,11 @@ type Fields = Record<string, unknown>;
 type Identity = { session_id?: string; child_id?: string };
 type Reply = { model_text?: string; user_text?: string };
 type Tool = { tool: string; sessionID?: string; callID?: string; args?: Fields };
-type V2Result = { content?: unknown; output?: string };
-type V2Tool = Tool & { status: string; input?: Fields; result?: V2Result };
-type V2Event = { type: string; data: { sessionID?: string; parentID?: string } };
-type V2AfterHandler = (event: V2Tool) => void;
-type V2Registration = { dispose?(): void; };
-type V2Context = {
-  location?: { directory?: string };
-  tool: { hook(name: string, handler: V2AfterHandler): Promise<V2Registration> };
-  event: { subscribe(options: { signal: AbortSignal; types: string[] }): AsyncIterable<V2Event> };
+type ServerInput = { directory?: string };
+type V1Event = {
+  type: string;
+  properties?: { info?: { id: string; parentID?: string }; sessionID?: string };
 };
-type V1Event = { type: string; properties?: { info?: { id: string; parentID?: string }; sessionID?: string } };
 
 function warn(message: string) {
   console.warn("skill-issue opencode:", message);
@@ -62,7 +56,11 @@ function invoke(cwd: string, payload: Fields): Reply | undefined {
 
 function toolInput(name: string, args: Fields, cwd: string): Fields | undefined {
   if (["bash", "shell", "exec_command"].includes(name) && typeof args.command === "string") {
-    return { event: "shell", command: args.command, cwd: typeof args.workdir === "string" ? resolve(cwd, args.workdir) : cwd };
+    return {
+      event: "shell",
+      command: args.command,
+      cwd: typeof args.workdir === "string" ? resolve(cwd, args.workdir) : cwd,
+    };
   }
   const path = args.filePath ?? args.path;
   if (typeof path !== "string") return;
@@ -74,20 +72,43 @@ function toolInput(name: string, args: Fields, cwd: string): Fields | undefined 
 
 function actions(cwd: string) {
   const parents = new Map<string, string>();
+  const policies = new Map<string, string>();
   function identity(session?: string): Identity {
     const parent = session ? parents.get(session) : undefined;
     return parent ? { session_id: parent, child_id: session } : { session_id: session };
+  }
+  function rememberPolicy(session: string, text: string) {
+    if (policies.size >= 128) policies.clear();
+    policies.set(session, text);
+  }
+  function clearSession(session: string) {
+    parents.delete(session);
+    policies.delete(session);
+  }
+  function applyReply(event: string, session: string, reply?: Reply) {
+    if (reply?.user_text) warn(reply.user_text);
+    if (reply?.model_text && (event === "start" || event === "compact")) {
+      rememberPolicy(session, reply.model_text);
+    }
   }
   function lifecycle(type: string, session?: string, parent?: string) {
     if (!session) return;
     if (parent) parents.set(session, parent);
     if (type === "session.deleted") {
-      parents.delete(session);
+      clearSession(session);
       return;
     }
     const events: Record<string, string> = { "session.created": "start", "session.compacted": "compact" };
     const event = events[type] ?? "stop";
-    invoke(cwd, { event, ...identity(session) });
+    if (event === "compact") policies.delete(session);
+    applyReply(event, session, invoke(cwd, { event, ...identity(session) }));
+  }
+  function policyFor(session?: string): string | undefined {
+    if (!session) return;
+    const cached = policies.get(session);
+    if (cached) return cached;
+    applyReply("start", session, invoke(cwd, { event: "start", source: "resume", ...identity(session) }));
+    return policies.get(session);
   }
   function observed(tool: Tool, args: Fields): string | undefined {
     const input = toolInput(tool.tool, args, cwd);
@@ -96,20 +117,19 @@ function actions(cwd: string) {
     if (reply?.user_text) warn(reply.user_text);
     return reply?.model_text;
   }
-  return { lifecycle, observed };
+  return { lifecycle, observed, policyFor };
 }
 
-function append(result: V2Result, text: string): V2Result {
-  if (typeof result.content === "string") return { ...result, content: result.content + "\n\n" + text };
-  if (Array.isArray(result.content)) return { ...result, content: [...result.content, { type: "text", text }] };
-  if (typeof result.output === "string") return { ...result, output: result.output + "\n\n" + text };
-  return { ...result, content: text };
-}
+const lifecycleEvents = new Set([
+  "session.created",
+  "session.deleted",
+  "session.compacted",
+  "session.idle",
+  "session.execution.succeeded",
+]);
 
-const lifecycleEvents = new Set(["session.created", "session.deleted", "session.compacted", "session.idle", "session.execution.succeeded"]);
-
-export const SkillIssuePlugin = async ({ directory }: { directory: string }) => {
-  const core = actions(directory);
+export const SkillIssuePlugin = async (input: ServerInput = {}) => {
+  const core = actions(input.directory || process.cwd());
   const inputs = new Map<string, Fields>();
   return {
     "tool.execute.before": async (tool: Tool, output: { args: Fields }) => {
@@ -124,6 +144,15 @@ export const SkillIssuePlugin = async ({ directory }: { directory: string }) => 
       const text = core.observed(tool, args);
       if (text && typeof output.output === "string") output.output += "\n\n" + text;
     },
+    "experimental.chat.system.transform": async (
+      hookInput: { sessionID?: string },
+      output: { system: string[] },
+    ) => {
+      const text = core.policyFor(hookInput.sessionID);
+      if (text && Array.isArray(output.system) && !output.system.includes(text)) {
+        output.system.push(text);
+      }
+    },
     event: async ({ event }: { event: V1Event }) => {
       if (!lifecycleEvents.has(event.type)) return;
       const info = event.properties?.info;
@@ -132,35 +161,7 @@ export const SkillIssuePlugin = async ({ directory }: { directory: string }) => 
   };
 };
 
-async function consume(ctx: V2Context, core: ReturnType<typeof actions>, signal: AbortSignal) {
-  try {
-    for await (const event of ctx.event.subscribe({ signal, types: [...lifecycleEvents] })) {
-      if (signal.aborted) return;
-      core.lifecycle(event.type, event.data.sessionID, event.data.parentID);
-    }
-  } catch {
-    if (!signal.aborted) warn("event subscription failed");
-  }
-}
-
 export default {
   id: "skill-issue",
-  async setup(ctx: V2Context) {
-    const core = actions(ctx.location?.directory ?? process.cwd());
-    const toolAfter = await ctx.tool.hook("execute.after", (event) => {
-      if (event.status !== "completed" || !event.result) return;
-      const text = core.observed(event, event.input ?? {});
-      if (text) event.result = append(event.result, text);
-    });
-    const controller = new AbortController();
-    const events = consume(ctx, core, controller.signal);
-    return async () => {
-      controller.abort();
-      try {
-        toolAfter?.dispose?.();
-      } finally {
-        await events;
-      }
-    };
-  },
+  server: SkillIssuePlugin,
 };

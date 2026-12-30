@@ -4,6 +4,7 @@ mod paths;
 mod runner;
 
 use serde_json::Value;
+pub use skill_issue_domain::activation::SESSION_START_SKILL_POLICY;
 use skill_issue_domain::session::HarnessNamespace;
 
 pub use crate::adapter_for;
@@ -128,6 +129,10 @@ impl SkillEvent {
 pub enum SkillOutcome {
     Silent,
     Recommend {
+        model_text: String,
+        user_text: Option<String>,
+    },
+    SessionPolicy {
         model_text: String,
         user_text: Option<String>,
     },

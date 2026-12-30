@@ -9,8 +9,8 @@ pub mod protocol;
 
 pub use plugins::{ORCA_PLUGIN_FILES, VSCODE_EXTENSION_FILES};
 pub use protocol::{
-    ALL_HARNESSES, HarnessAdapter, HarnessId, PayloadError, Response, SessionHint, SkillEvent,
-    SkillOutcome,
+    ALL_HARNESSES, HarnessAdapter, HarnessId, PayloadError, Response, SESSION_START_SKILL_POLICY,
+    SessionHint, SkillEvent, SkillOutcome,
 };
 
 pub fn adapter_for(id: HarnessId) -> Box<dyn HarnessAdapter> {

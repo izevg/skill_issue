@@ -175,7 +175,8 @@ All Codex Hookah responses use **exit code `0`** and JSON on stdout (or empty st
 
 | Scenario | Exit | Stdout JSON | Stderr |
 | --- | --- | --- | --- |
-| Silent pass / `Ignore` / `SessionStart` pass | `0` | *(empty)* | *(empty)* |
+| Silent pass / `Ignore` | `0` | *(empty)* | *(empty)* |
+| `SessionStart` / `source="compact"` anti-bypass policy injection | `0` | `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"..."}}` | *(optional one-time update notice)* |
 | Non-blocking context (`PostToolUse` advisory or rewrite) | `0` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"..."}}` | *(empty)* |
 | Non-blocking prompt push (`UserPromptSubmit` — **target, requires live E2E**) | `0` | `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"..."}}` | *(empty)* |
 | Blocking feedback (`PostToolUse` fail or `Stop` fail with `stop_hook_active == false` — Hookah reference) | `0` | `{"decision":"block","reason":"..."}` | *(empty)* |

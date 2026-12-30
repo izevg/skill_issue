@@ -266,6 +266,18 @@ impl Fixture {
         parent: Option<SessionRef>,
         update: Option<&dyn UpdatePort>,
     ) -> Response {
+        self.run_hook_for(HarnessId::Codex, stdin, binding, event_id, parent, update)
+    }
+
+    pub fn run_hook_for(
+        &self,
+        harness: HarnessId,
+        stdin: &str,
+        binding: HookBinding,
+        event_id: &str,
+        parent: Option<SessionRef>,
+        update: Option<&dyn UpdatePort>,
+    ) -> Response {
         let deps = HookDeps {
             push: self.deps().search,
             tool_observe: ToolObserveDeps {
@@ -279,7 +291,7 @@ impl Fixture {
             },
         };
         let event_id = event_id.to_owned();
-        run_hook(adapter_for(HarnessId::Codex).as_ref(), stdin, &deps, |_| {
+        run_hook(adapter_for(harness).as_ref(), stdin, &deps, |_| {
             Some(HookEventEvidence {
                 binding,
                 parent,

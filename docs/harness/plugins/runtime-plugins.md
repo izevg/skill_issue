@@ -16,7 +16,7 @@ For `skill-issue`, code plugins have a structural advantage over command hooks: 
 
 - **Hookah Reference:** `crates/harness/src/plugins/opencode/{payload,response}.rs`, `plugin.ts`, `docs/setup/plugins/opencode.md`
 - **Install Paths:** `.opencode/plugins/skill-issue.ts` (project) or `~/.config/opencode/plugins/skill-issue.ts` (user; honors `$XDG_CONFIG_HOME`). Coexists alongside `hookah.ts`.
-- **Dual API Export:** Written against `@opencode-ai/plugin` 1.19.6. Hookah exports **both** v2 (`export default { id, setup }`) and v1 (`export const HookahPlugin`) definitions. Compiled by Bun at load time (no build step).
+- **Dual API Export:** Written against `@opencode-ai/plugin` 1.19.6. Exports a default server plugin object (`export default { id: "skill-issue", server: SkillIssuePlugin }`) matching OpenCode 1.19.6's server loader validation alongside the named `SkillIssuePlugin` export. Compiled by Bun at load time (no build step).
 
 ### Verified Event Subscriptions
 
@@ -30,7 +30,8 @@ For `skill-issue`, code plugins have a structural advantage over command hooks: 
 
 ### Verified Context Injection
 
-- **Tool result append:** In v2, appends to `result.content` (string or `{type:"text",text}` array) or `result.output`; in v1, appends to `output.output`.
+- **Session-start / cold-resume / compact policy:** `session.created` (`start`) and `session.compacted` (`compact`) store `reply.model_text` (and warn on `reply.user_text`). `experimental.chat.system.transform` injects cached policy into `output.system` before inference and resolves missing policy on cold resume (`event: "start", source: "resume"`) before any tool executes. `session.deleted` clears per-session policy state.
+- **Tool result append:** Appends advisory `model_text` to `output.output` in `tool.execute.after`.
 - **Continuation message:** `ctx.session.prompt({ sessionID, text })` (v2) or `client.session.promptAsync(...)` (v1), guarded by a per-session `continuing` set (`already_continuing: true` suppresses repeat injection).
 - **User-only warnings:** `client.tui.showToast` (TUI only) + `client.app.log` (v1) / `console.warn` (v2).
 
@@ -53,7 +54,8 @@ For `skill-issue`, code plugins have a structural advantage over command hooks: 
 
 | Phase | Pi Event | Verified Mechanism |
 | --- | --- | --- |
-| Session start | `session_start` (reasons `startup`, `new`, `resume`, `fork`; **skips `reload`**) | `ctx.sessionManager.getSessionId()`, active `ctx.model` (`provider/id`) |
+| Session start / compact | `session_start` (reasons `startup`, `new`, `resume`, `fork`; **skips `reload`**), `session_compact` | `ctx.sessionManager.getSessionId()`, active `ctx.model` (`provider/id`); stores `reply.model_text` for `before_agent_start` system-prompt injection |
+| Pre-turn system prompt | `before_agent_start` | Appends stored session policy to `event.systemPrompt` (deduplicated) |
 | Tool observation | `tool_result` (skips `event.isError`) | Returns `{ content: [...event.content, { type: "text", text }] }` |
 | Turn end / stop | `agent_end` (skips `stopReason` `"aborted"` / `"error"`) | Waits until `ctx.isIdle()` (up to 10 s), then calls `pi.sendMessage({ customType, content, display: true }, { triggerTurn: true })`. Guarded by `continuing` flag |
 | User-only warnings | — | `ctx.ui.notify(text, "warning")`, or stderr when `!ctx.hasUI` |
@@ -77,9 +79,10 @@ For `skill-issue`, code plugins have a structural advantage over command hooks: 
 
 | Phase | Hermes Hook | Verified Mechanism |
 | --- | --- | --- |
-| Session start | `on_session_start` (new sessions only) | Records baseline; resumed sessions initialize lazily |
-| Session end | `on_session_end` | Cleans per-session caches |
-| Model tracking | `pre_llm_call` | Tracks `model` per session (LRU capped at 256) |
+| Session start | `on_session_start` (new sessions only) | Calls `start`, returns `{"context": model_text}`, and caches per-session policy for `pre_llm_call` |
+| Session end | `on_session_end` | Cleans per-session policy caches after each turn |
+| Pre-LLM context | `pre_llm_call` | Returns `{"context": model_text}` from cached session policy, or recovers on a verified cache miss (`event: "start", source: "resume"`) on cold resume and post-turn calls |
+| Compaction (optional) | `post_compaction` | Checks host `VALID_HOOKS` (when exposed or importable from `hermes_cli.plugins`) before registering `post_compaction` so pinned Hermes 2026.9.24 avoids unknown-hook warnings, while registering `post_compaction` on newer hosts to refresh policy via `compact` |
 | Tool observation | `transform_tool_result` | **File-tool results must remain valid JSON.** Hookah parses JSON and injects a `"hookah"` field (for `skill-issue`, use a dedicated `"skill_issue"` field); non-JSON results fall back to appending text |
 | Turn end / stop | `pre_verify` (`attempt` counter) | Returns `{"action": "continue", "message": "..."}`; `already_continuing = bool(attempt)` prevents loops (Hermes also caps `agent.max_verify_nudges`, default 3) |
 | User-only warnings | — | Python `logging` WARNING line in `~/.hermes/logs/agent.log` (no toast UI) |
@@ -115,7 +118,8 @@ Restart the OpenClaw Gateway (or run `openclaw plugins reload skill-issue`). Wit
 
 | Phase | OpenClaw Hook / API | Verified Mechanism |
 | --- | --- | --- |
-| Session start | `session_start` (Gateway only; omitted in `openclaw agent --local`) | Uses `sessionKey` / `sessionId` and workspace cached from `before_model_resolve` |
+| Session start / compact | `session_start`, `after_compaction` (Gateway only; omitted in `openclaw agent --local`) | Uses `sessionKey` / `sessionId` and workspace; caches `reply.model_text` for `before_prompt_build` and clears on `session_end` |
+| Prompt build | `before_prompt_build` | Returns `{ appendSystemContext: model_text }` from an LRU-bounded per-session cache (128 entries, oldest-entry eviction) and recovers active-session cache misses via `event: "start", source: "resume"` while honoring explicit `session_end` cleanup |
 | Model & cwd tracking | `before_model_resolve`, `llm_input`, `session_end` | State stored on `globalThis[Symbol.for(...)]` because host may load plugin per runtime phase |
 | Tool observation | `api.registerAgentToolResultMiddleware` (`runtimes: ["openclaw"]`, skips `event.isError`) | Appends `{ type: "text", text }` block to `event.result.content` (the in-memory result the model reads; `tool_result_persist` only alters the stored transcript) |
 | Turn end / stop | `before_agent_finalize` | Queues next-turn injection via `api.session.workflow.enqueueNextTurnInjection` (24 h TTL) and returns `{ action: "revise", reason }`. Guarded by `continuing` set |

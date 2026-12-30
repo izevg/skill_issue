@@ -227,7 +227,7 @@ fn hermes_installs_plugin_and_enables_it() -> TestResult {
             ),
             (
                 "hermes/plugins/skill-issue/plugin.yaml",
-                "name: skill-issue\nversion: \"1.0\"\ndescription: Advisory skill recommendations\nprovides_hooks:\n  - on_session_start\n  - transform_tool_result\n",
+                "name: skill-issue\nversion: \"1.0\"\ndescription: Advisory skill recommendations\nprovides_hooks:\n  - on_session_start\n  - on_session_end\n  - pre_llm_call\n  - transform_tool_result\n",
             ),
             (
                 "hermes/config.yaml",

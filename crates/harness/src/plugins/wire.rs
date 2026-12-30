@@ -145,7 +145,17 @@ pub(super) fn encode(event: &SkillEvent, outcome: &SkillOutcome) -> Response {
                 model_text,
                 user_text,
             },
+        )
+        | (
+            SkillEvent::SessionStart { .. } | SkillEvent::Compact { .. },
+            SkillOutcome::SessionPolicy {
+                model_text,
+                user_text,
+            },
         ) => reply(Some(model_text), user_text.as_deref()),
+        (SkillEvent::SessionStart { .. }, SkillOutcome::UserNotice { user_text }) => {
+            reply(None, Some(user_text))
+        }
         _ => ack(),
     }
 }

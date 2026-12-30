@@ -56,7 +56,8 @@ Windows shell selection is undocumented upstream; Hookah uses drive-qualified fo
 
 | Scenario | Exit | Stdout JSON | Stderr |
 | --- | --- | --- | --- |
-| Silent pass / `Ignore` / `SessionStart` pass | `0` | *(empty)* | *(empty)* |
+| Silent pass / `Ignore` | `0` | *(empty)* | *(empty)* |
+| `SessionStart` / `source="compact"` anti-bypass policy injection | `0` | `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"..."}}` | *(optional one-time update notice)* |
 | `PostToolUse` advisory context injection (Hookah baseline) | `0` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"..."}}` | *(empty)* |
 | First `Stop` fail (Hookah blocking) | `2` | *(empty)* | Report injected into conversation |
 | Repeat `Stop` fail (`stop_hook_active == true`) | `0` | *(empty)* | Summary warning |
@@ -125,7 +126,8 @@ timeout = 30
 
 | Scenario | Exit | Stdout | Stderr |
 | --- | --- | --- | --- |
-| Silent pass / `Ignore` / `SessionStart` pass / `Stop` (unregistered in Hookah) | `0` | *(empty)* | *(empty)* |
+| Silent pass / `Ignore` / `Stop` (unregistered in Hookah) | `0` | *(empty)* | *(empty)* |
+| `SessionStart` anti-bypass policy injection | `0` | `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"..."}}` | *(optional one-time update notice)* |
 | `PostToolUse` feedback / advisory (Hookah baseline) | `0` | Plain text (non-blocking; **`upstream-documented`** as possibly appended to model context — **disabled for `skill-issue` push pending live verification**) | *(empty)* |
 | `Degraded` / warnings | `0` | *(empty)* | Warning text |
 
@@ -135,6 +137,6 @@ timeout = 30
 - **Plain-text stdout push disabled by default:** Because Kimi's `PostToolUse` emits plain text (not JSON) and upstream docs only say stdout "may be appended to context," `skill-issue` keeps Kimi plain-text push **disabled pending live delivery verification** (see [protocol.md](../../protocol.md#stdout--stderr-purity-contract-per-host-event-framing)).
 - **`SessionStart.model`:** **`upstream-documented`**; untested live in Hookah.
 - **`PostToolUse` payload fields:** Hookah parses `tool_input.path` for file tools and `tool_input.command` for shell tools. The upstream `agent_id` mapping above still needs target-version fixtures.
-- **`UserPromptSubmit` / `PreCompact`:** **`unverified in Hookah`**.
+- **`SessionStart` `additionalContext` (`startup|resume`):** Supported per Kimi Code's hook specification on `SessionStart` (`startup|resume`); Kimi ignores `PreCompact` results (renderer-level `Compact` tests cover the adapter frame, not host-emitted compaction).
 - **Native `SKILL.md` read observation:** **`unknown`** (Hookah ignores `Read`).
 - **MCP session binding:** **`unknown`** (unbound pulls report `unbound_load`).

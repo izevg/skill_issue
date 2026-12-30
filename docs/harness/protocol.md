@@ -84,13 +84,18 @@ pub struct Response {
   - Harnesses that expect explicit JSON acknowledgement (Antigravity CLI): emit `exit_code: 0`, `stdout: "{}\n"` (or `{"decision":"allow"}\n` for `Stop`).
   - Plugin v1 JSON harnesses (opencode, Hermes Agent, Pi, OpenClaw): emit `exit_code: 0`, `stdout: {"v":1,"block":false}\n`.
 
-### Compact Push Recommendation Rules
+### Compact Push Recommendation & Session-Start Policy Rules
 
-Core push recommendation invariants:
+Core push recommendation and session-start policy invariants:
 
 - Hooks **recommend**; they do **not** inline full `SKILL.md` bodies or execute skill scripts.
 - Each recommendation contains only: stable skill ID, short applicability rationale, version/dependency note (when relevant), and how to load via the configured tool (`skill-issue` MCP or CLI).
-- Never claim a skill is `delivered` merely because a recommendation was emitted to stdout.
+- On `SessionStart` (including `startup`, `resume`, `clear`, `compact`, `fork`) and `Compact` (`SessionStart` with `source="compact"` on Codex/Qoder, `compact` on Plugin v1 hosts; Claude `PreCompact` advances generation with an empty ack and injects policy on the subsequent `SessionStart` with `source="compact"`), every harness adapter emits the canonical English anti-bypass policy (`SESSION_START_SKILL_POLICY`) informing the model that `skill-issue` (lexical-semantic continuous skill activation powered by `noul`) is active and prohibiting direct scanning or reading of skill directories or `SKILL.md` files:
+  - Codex, Claude, Qoder, ZCode, Kimi: `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"..."}}` (Claude preserves a concurrent one-time `update_notice` in `"systemMessage"` on the same JSON frame; other command hooks emit it to `stderr`).
+  - Cursor: `{"additional_context":"..."}` (concurrent `update_notice` on `stderr`).
+  - Antigravity: `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}],"terminationBehavior":""}` (concurrent `update_notice` on `stderr`).
+  - Plugin v1 hosts (`opencode`, `hermes`, `pi`, `openclaw`): `{"v":1,"block":false,"model_text":"...","user_text":"..."}`, forwarded by each bundled plugin into the host's model system context (`experimental.chat.system.transform` with cold-resume recovery in opencode, `pre_llm_call` with cache-miss recovery and optional `post_compaction` in Hermes, `before_agent_start` plus headless `stderr` notice fallback in Pi, `before_prompt_build` + `after_compaction` in OpenClaw).
+- Never claim a skill is `delivered` merely because a recommendation or policy was emitted to stdout.
 
 ## Fail-Open Timeout & Error Contract
 

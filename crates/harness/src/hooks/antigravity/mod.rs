@@ -199,6 +199,13 @@ fn ack(event: Option<&SkillEvent>) -> Response {
     })
 }
 
+fn inject_steps(model_text: &str) -> Response {
+    Response::json(json!({
+        "injectSteps": [{"systemMessage": {"systemMessage": model_text}}],
+        "terminationBehavior": ""
+    }))
+}
+
 impl HarnessAdapter for Antigravity {
     fn id(&self) -> HarnessId {
         HarnessId::Antigravity
@@ -212,10 +219,20 @@ impl HarnessAdapter for Antigravity {
         match (event, outcome) {
             (_, SkillOutcome::FailOpen { diagnostic }) => self.fail_open(Some(event), diagnostic),
             (SkillEvent::PromptSubmit { .. }, SkillOutcome::Recommend { model_text, .. }) => {
-                Response::json(json!({
-                    "injectSteps": [{"systemMessage": {"systemMessage": model_text}}],
-                    "terminationBehavior": ""
-                }))
+                inject_steps(model_text)
+            }
+            (
+                SkillEvent::SessionStart { .. },
+                SkillOutcome::SessionPolicy {
+                    model_text,
+                    user_text,
+                },
+            ) => match user_text.as_deref() {
+                Some(text) => inject_steps(model_text).with_diagnostic(text),
+                None => inject_steps(model_text),
+            },
+            (SkillEvent::Compact { .. }, SkillOutcome::SessionPolicy { model_text, .. }) => {
+                inject_steps(model_text)
             }
             (SkillEvent::SessionStart { .. }, SkillOutcome::UserNotice { user_text }) => {
                 ack(Some(event)).with_diagnostic(user_text)

@@ -8,7 +8,9 @@ use skill_issue_domain::{
     session::{HostIdentity, SessionRef},
 };
 
-use super::{HarnessAdapter, Response, SessionHint, SkillEvent, SkillOutcome};
+use super::{
+    HarnessAdapter, Response, SESSION_START_SKILL_POLICY, SessionHint, SkillEvent, SkillOutcome,
+};
 
 /// Independently authenticated identity, including the current generation.
 #[derive(Debug, Clone)]
@@ -318,13 +320,10 @@ fn lifecycle(
         },
     };
     match handle_lifecycle_event(&deps.lifecycle, event) {
-        Ok(result) if result.update_notice_error.is_none() => {
-            result
-                .update_notice
-                .map_or(SkillOutcome::Silent, |notice| SkillOutcome::UserNotice {
-                    user_text: notice.to_string(),
-                })
-        }
+        Ok(result) if result.update_notice_error.is_none() => SkillOutcome::SessionPolicy {
+            model_text: SESSION_START_SKILL_POLICY.into(),
+            user_text: result.update_notice.map(|notice| notice.to_string()),
+        },
         _ => degradation("session lifecycle processing failed"),
     }
 }

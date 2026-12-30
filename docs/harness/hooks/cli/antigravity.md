@@ -182,7 +182,8 @@ All responses exit **`0`**. Antigravity uses strict **`protojson`** shapes on st
 
 | Scenario | Exit | Stdout JSON | Stderr |
 | --- | --- | --- | --- |
-| Silent ack (`SessionStart`, `PostToolUse`, `PreInvocation` with nothing queued) | `0` | `{}` | *(optional warnings)* |
+| Silent ack (`PostToolUse`, `PreInvocation` with nothing queued) | `0` | `{}` | *(optional warnings)* |
+| `SessionStart` anti-bypass policy injection | `0` | `{"injectSteps":[{"systemMessage":{"systemMessage":"<policy>"}}],"terminationBehavior":""}` | *(optional one-time update notice)* |
 | `PreInvocation` context injection | `0` | `{"injectSteps":[{"systemMessage":{"systemMessage":"<text>"}}],"terminationBehavior":""}` | *(optional warnings)* |
 | `Stop` allow / pass / ineligible / repeat | `0` | `{"decision":"allow"}` | *(optional warnings)* |
 | `Stop` continue (first eligible failure only — Hookah reference) | `0` | `{"decision":"continue","reason":"<text>"}` | *(optional warnings)* |

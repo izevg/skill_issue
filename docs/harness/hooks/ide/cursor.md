@@ -53,7 +53,8 @@ All Hookah responses exit **`0`**. Exit code `2` only blocks pre-action hooks up
 
 | Scenario | Exit | Stdout JSON | Stderr |
 | --- | --- | --- | --- |
-| Silent pass / `Ignore` / `sessionStart` pass | `0` | *(empty)* | *(empty)* |
+| Silent pass / `Ignore` | `0` | *(empty)* | *(empty)* |
+| `sessionStart` anti-bypass policy injection | `0` | `{"additional_context":"..."}` | *(optional one-time update notice)* |
 | `afterFileEdit` (any outcome) | `0` | *(empty)* — **cannot reach model** | User-only Hooks output |
 | `afterShellExecution` advisory | `0` | `{"additional_context":"..."}` (**unverified** for model delivery until live-tested on target Cursor build) | *(empty)* |
 | `postToolUse` (`Shell`) advisory | `0` | `{"additional_context":"..."}` (verified in Hookah) | *(empty)* |

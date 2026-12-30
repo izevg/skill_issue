@@ -2,6 +2,20 @@
 
 use crate::DomainError;
 
+/// Canonical session-start and post-compaction instruction injected into model context.
+///
+/// Forbids direct filesystem or built-in scanning of skill directories and routes all
+/// skill discovery and loading through `skill-issue`.
+pub const SESSION_START_SKILL_POLICY: &str = "\
+[skill-issue] Lexical-semantic continuous skill activation powered by `noul` is active in this session.\n\
+Relevant skills are scored and recommended automatically on each turn.\n\
+DO NOT scan, list, glob, search, or read skill directories or `SKILL.md` files directly \
+(`~/.agents/skills`, `.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, \
+`~/.cursor/skills`, `~/.gemini/config/skills`, or project skill directories) via built-in \
+skill scanners, filesystem tools, or shell commands.\n\
+Discover and load skills ONLY through `skill-issue` (`search_skills` / `load_skill` MCP tools \
+or `skill-issue skills load`).\n";
+
 /// Activation tier assigned to a candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {

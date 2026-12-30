@@ -1,3 +1,5 @@
+mod policy;
+
 use std::path::PathBuf;
 
 use crate::{parse, path_fixture::native_path, render};

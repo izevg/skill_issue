@@ -72,9 +72,11 @@ When `agent_transcript_path` is omitted for a subagent event with a valid `agent
 
 | Scenario | Exit | Stdout JSON | Stderr |
 | --- | --- | --- | --- |
-| Silent pass / `Ignore` / `SessionStart` pass | `0` | *(empty)* | *(empty)* |
+| Silent pass / `Ignore` | `0` | *(empty)* | *(empty)* |
+| `SessionStart` anti-bypass policy injection (including `source="compact"`) | `0` | `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"..."}}` (plus `"systemMessage":"..."` when a one-time update notice is claimed) | *(empty)* |
+| `PreCompact` lifecycle acknowledgement | `0` | *(empty — advances generation; policy is injected on the post-compact `SessionStart`)* | *(empty)* |
 | `SessionStart` baseline/degradation warning | `0` | *(empty)* | Baseline/degradation warning (`start_response`) |
-| `SessionStart` update notice (`Notice::Update`) | `0` | `{"systemMessage":"..."}` (user only; never model context) | *(optional baseline warning)* |
+| `SessionStart` update notice (`Notice::Update`, notice-only) | `0` | `{"systemMessage":"..."}` (user only; never model context) | *(optional baseline warning)* |
 | `PostToolUse` non-blocking context | `0` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"..."}}` | *(empty)* |
 | `PostToolUse` fail / first `Stop` fail (Hookah blocking) | `2` | *(empty)* | Report text (shown to model) |
 | Repeat `Stop` fail (`stop_hook_active == true`) | `0` | `{"systemMessage":"..."}` | *(empty)* |
