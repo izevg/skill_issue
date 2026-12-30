@@ -52,6 +52,27 @@ fn is_resource_dir(name: &str) -> bool {
     matches!(name, "references" | "scripts" | "assets")
 }
 
+fn has_boilerplate_segment(rel: &str) -> bool {
+    rel.split('/').any(|segment| {
+        matches!(
+            segment,
+            "examples"
+                | "example"
+                | "build"
+                | "dist"
+                | "target"
+                | "fixtures"
+                | "samples"
+                | "node_modules"
+                | "__pycache__"
+        )
+    })
+}
+
+fn should_report_missing_skill(rel: &str, found_skill: bool, has_resource_dir: bool) -> bool {
+    !rel.is_empty() && !found_skill && has_resource_dir && !has_boilerplate_segment(rel)
+}
+
 impl Scanner<'_> {
     fn scan(
         &mut self,
@@ -74,7 +95,7 @@ impl Scanner<'_> {
             skills,
             issues,
         )?;
-        if !rel.is_empty() && !found_skill && has_resource_dir {
+        if should_report_missing_skill(rel, found_skill, has_resource_dir) {
             issues.push(missing_skill_issue(root_id, rel));
         }
         Ok(found_skill)

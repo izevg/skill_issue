@@ -2,7 +2,7 @@
 
 use skill_issue_domain::safety::{SkillDiagnostic, SkillIssueCode, SkillIssueSeverity};
 
-use super::{duplicate_indices, duplicate_message, validate_raw_skill};
+use super::{RootPathLookup, duplicate_indices, duplicate_message, validate_raw_skill};
 use crate::ApplicationError;
 use crate::ports::{LibraryFsPort, ScopedSkillRoot};
 
@@ -109,8 +109,9 @@ pub fn validate_library(
                 pre_image_sha256: issue.pre_image_sha256,
             });
         }
+        let mut lookup = RootPathLookup::new(deps.fs, root, &raw_files);
         for raw in raw_files {
-            let Some(report) = validate_raw_skill(&raw) else {
+            let Some(report) = validate_raw_skill(&raw, &mut lookup)? else {
                 rejected_paths += 1;
                 continue;
             };

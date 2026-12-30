@@ -22,31 +22,130 @@ pub use repair::{
 };
 pub use validate::{ValidateDeps, ValidateSummary, validate_library};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use skill_issue_domain::safety::{
-    SkillValidationReport, WalkOutcome, find_missing_resource_refs, parse_and_validate_skill_md,
-    walk_observations,
+    SkillValidationReport, WalkOutcome, find_missing_resource_refs_in_root,
+    parse_and_validate_skill_md, walk_observations,
 };
 
-use crate::ports::RawSkillFile;
+use crate::ApplicationError;
+use crate::ports::{LibraryFsPort, RawSkillFile, ScopedSkillRoot};
 
-pub(crate) fn validate_raw_skill(raw: &RawSkillFile) -> Option<SkillValidationReport> {
-    let walk = walk_observations(
-        raw.root_obj_id,
-        &raw.root_name,
-        &raw.rel_path,
-        &raw.observations,
-    );
-    if !matches!(walk, WalkOutcome::Ok { .. }) {
-        return None;
+fn is_contained_raw(raw: &RawSkillFile) -> bool {
+    matches!(
+        walk_observations(
+            raw.root_obj_id,
+            &raw.root_name,
+            &raw.rel_path,
+            &raw.observations,
+        ),
+        WalkOutcome::Ok { .. }
+    )
+}
+
+fn insert_file_and_ancestors(
+    known_files: &mut BTreeSet<String>,
+    known_dirs: &mut BTreeSet<String>,
+    rel_path: &str,
+) {
+    if rel_path.is_empty() {
+        return;
+    }
+    known_files.insert(rel_path.to_owned());
+    for (idx, _) in rel_path.match_indices('/') {
+        known_dirs.insert(rel_path[..idx].to_owned());
+    }
+}
+
+pub(crate) struct RootPathLookup<'a> {
+    fs: &'a dyn LibraryFsPort,
+    root: &'a ScopedSkillRoot,
+    known_files: BTreeSet<String>,
+    known_dirs: BTreeSet<String>,
+    probed: BTreeMap<String, bool>,
+}
+
+impl<'a> RootPathLookup<'a> {
+    pub(crate) fn new(
+        fs: &'a dyn LibraryFsPort,
+        root: &'a ScopedSkillRoot,
+        raw_files: &[RawSkillFile],
+    ) -> Self {
+        let mut known_files = BTreeSet::new();
+        let mut known_dirs = BTreeSet::new();
+        for raw in raw_files.iter().filter(|raw| is_contained_raw(raw)) {
+            insert_file_and_ancestors(&mut known_files, &mut known_dirs, &raw.rel_path);
+            let skill_dir = raw.rel_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            for res in &raw.resources {
+                let full = if skill_dir.is_empty() {
+                    res.rel_path.clone()
+                } else {
+                    format!("{skill_dir}/{}", res.rel_path)
+                };
+                insert_file_and_ancestors(&mut known_files, &mut known_dirs, &full);
+            }
+        }
+        Self {
+            fs,
+            root,
+            known_files,
+            known_dirs,
+            probed: BTreeMap::new(),
+        }
+    }
+
+    fn lookup_known(&self, rel_path: &str) -> Option<bool> {
+        if let Some(dir) = rel_path.strip_suffix('/') {
+            if self.known_dirs.contains(dir) {
+                return Some(true);
+            }
+            return self.known_files.contains(dir).then_some(false);
+        }
+        (self.known_files.contains(rel_path) || self.known_dirs.contains(rel_path)).then_some(true)
+    }
+
+    fn contains(&mut self, rel_path: &str) -> Result<bool, ApplicationError> {
+        if let Some(exists) = self.lookup_known(rel_path) {
+            return Ok(exists);
+        }
+        if let Some(&exists) = self.probed.get(rel_path) {
+            return Ok(exists);
+        }
+        let exists = self.fs.path_exists_in_root(self.root, rel_path)?;
+        self.probed.insert(rel_path.to_owned(), exists);
+        Ok(exists)
+    }
+}
+
+pub(crate) fn validate_raw_skill(
+    raw: &RawSkillFile,
+    lookup: &mut RootPathLookup<'_>,
+) -> Result<Option<SkillValidationReport>, ApplicationError> {
+    if !is_contained_raw(raw) {
+        return Ok(None);
     }
     let mut report = parse_and_validate_skill_md(&raw.content, &raw.dir_slug);
     let existing: BTreeSet<&str> = raw.resources.iter().map(|r| r.rel_path.as_str()).collect();
-    report
-        .diagnostics
-        .extend(find_missing_resource_refs(&raw.content, &existing));
-    Some(report)
+    let mut lookup_err = None;
+    let missing =
+        find_missing_resource_refs_in_root(&raw.content, &raw.rel_path, &existing, |candidate| {
+            if lookup_err.is_some() {
+                return false;
+            }
+            match lookup.contains(candidate) {
+                Ok(exists) => exists,
+                Err(err) => {
+                    lookup_err = Some(err);
+                    false
+                }
+            }
+        });
+    if let Some(err) = lookup_err {
+        return Err(err);
+    }
+    report.diagnostics.extend(missing);
+    Ok(Some(report))
 }
 
 fn duplicate_indices<'a>(

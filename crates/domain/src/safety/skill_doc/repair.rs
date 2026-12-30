@@ -223,9 +223,10 @@ pub(super) fn missing_frontmatter(
     dir_slug: &str,
     keyword_edit: Option<&KeywordEdit>,
 ) -> SkillValidationReport {
-    let nl = raw
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let nl = body
         .find('\n')
-        .filter(|&i| raw[..i].ends_with('\r'))
+        .filter(|&i| body[..i].ends_with('\r'))
         .map_or("\n", |_| "\r\n");
     let kw_line = match keyword_edit {
         Some(edit) => match merge_keywords(&[], edit) {
@@ -237,7 +238,7 @@ pub(super) fn missing_frontmatter(
         None => String::new(),
     };
     let repair = format!(
-        "---{nl}name: {}{nl}description: \"\"{nl}{kw_line}---{nl}{raw}",
+        "---{nl}name: {}{nl}description: \"\"{nl}{kw_line}---{nl}{body}",
         yaml_quote(dir_slug)
     );
     let mut report = error_report(

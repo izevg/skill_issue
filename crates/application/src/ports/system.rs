@@ -272,6 +272,14 @@ pub trait LibraryFsPort {
     ) -> Result<(Vec<RawSkillFile>, Vec<SkillIssueRecord>), ApplicationError> {
         Ok((self.scan_root(root)?, Vec::new()))
     }
+    /// Checks whether a normalized relative path exists strictly inside `root`.
+    fn path_exists_in_root(
+        &self,
+        _root: &ScopedSkillRoot,
+        _rel_path: &str,
+    ) -> Result<bool, ApplicationError> {
+        Ok(false)
+    }
     /// Reads a contained file relative to `root` yielding walk observations.
     fn read_contained_file(
         &self,

@@ -3,9 +3,10 @@ use std::fs;
 use rusqlite::Connection;
 use skill_issue_adapters::library_fs::ContainedLibraryFs;
 use skill_issue_application::{
-    library::{IndexDeps, index_library_with_overlay},
+    library::{AuditDeps, IndexDeps, audit_library, index_library_with_overlay},
     ports::{
-        AliasOverlayStorePort, LibraryFsPort, LocalReplayAttestation, RootKind, StateStorePort,
+        AliasOverlayStorePort, LibraryFsPort, LocalReplayAttestation, RootKind, ScopedSkillRoot,
+        StateStorePort,
     },
 };
 use skill_issue_domain::{
@@ -23,6 +24,16 @@ use super::super::super::{
 };
 use super::overlay::{overlay_store_at, setup_single_skill};
 
+fn open_global_fs(
+    dir: &tempfile::TempDir,
+    root_dir: &std::path::Path,
+) -> TestResult<(ScopedSkillRoot, ContainedLibraryFs)> {
+    let root = retrieval_root(root_dir, RootKind::Global, "global", 10, None)?;
+    let fs_port = ContainedLibraryFs::new([root.clone()], dir.path().join("backups"))?
+        .with_cache_dir(dir.path().join("cache"))?;
+    Ok((root, fs_port))
+}
+
 #[test]
 fn invalid_optional_facets_preserve_scoped_winner_set_and_lexical_ranking() -> TestResult {
     // Arrange
@@ -38,9 +49,7 @@ fn invalid_optional_facets_preserve_scoped_winner_set_and_lexical_ranking() -> T
         root_dir.join("beta/SKILL.md"),
         "---\nname: beta\ndescription: Postgres query guide\nkeywords: [postgres]\n---\nbeta\n",
     )?;
-    let root = retrieval_root(&root_dir, RootKind::Global, "global", 10, None)?;
-    let fs_port = ContainedLibraryFs::new([root.clone()], dir.path().join("backups"))?
-        .with_cache_dir(dir.path().join("cache"))?;
+    let (root, fs_port) = open_global_fs(&dir, &root_dir)?;
     let deps = IndexDeps {
         store: &store,
         fs: &fs_port,
@@ -223,5 +232,82 @@ fn governance_observations_group_by_capability_and_generation_preserving_session
     assert_eq!(obs[1].context_generation, 2);
     assert_eq!(obs[1].session_count, 1);
     assert_eq!(obs[1].bindings.delivered, 1);
+    Ok(())
+}
+
+fn index_and_audit_keywordless_vendor(
+    expected_digest: Option<&str>,
+) -> TestResult<(usize, usize, usize)> {
+    let (dir, store, _clock) = database()?;
+    let root_dir = dir.path().join("global");
+    fs::create_dir_all(root_dir.join("vendor"))?;
+    fs::write(
+        root_dir.join("vendor/SKILL.md"),
+        "---\nname: vendor\ndescription: Read-only vendor skill\n---\nBody\n",
+    )?;
+    let (root, fs_port) = open_global_fs(&dir, &root_dir)?;
+    let idx = IndexDeps {
+        store: &store,
+        fs: &fs_port,
+    };
+    let roots = std::slice::from_ref(&root);
+    index_library_with_overlay(&idx, roots, None, None)?;
+    let digest = match expected_digest {
+        Some(explicit) => explicit.to_owned(),
+        None => {
+            store
+                .load_skill_record("/proj", "vendor")?
+                .ok_or("missing vendor")?
+                .digest
+        }
+    };
+    let overlay_path = dir.path().join("config/aliases.toml");
+    fs::create_dir_all(dir.path().join("config"))?;
+    let raw = format!(
+        "schema_version = 1\n\n[[entries]]\nnamespace = \"global\"\nskill_id = \"vendor\"\nexpected_text_digest = \"{digest}\"\naliases = [\"vendor-kw\"]\nevidence_status = \"operator_reviewed_untested\"\napproved_at_ms = 100\n"
+    );
+    fs::write(&overlay_path, raw)?;
+    let overlay_store = overlay_store_at(&dir, &overlay_path)?;
+    let parsed = overlay_store.read_overlay()?.parsed;
+    let summary = index_library_with_overlay(&idx, roots, Some(&parsed), None)?;
+    let audit = audit_library(
+        &AuditDeps {
+            store: &store,
+            fs: &fs_port,
+            overlay: Some(&overlay_store),
+        },
+        roots,
+        "/proj",
+        true,
+    )?;
+    let missing_kw = audit
+        .hygiene
+        .by_code
+        .iter()
+        .find(|group| group.code == skill_issue_domain::safety::SkillIssueCode::MissingKeywords)
+        .map_or(0, |group| group.total_count);
+    Ok((summary.issue_count, audit.facets.healthy_skills, missing_kw))
+}
+
+#[test]
+fn active_overlay_aliases_satisfy_missing_keywords_in_index_and_audit() -> TestResult {
+    // Arrange & Act
+    let observed = index_and_audit_keywordless_vendor(None)?;
+
+    // Assert
+    assert_eq!(observed, (0, 1, 0));
+    Ok(())
+}
+
+#[test]
+fn quarantined_overlay_entry_retains_missing_keywords_warning() -> TestResult {
+    // Arrange
+    let stale_digest = format!("sha256:{}", "0".repeat(64));
+
+    // Act
+    let observed = index_and_audit_keywordless_vendor(Some(&stale_digest))?;
+
+    // Assert
+    assert_eq!(observed, (1, 0, 1));
     Ok(())
 }

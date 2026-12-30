@@ -10,6 +10,8 @@ use super::{TestResult, central, library};
 
 #[path = "backup_images.rs"]
 mod backup_images;
+#[path = "hygiene/mod.rs"]
+mod hygiene;
 
 #[test]
 fn project_override_keys_keep_distinct_canonical_directories() -> TestResult {

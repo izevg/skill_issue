@@ -17,7 +17,9 @@ pub use keywords::{
     MAX_ROLES_PER_ENTRY, format_keywords_value, merge_keywords, normalize_domain,
     normalize_keywords, normalize_roles, parse_advisory_facets,
 };
-pub use refs::find_missing_resource_refs;
+pub use refs::{
+    find_missing_resource_refs, find_missing_resource_refs_in_root, resolve_root_relative_target,
+};
 use repair::{missing_frontmatter, offer_repair, surgical_repair};
 pub use yaml::YamlValue;
 
@@ -193,6 +195,7 @@ pub(super) struct FrontmatterSpan<'a> {
 }
 
 pub(super) fn split_frontmatter(raw: &str) -> Option<FrontmatterSpan<'_>> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let (after_open, nl) = raw
         .strip_prefix("---\r\n")
         .map(|rest| (rest, "\r\n"))
@@ -222,12 +225,13 @@ pub(super) fn split_frontmatter(raw: &str) -> Option<FrontmatterSpan<'_>> {
 
 /// Returns the complete frontmatter span including its delimiter lines.
 pub fn frontmatter_text(raw: &str) -> Option<&str> {
+    let bom_len = raw.len() - raw.strip_prefix('\u{feff}').unwrap_or(raw).len();
     let span = split_frontmatter(raw)?;
     let close_len = span
         .close_and_body
         .find('\n')
         .map_or(span.close_and_body.len(), |i| i + 1);
-    Some(&raw[..3 + span.nl.len() + span.fm_text.len() + close_len])
+    Some(&raw[..bom_len + 3 + span.nl.len() + span.fm_text.len() + close_len])
 }
 
 fn yaml_quote(value: &str) -> String {

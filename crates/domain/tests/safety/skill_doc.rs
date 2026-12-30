@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
 use skill_issue_domain::safety::{
-    SkillIssueCode, SkillIssueSeverity, find_missing_resource_refs, parse_and_validate_skill_md,
+    KeywordEdit, SkillIssueCode, SkillIssueSeverity, find_missing_resource_refs,
+    find_missing_resource_refs_in_root, frontmatter_text, parse_and_validate_skill_md,
+    plan_frontmatter_repair, resolve_root_relative_target,
 };
 
 #[test]
@@ -382,4 +384,143 @@ fn literal_block_scalar_preserves_newlines_and_rejects_malformed_header() -> Res
             .any(|d| d.code == SkillIssueCode::InvalidFrontmatter)
     );
     Ok(())
+}
+
+#[test]
+fn root_relative_links_resolve_sibling_and_directory_targets_while_rejecting_missing_and_escapes() {
+    // Arrange
+    let md = concat!(
+        "---\nname: power-bi\ndescription: BI.\nkeywords: [dax]\n---\n",
+        "See [dir](references), [dir2](references/), [sib](../sibling/SKILL.md), ",
+        "[shared](../references/api.md), [nested](../../frontend-common/), ",
+        "[gone](missing/SKILL.md), and [escape](../../../../etc/passwd).\n"
+    );
+    let existing = BTreeSet::from(["references/a.md"]);
+    let in_root = BTreeSet::from([
+        "skills/da/sibling/SKILL.md",
+        "skills/da/references/api.md",
+        "skills/frontend-common/",
+    ]);
+
+    // Act
+    let diagnostics = find_missing_resource_refs_in_root(
+        md,
+        "skills/da/power-bi/SKILL.md",
+        &existing,
+        |candidate| in_root.contains(candidate),
+    );
+    let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+    let escaped =
+        resolve_root_relative_target("skills/da/power-bi/SKILL.md", "../../../../etc/passwd");
+
+    // Assert
+    assert_eq!(escaped, None);
+    assert_eq!(
+        messages,
+        [
+            "referenced resource 'missing/SKILL.md' does not exist",
+            "referenced resource '../../../../etc/passwd' does not exist",
+        ]
+    );
+}
+
+#[test]
+fn utf8_bom_frontmatter_parses_cleanly_with_zero_diagnostics() -> Result<(), &'static str> {
+    // Arrange
+    let raw = "\u{feff}---\nname: pbi-demo\ndescription: demo\nkeywords: [\"dax\"]\n---\n# Body\n";
+
+    // Act
+    let report = parse_and_validate_skill_md(raw, "pbi-demo");
+    let fm = report.frontmatter.as_ref().ok_or("expected frontmatter")?;
+    let span = frontmatter_text(raw);
+    let ref_diags = find_missing_resource_refs(raw, &BTreeSet::new());
+
+    // Assert
+    assert!(report.diagnostics.is_empty());
+    assert!(report.recommendable);
+    assert_eq!(fm.name.as_deref(), Some("pbi-demo"));
+    assert_eq!(fm.description.as_deref(), Some("demo"));
+    assert_eq!(fm.keywords, ["dax"]);
+    assert_eq!(
+        span,
+        Some("\u{feff}---\nname: pbi-demo\ndescription: demo\nkeywords: [\"dax\"]\n---\n")
+    );
+    assert!(ref_diags.is_empty());
+    Ok(())
+}
+
+#[test]
+fn utf8_bom_keyword_and_surgical_repair_emit_clean_frontmatter_and_preserve_body()
+-> Result<(), &'static str> {
+    // Arrange
+    let body = "# Заголовок\nLine 1\nLine 2\n";
+    let raw = format!("\u{feff}---\nname: pbi-demo\ndescription: demo\n---\n{body}");
+    let edit = KeywordEdit::Add(vec!["dax".to_owned()]);
+
+    // Act
+    let report = plan_frontmatter_repair(&raw, "pbi-demo", Some(&edit));
+    let repaired = report.proposed_repair.ok_or("expected keyword repair")?;
+    let reparsed = parse_and_validate_skill_md(&repaired, "pbi-demo");
+
+    // Assert
+    assert!(repaired.starts_with("---\n"));
+    assert!(!repaired.starts_with('\u{feff}'));
+    assert!(repaired.ends_with(&format!("---\n{body}")));
+    assert!(reparsed.diagnostics.is_empty());
+    assert_eq!(
+        reparsed.frontmatter.map(|fm| fm.keywords),
+        Some(vec!["dax".to_owned()])
+    );
+    Ok(())
+}
+
+#[test]
+fn utf8_bom_surgical_repair_fills_missing_fields_without_corrupting_crlf_body()
+-> Result<(), &'static str> {
+    // Arrange
+    let body = "# Body\r\nСохранить байты\r\n";
+    let raw = format!("\u{feff}---\r\nname: pbi-demo\r\n---\r\n{body}");
+
+    // Act
+    let report = parse_and_validate_skill_md(&raw, "pbi-demo");
+    let repaired = report.proposed_repair.ok_or("expected surgical repair")?;
+
+    // Assert
+    assert_eq!(
+        repaired,
+        format!("---\r\nname: pbi-demo\r\ndescription: \"\"\r\n---\r\n{body}")
+    );
+    Ok(())
+}
+
+#[test]
+fn trailing_slash_directory_links_reject_regular_files_and_accept_directories() {
+    // Arrange
+    let md = concat!(
+        "---\nname: demo\ndescription: Demo.\nkeywords: [demo]\n---\n",
+        "See [ok-local](references/), [bad-local](references/guide.md/), ",
+        "[ok-dir](../examples/real/), [bad-file](../examples/real/SKILL.md/).\n"
+    );
+    let existing = BTreeSet::from(["references/guide.md"]);
+    let in_root = BTreeSet::from(["skills/examples/real/", "skills/examples/real/SKILL.md"]);
+
+    // Act
+    let diagnostics =
+        find_missing_resource_refs_in_root(md, "skills/demo/SKILL.md", &existing, |candidate| {
+            in_root.contains(candidate)
+        });
+    let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+    let dir_target = resolve_root_relative_target("skills/demo/SKILL.md", "../examples/real/");
+    let root_target = resolve_root_relative_target("skills/demo/SKILL.md", "../../");
+
+    // Assert
+    assert_eq!(dir_target.as_deref(), Some("skills/examples/real/"));
+    assert_eq!(root_target, None);
+    assert_eq!(
+        messages,
+        [
+            "referenced resource 'references/guide.md/' does not exist",
+            "referenced resource '../examples/real/SKILL.md/' does not exist",
+        ]
+    );
 }

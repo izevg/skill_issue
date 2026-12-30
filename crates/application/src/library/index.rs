@@ -1,6 +1,6 @@
 //! Library scanner and atomic catalog indexer with deterministic duplicate resolution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use skill_issue_domain::governance::{
     AliasOverlayFile, DomainInferenceInput, OverlayStatus, QuarantinedAliasEntry,
@@ -12,7 +12,7 @@ use skill_issue_domain::session::{ActiveCatalog, CatalogEntry, SkillKey};
 use super::governance::{
     apply_overlay_to_records, compile_library_overlay, empty_alias_set_digest, scope_tier_for_kind,
 };
-use super::{duplicate_indices, duplicate_message, validate_raw_skill};
+use super::{RootPathLookup, duplicate_indices, duplicate_message, validate_raw_skill};
 use crate::ApplicationError;
 use crate::ports::{
     CatalogPublishOutcome, CatalogPublishRequest, IndexedSkillRecord, LibraryFsPort,
@@ -151,8 +151,9 @@ fn scan_one_root(
         .entry(root.scope_root_id.clone())
         .or_default()
         .extend(scan_issues);
+    let mut lookup = RootPathLookup::new(fs, root, &raw_files);
     for raw in raw_files {
-        let Some(report) = validate_raw_skill(&raw) else {
+        let Some(report) = validate_raw_skill(&raw, &mut lookup)? else {
             rejected += 1;
             continue;
         };
@@ -257,6 +258,29 @@ pub fn index_library(
     })
 }
 
+fn suppress_overlay_satisfied_keywords(
+    records: &[IndexedSkillRecord],
+    issues_map: &mut BTreeMap<String, Vec<SkillIssueRecord>>,
+) {
+    let satisfied: BTreeSet<(&str, &str)> = records
+        .iter()
+        .filter(|rec| {
+            rec.governance.overlay_status == OverlayStatus::Active
+                && !rec.governance.effective_aliases.is_empty()
+        })
+        .map(|rec| (rec.key.scope_root_id.as_str(), rec.rel_path.as_str()))
+        .collect();
+    if satisfied.is_empty() {
+        return;
+    }
+    for issues in issues_map.values_mut() {
+        issues.retain(|issue| {
+            !(issue.code == SkillIssueCode::MissingKeywords
+                && satisfied.contains(&(issue.scope_root_id.as_str(), issue.path.as_str())))
+        });
+    }
+}
+
 /// Scans configured trusted roots, compiles an optional central alias overlay, and publishes
 /// atomically while preserving `delivery_identity` (`content_fingerprint`) on alias-only updates.
 pub fn index_library_with_overlay(
@@ -266,7 +290,7 @@ pub fn index_library_with_overlay(
     attestation: Option<&LocalReplayAttestation>,
 ) -> Result<IndexWithOverlaySummary, ApplicationError> {
     let expected_revision = deps.store.health_check()?.catalog_revision;
-    let (mut records, entries, (issues_map, total_rejected)) =
+    let (mut records, entries, (mut issues_map, total_rejected)) =
         scan_winning_records(deps.fs, roots)?;
     let compiled = overlay.map(|file| {
         compile_library_overlay(file, roots, &records, attestation, |b| {
@@ -276,6 +300,7 @@ pub fn index_library_with_overlay(
     let alias_set_digest = match &compiled {
         Some(result) => {
             apply_overlay_to_records(&mut records, result);
+            suppress_overlay_satisfied_keywords(&records, &mut issues_map);
             result.alias_set_digest.clone()
         }
         None => empty_alias_set_digest(|b| deps.fs.sha256_hex(b)),

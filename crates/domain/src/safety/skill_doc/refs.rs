@@ -2,20 +2,104 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{SkillDiagnostic, SkillIssueCode, SkillIssueSeverity};
 
+fn format_normalized_path(parts: &[&str], trailing_slash: bool) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("/");
+    Some(if trailing_slash {
+        format!("{joined}/")
+    } else {
+        joined
+    })
+}
+
+/// Resolves a normalized local markdown target relative to `skill_rel_path` inside the trusted root.
+///
+/// Preserves a trailing `/` for directory targets. Returns `None` when the target steps
+/// above the trusted root or resolves to the root itself.
+pub fn resolve_root_relative_target(skill_rel_path: &str, target: &str) -> Option<String> {
+    let trailing_slash = target.ends_with('/');
+    let skill_dir = skill_rel_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in skill_dir.split('/').chain(target.split('/')) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    format_normalized_path(&parts, trailing_slash)
+}
+
+fn existing_directories<'a>(existing_rel_paths: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+    let mut dirs = BTreeSet::new();
+    for path in existing_rel_paths {
+        for (idx, _) in path.match_indices('/') {
+            dirs.insert(&path[..idx]);
+        }
+    }
+    dirs
+}
+
+fn is_resolved_target(
+    rel: &str,
+    skill_rel_path: &str,
+    existing_rel_paths: &BTreeSet<&str>,
+    existing_dirs: &BTreeSet<&str>,
+    root_contains: &mut impl FnMut(&str) -> bool,
+) -> bool {
+    if let Some(dir) = rel.strip_suffix('/') {
+        if existing_dirs.contains(dir) {
+            return true;
+        }
+    } else if rel == "SKILL.md" || existing_rel_paths.contains(rel) || existing_dirs.contains(rel) {
+        return true;
+    }
+    resolve_root_relative_target(skill_rel_path, rel)
+        .as_deref()
+        .is_some_and(root_contains)
+}
+
 /// Finds unresolved relative markdown links in `body` against discovered skill `resources`.
 pub fn find_missing_resource_refs(
     raw_markdown: &str,
     existing_rel_paths: &BTreeSet<&str>,
 ) -> Vec<SkillDiagnostic> {
+    find_missing_resource_refs_in_root(raw_markdown, "", existing_rel_paths, |_| false)
+}
+
+/// Finds unresolved relative markdown links against intra-skill resources and the trusted root.
+pub fn find_missing_resource_refs_in_root(
+    raw_markdown: &str,
+    skill_rel_path: &str,
+    existing_rel_paths: &BTreeSet<&str>,
+    mut root_contains: impl FnMut(&str) -> bool,
+) -> Vec<SkillDiagnostic> {
     let body = super::frontmatter_text(raw_markdown)
         .and_then(|fm| raw_markdown.strip_prefix(fm))
-        .unwrap_or(raw_markdown);
+        .unwrap_or_else(|| {
+            raw_markdown
+                .strip_prefix('\u{feff}')
+                .unwrap_or(raw_markdown)
+        });
+    let existing_dirs = existing_directories(existing_rel_paths);
     let mut seen = BTreeSet::new();
     let (prose, definitions) = split_definitions(body);
     link_targets(&prose, &definitions)
         .into_iter()
         .filter_map(normalize_local_target)
-        .filter(|rel| rel != "SKILL.md" && !existing_rel_paths.contains(rel.as_str()))
+        .filter(|rel| {
+            !is_resolved_target(
+                rel,
+                skill_rel_path,
+                existing_rel_paths,
+                &existing_dirs,
+                &mut root_contains,
+            )
+        })
         .filter(|rel| seen.insert(rel.clone()))
         .map(|rel| SkillDiagnostic {
             code: SkillIssueCode::ResourceMissingRef,
@@ -180,6 +264,7 @@ fn has_uri_scheme(target: &str) -> bool {
 }
 
 fn normalize_segments(path: &str) -> Option<String> {
+    let trailing_slash = path.ends_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for segment in path.split('/') {
         match segment {
@@ -192,5 +277,5 @@ fn normalize_segments(path: &str) -> Option<String> {
             other => parts.push(other),
         }
     }
-    (!parts.is_empty()).then(|| parts.join("/"))
+    format_normalized_path(&parts, trailing_slash)
 }

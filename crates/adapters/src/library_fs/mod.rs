@@ -142,6 +142,22 @@ impl LibraryFsPort for ContainedLibraryFs {
         scan::skills_and_issues(self.registered(root)?, &root.scope_root_id)
     }
 
+    fn path_exists_in_root(
+        &self,
+        root: &ScopedSkillRoot,
+        rel_path: &str,
+    ) -> Result<bool, ApplicationError> {
+        let anchor = self.registered(root)?;
+        let anchor_id = anchor.id;
+        match walk::resolve(anchor, rel_path) {
+            Ok(resolved) => Ok(!resolved.components.is_empty()
+                && resolved.node.id != anchor_id
+                && (!rel_path.ends_with('/') || resolved.node.is_dir)),
+            Err(ApplicationError::ContainmentDenied { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn read_contained_file(
         &self,
         root: &ScopedSkillRoot,
