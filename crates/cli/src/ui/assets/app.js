@@ -1,7 +1,10 @@
 import { element, overview, sessionLabel } from '/dashboard.js';
 import { closePanel, connection, frames, initTheme, notify, onPanelEscape, openPanel, renderDetails } from '/views/chrome.js';
+import { auditReader, governance } from '/views/governance/audit.js';
+import { updateFacetOptions } from '/views/governance/facets.js';
 import { library } from '/views/library.js';
-import { repairView, setup, worktrees } from '/views/operations.js';
+import { setup, worktrees } from '/views/operations.js';
+import { repairPanel } from '/views/repair/keywords.js';
 
 const bootstrap = new URLSearchParams(location.hash.slice(1)).get('bootstrap');
 if (location.hash) history.replaceState(null, '', location.pathname + location.search);
@@ -21,6 +24,8 @@ const tabs = [...navigation.querySelectorAll('button')];
 const libraryTools = document.querySelector('#library-tools');
 const search = document.querySelector('#skill-search');
 const filters = [...libraryTools.querySelectorAll('button')];
+const grouping = document.querySelector('#skill-grouping');
+const facetSelects = [...libraryTools.querySelectorAll('[data-facet]')];
 
 let bearer;
 let page = 'overview';
@@ -28,11 +33,13 @@ let feed;
 let inspectionRequest;
 const state = {
   sessions: [], skills: [], health: {}, events: [], search: '', filter: 'all', worktree: '', probeQuery: '',
+  grouping: grouping.value, facets: {},
 };
-const views = { overview, library, worktrees, setup };
+const views = { overview, library, governance, worktrees, setup };
 const client = { inspect, toggle, runDoctor, copy, openSession, testPrompt };
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const pathPart = encodeURIComponent;
+const audit = auditReader(state, read, show);
 
 function api(path, { body, headers, signal } = {}) {
   const options = {
@@ -78,7 +85,8 @@ function updateSelector(sessions, selected) {
 }
 
 function projectQuery(session = state.session) {
-  return new URLSearchParams(session ? { project_key: session.project_key } : {});
+  const project = session?.project_key ?? state.worktree;
+  return new URLSearchParams(project ? { project_key: project } : {});
 }
 
 async function catalog(query, signal) {
@@ -93,6 +101,14 @@ async function catalog(query, signal) {
     rows.set(JSON.stringify([skill.scope_root_id, skill.path]), skill);
   }
   return [...rows.values()];
+}
+
+function renderCatalog(projection) {
+  Object.assign(state, projection, { loading: false, loadError: '' });
+  updateSelector(state.sessions, state.session?.session_pk ?? '');
+  updateFacetOptions(facetSelects, state.skills);
+  show();
+  if (page === 'governance') audit.refresh();
 }
 
 async function refresh(selected, signal) {
@@ -111,13 +127,7 @@ async function refresh(selected, signal) {
   }
   const skills = await catalog(projectQuery(session), signal);
   signal.throwIfAborted();
-  state.sessions = recent?.sessions ?? snapshot.sessions;
-  state.session = session;
-  state.health = health;
-  state.skills = skills;
-  state.loading = false;
-  updateSelector(state.sessions, session?.session_pk ?? '');
-  show();
+  renderCatalog({ sessions: recent?.sessions ?? snapshot.sessions, session, health, skills });
   return String(snapshot.snapshot_event_seq);
 }
 
@@ -155,6 +165,8 @@ async function synchronize(selected, signal) {
       await follow(selected, cursor, signal);
     } catch (error) {
       if (signal.aborted) return;
+      state.loadError = error.message;
+      show();
       notify(error.message);
     }
     if (signal.aborted) return;
@@ -170,12 +182,17 @@ function clearInspection(restoreFocus = false) {
 
 function subscribe() {
   feed?.abort();
+  audit.cancel();
   clearInspection();
   state.loading = true;
+  state.loadError = '';
   state.session = null;
   state.skills = [];
   state.events = [];
+  state.audit = null;
+  state.auditError = '';
   show();
+  if (page === 'governance') audit.refresh();
   feed = new AbortController();
   synchronize(selector.value, feed.signal);
 }
@@ -188,28 +205,6 @@ function inspectionText(text) {
   const content = element('pre', text);
   content.tabIndex = 0;
   return content;
-}
-
-async function applyRepair(plan) {
-  if (!plan?.target) return;
-  try {
-    const accepted = await read('library/repair/apply', {
-      body: {
-        scope_root_id: plan.target.scope_root_id,
-        skill_id: plan.target.skill_id,
-        plan_id: plan.plan_id,
-        expect_sha256: plan.pre_image_sha256,
-        confirm_maintenance: true,
-      },
-    });
-    const op = await completed(accepted.operation_id);
-    if (op.status !== 'succeeded') throw new Error(op.result?.error?.message ?? 'Repair failed');
-    notify(`Repair applied (backup ${op.result?.backup_id ?? 'saved'})`);
-    clearInspection(true);
-    await refresh(selector.value, feed.signal);
-  } catch (error) {
-    notify(error.message);
-  }
 }
 
 async function testPrompt(rawQuery) {
@@ -235,18 +230,16 @@ async function inspect(kind, skill, trigger) {
   inspectionRequest?.abort();
   inspectionRequest = new AbortController();
   const { signal } = inspectionRequest;
+  if (kind === 'repair') {
+    const controls = repairPanel(skill, { read, completed, signal,
+      refresh: () => refresh(selector.value, feed.signal) });
+    openPanel('Repair plan', controls, trigger, clearInspection);
+    return;
+  }
   try {
-    if (kind === 'preview') {
-      const preview = await read(`skills/${skillPath(skill)}/preview?${projectQuery()}`, { signal });
-      signal.throwIfAborted();
-      openPanel(preview.skill_id, [inspectionText(preview.content)], trigger, clearInspection);
-    } else {
-      const plan = await read('library/repair/plan', {
-        signal, body: { scope_root_id: skill.scope_root_id, skill_id: skill.skill_id },
-      });
-      signal.throwIfAborted();
-      openPanel('Repair plan', repairView(plan, applyRepair), trigger, clearInspection);
-    }
+    const preview = await read(`skills/${skillPath(skill)}/preview?${projectQuery()}`, { signal });
+    signal.throwIfAborted();
+    openPanel(preview.skill_id, [inspectionText(preview.content)], trigger, clearInspection);
   } catch (error) {
     if (!signal.aborted) {
       openPanel('Inspection unavailable', [element('p', error.message)], trigger, clearInspection);
@@ -364,6 +357,7 @@ async function connectBrowser(capability) {
 function activate(tab) {
   if (tab.dataset.page === page) return;
   clearInspection();
+  audit.cancel();
   notify('');
   page = tab.dataset.page;
   title.textContent = tab.textContent;
@@ -371,6 +365,7 @@ function activate(tab) {
   tab.setAttribute('aria-current', 'page');
   libraryTools.hidden = page !== 'library';
   show();
+  if (page === 'governance') audit.refresh();
 }
 
 function openSession(id) {
@@ -394,15 +389,20 @@ search.addEventListener('input', () => {
   state.search = search.value;
   show();
 });
+grouping.addEventListener('change', () => {
+  state.grouping = grouping.value;
+  show();
+});
+for (const select of facetSelects) {
+  select.addEventListener('change', () => {
+    state.facets[select.dataset.facet] = select.value;
+    show();
+  });
+}
 worktreeSelector.addEventListener('change', () => {
   state.worktree = worktreeSelector.value;
-  if (state.session && state.worktree && state.session.worktree_path !== state.worktree) {
-    selector.value = '';
-    subscribe();
-    return;
-  }
   updateSelector(state.sessions, selector.value);
-  show();
+  subscribe();
 });
 selector.addEventListener('change', subscribe);
 handoff.addEventListener('submit', event => {

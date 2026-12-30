@@ -28,6 +28,49 @@ const dashboard: Dashboard = {
   tokenStats: tokenStats({ scorer_tokens_est: 0 })
 }
 
+const governance: Dashboard['governance'] = {
+  blockers: 1,
+  collisions: [{ left: 'global / extract', right: 'global / transform', relation: 'Alternative', overlap: 62.5 }],
+  warnings: 2,
+  uniqueFiles: 1,
+  overlay: {
+    enabled: true, active: 1, quarantined: 1, refreshRequired: true,
+    evidence: { operator_reviewed_untested: 0, local_replay_verified: 1, stale_unverified: 0 },
+    entries: [{ namespace: 'global', skill: 'global / transform', code: 'TEXT_DIGEST_MISMATCH',
+      message: 'The live digest changed.' }]
+  },
+  skills: [{
+    root: 'global', id: 'extract', name: 'extract', domain: 'data', roles: ['reviewer'],
+    scope: 'global', severity: 'Healthy', overlay: 'Active', evidence: 'local_replay_verified'
+  }]
+}
+
+test('Health groups the native catalog and shows the reviewed evidence', async () => {
+  const rendered = await mount(panel, { host: mockHost({
+    requests: {
+      'skill-issue.dashboard': { ...dashboard, governance },
+      'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest' },
+      'skill-issue.session': [skill]
+    }
+  }) })
+  const grouping = { type: 'Select', label: 'Group skills by' }
+  const role = { type: 'Collapsible', label: 'reviewer (1)' }
+
+  await rendered.select({ type: 'Tabs', label: 'Dashboard views' }, 'health')
+  await rendered.select(grouping, 'role')
+  await rendered.toggle(role)
+  const selected = rendered.valueOf(grouping)
+  const evidence = rendered.find({ type: 'Badge', text: 'Replay verified' })
+  const refresh = rendered.find({ type: 'Callout', label: 'Refresh required' })
+  await rendered.unmount()
+
+  assert.equal(selected, 'role')
+  assert.ok(evidence)
+  assert.ok(refresh)
+  assert.deepEqual(rendered.errors, [])
+  assert.deepEqual(rendered.warnings, [])
+})
+
 test('Opening the panel applies its deferred background update', async () => {
   let rows = [skill]
   const reads: string[] = []
@@ -81,7 +124,6 @@ test('The connected panel renders every native tab and opens read-only actions',
   await rendered.press({ type: 'Button', text: 'Preview' })
   const preview = rendered.find({ type: 'CodeView', label: 'Preview: inspect-worktree' })
   await rendered.press({ type: 'IconButton', label: 'Close' })
-  await rendered.press({ type: 'Button', text: 'Web UI' })
   await rendered.type({ type: 'Input', label: 'Prompt' }, 'svg transitions')
   await rendered.press({ type: 'Button', text: 'Score prompt' })
   const lookupHit = rendered.find({ type: 'Progress', label: 'Score 96%' })
@@ -90,6 +132,7 @@ test('The connected panel renders every native tab and opens read-only actions',
   const backButton = rendered.find({ type: 'Button', text: 'Back to focused' })
   await rendered.press({ type: 'Button', text: 'Back to focused' })
   await rendered.press({ type: 'Button', text: 'Run doctor' })
+  await rendered.press({ type: 'Button', text: 'Web UI' })
   const latency = rendered.find({ type: 'Text', text: '1.5 / 4 ms' })
   const report = rendered.find({ type: 'CodeView', label: 'Doctor report' })
   await rendered.select(tabs, 'settings')

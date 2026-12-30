@@ -11,4 +11,20 @@ pub const ORCA_PLUGIN_FILES: &[(&str, &[u8])] = &[
     ("src/worker.ts", include_bytes!("plugin/src/worker.ts")),
     ("src/panel.tsx", include_bytes!("plugin/src/panel.tsx")),
     ("src/views.tsx", include_bytes!("plugin/src/views.tsx")),
+    (
+        "src/wire/fields.ts",
+        include_bytes!("plugin/src/wire/fields.ts"),
+    ),
+    (
+        "src/governance/health.tsx",
+        include_bytes!("plugin/src/governance/health.tsx"),
+    ),
+    (
+        "src/governance/report.ts",
+        include_bytes!("plugin/src/governance/report.ts"),
+    ),
+    (
+        "src/governance/request.ts",
+        include_bytes!("plugin/src/governance/request.ts"),
+    ),
 ];

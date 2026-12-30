@@ -1,3 +1,8 @@
+import { arrayField, integer, nonempty, record } from './wire/fields'
+import type { Governance } from './governance/report'
+
+export { record } from './wire/fields'
+
 type DeliveryCounts = Record<'recommended' | 'load_requested' | 'delivered' | 'unknown' | 'stale', number | null>
 
 export type Session = {
@@ -80,6 +85,8 @@ export type Dashboard = {
   uiUrl: string
   healthInfo: HealthInfo
   tokenStats: TokenStats
+  governance?: Governance | null
+  governanceError?: string | null
 }
 
 type Selection = { workspaceId: string; key: string }
@@ -93,13 +100,6 @@ export type Control = Selection & {
 
 type Settings = { binary: string; setup: 'suggest' | 'off' }
 
-export function record(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new Error('Expected a skill-issue JSON object.')
-  }
-  return Object.fromEntries(Object.entries(value))
-}
-
 export function envelope(value: unknown): Record<string, unknown> {
   const data = record(value)
   if (data.schema_version !== '1') throw new Error('Unsupported skill-issue JSON schema version.')
@@ -110,14 +110,6 @@ export function settings(value: unknown): Settings {
   const data = record(value)
   const binary = nonempty(data.binary)?.trim() || 'skill-issue'
   return { binary, setup: data.setup === 'off' ? 'off' : 'suggest' }
-}
-
-function nonempty(value: unknown): string | null {
-  return typeof value === 'string' && value.trim().length > 0 ? value : null
-}
-
-function integer(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) ? value : null
 }
 
 export function segment(value: string): string {
@@ -171,12 +163,6 @@ function deliveryCounts(value: unknown): DeliveryCounts {
     recommended: integer(counts.recommended), load_requested: integer(counts.load_requested),
     delivered: integer(counts.delivered), unknown: integer(counts.unknown), stale: integer(counts.stale)
   }
-}
-
-function arrayField(data: Record<string, unknown>, key: string): unknown[] {
-  const values = data[key]
-  if (!Array.isArray(values)) throw new Error(`Missing skill-issue JSON list: ${key}.`)
-  return values.map((entry: unknown) => entry)
 }
 
 export function parseSessions(data: Record<string, unknown>): Session[] {
@@ -262,10 +248,16 @@ export function healthSummary(data: Record<string, unknown>): string {
     `Scorer: ${label(data.circuit_breaker)} circuit; pin: ${label(data.model_pin)}.`
 }
 
-export function dashboardFromWorker(data: Dashboard | null): Dashboard | null {
+function currentGovernance(data: Dashboard, prior?: Dashboard | null) {
+  if (data.governanceError && prior?.workspaceId === data.workspaceId) return prior.governance
+  return data.governance
+}
+
+export function dashboardFromWorker(data: Dashboard | null, prior?: Dashboard | null): Dashboard | null {
   if (data === null) return null
   return {
     ...data,
+    governance: currentGovernance(data, prior),
     focusedWorkspaceId: data.focusedWorkspaceId ?? data.workspaceId,
     worktreeItems: data.worktreeItems ?? [],
     uiUrl: data.uiUrl ?? '',

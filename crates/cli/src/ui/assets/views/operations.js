@@ -8,25 +8,6 @@ function worktreeEntry(session, client) {
   return entry;
 }
 
-export function repairView(plan, onApply) {
-  if (!plan.target) {
-    return [element('p', 'No automatic frontmatter repair is needed for this skill. Review warnings in the Library list.')];
-  }
-  const { target } = plan;
-  const diff = element('pre', plan.frontmatter_diff);
-  diff.tabIndex = 0;
-  const applyButton = action('Apply repair (creates backup)', () => onApply(plan), false, 'apply-repair');
-  applyButton.classList.add('primary');
-  return [
-    element('p', `${target.scope_root_id} / ${target.skill_id} · ${target.canonical_path}`, 'code'),
-    element('p', `Plan ID ${plan.plan_id}`, 'code'),
-    element('p', `Pre-image ${plan.pre_image_sha256}`, 'code'),
-    element('p', `Post-image ${plan.post_image_sha256}`, 'code'),
-    diff,
-    applyButton,
-  ];
-}
-
 export function worktrees(state, client) {
   const scoped = state.worktree
     ? state.sessions.filter(session => session.worktree_path === state.worktree)

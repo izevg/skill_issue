@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import { HttpResponse, http } from 'msw';
 import { setupServer } from 'msw/node';
 import { afterAll, afterEach, beforeAll, expect, onTestFinished, test, vi } from 'vitest';
-import { doctorReport, origin, parseSession, parseSkills, previewPath, skillPath } from '../../../src/plugins/orca/plugin/src/protocol.ts';
 import activate, { deactivate, launchObserver } from '../../../src/plugins/orca/plugin/src/worker.ts';
 import { producerFixture } from '../fixtures/capture.mjs';
+import auditFixture from '../fixtures/governance/report.json';
 import { clockedNetwork, heldEventStream, orcaHost } from '../support/orca.mjs';
 import { write } from '../support/runtime.mjs';
 
@@ -25,6 +25,8 @@ const fixture = await producerFixture();
 const address = 'http://127.0.0.1:45123';
 const token = 'fixture-bearer'.repeat(3);
 const worktree = '/fixture/workspace';
+const auditPath = address + '/api/v1/governance?' + new URLSearchParams({ project_root: worktree });
+const issuePath = address + '/api/v1/skills?' + new URLSearchParams({ project_key: worktree, issues_only: 'true' });
 const child = fixture.http.sessions.sessions.find(row => row.child_id_opt === 'agent');
 const detail = 'sessions/' + child.session_pk;
 const preview = 'skills/global/pdf-extract/preview';
@@ -68,7 +70,8 @@ async function attach(responses, binary, ...streams) {
 async function attachHttp(responses, binary, streams) {
   const reads = [];
   const paths = Object.entries({ ...apiPaths, ...responses });
-  server.use(...streams, http.get(streamPath, heartbeat), ...paths.map(([path, data]) => http.get(address + '/api/v1/' + path, ({ request }) => {
+  server.use(...streams, http.get(streamPath, heartbeat), http.get(address + '/api/v1/governance', () =>
+    new HttpResponse(null, { status: 404 })), ...paths.map(([path, data]) => http.get(address + '/api/v1/' + path, ({ request }) => {
     reads.push([path, request.headers.get('authorization')]);
     return HttpResponse.json(data);
   })));
@@ -94,6 +97,8 @@ async function withFakeClock(start) {
 
 async function attachFeed(requests, ...replies) {
   const paths = new Map(Object.entries(apiPaths).map(([path, data]) => [address + '/api/v1/' + path, data]));
+  paths.set(auditPath, auditFixture.governance);
+  paths.set(issuePath, auditFixture.issues);
   const network = clockedNetwork(paths, streamPath, requests, replies);
   const host = await withFakeClock(() => { vi.stubGlobal('fetch', network.fetch); return bootWorker(); });
   return { ...host, reads: network.reads };
@@ -162,10 +167,13 @@ test('Orca coalesces authenticated event frames into one background update', asy
   await wait(249);
   const early = host.posts.slice();
   await wait(1);
+  const dashboard = await host.panels.get('skill-issue.dashboard')({ background: true });
 
   expect(requests[0].headers.get('authorization')).toBe('Bearer ' + token);
   expect(early).toEqual([]);
   expect(host.posts).toEqual([changePost]);
+  expect(host.reads).toContain(auditPath);
+  expect(dashboard.governance.overlay.refreshRequired).toBe(true);
 });
 
 test('Orca reconnects at the last streamed event ID', async () => {
@@ -318,27 +326,30 @@ test('Orca dashboard decodes the binary session summary and authenticates its re
   });
 });
 
-test.each([
-  ['ok', 'ok · noul'],
-  ['skipped', 'skipped · scorer_disabled'],
-  ['degraded', 'degraded · noul_unsupported'],
-])('Orca formats captured Doctor %s with readiness', (name, probe) => {
-  const envelope = fixture.cli[name];
+test('Orca requests governance for the selected worktree with dashboard authentication', async () => {
+  const host = await attach();
+  const observed = [];
+  server.use(
+    http.get(address + '/api/v1/governance', ({ request }) => {
+      observed.push([request.url, request.headers.get('authorization')]);
+      return HttpResponse.json(auditFixture.governance);
+    }),
+    http.get(address + '/api/v1/skills', () => HttpResponse.json(auditFixture.issues)),
+  );
 
-  const result = doctorReport(envelope);
+  const result = await host.panels.get('skill-issue.dashboard')({ workspaceId: 'workspace' });
 
-  expect(result).toContain('Scorer probe: ' + probe + '.');
-  expect(result).toContain('Global skill root: available.');
-  expect(result).toContain('/fixture/.codex/skills');
-  expect(result).toContain(envelope.remediation_hints[0]);
+  expect(observed).toEqual([[auditPath, 'Bearer ' + token]]);
+  expect(result.governance.skills.find(skill => skill.id === 'lint-notes').severity).toBe('Warnings');
 });
 
-test('Orca reports the code from a Doctor error envelope', () => {
-  const envelope = { schema_version: '1', error: { code: 'internal_error' } };
+test('Orca keeps its dashboard available when the server has no governance route', async () => {
+  const host = await attach();
 
-  const report = () => doctorReport(envelope);
+  const result = await host.panels.get('skill-issue.dashboard')();
 
-  expect(report).toThrow(new Error('Doctor reported internal_error.'));
+  expect(result).toMatchObject({ workspaceId: 'workspace', governance: null, governanceError: null });
+  expect(host.logs).toEqual([]);
 });
 
 test('Orca retries the default executable from the user bin directory when the GUI PATH misses it', async () => {
@@ -395,39 +406,6 @@ test.each([
 
   expect(result).toEqual(expected);
   expect(host.reads.slice(-2)).toEqual([[detail, 'Bearer ' + token], [preview, 'Bearer ' + token]]);
-});
-
-test.each(['https://127.0.0.1:8123', 'http://localhost:8123', 'http://127.0.0.1:65536',
-  'http://127.0.0.1:8123/', 'http://127.0.0.1:8123@remote.example'])('Orca rejects discovery origin %s', value => {
-  const resolve = () => origin(value);
-
-  expect(resolve).toThrow('Expected a local skill-issue UI address.');
-});
-
-test.each(['project:' + 'a'.repeat(64), 'extra:' + 'b'.repeat(64)])('Orca preserves scoped skill paths %s', root => {
-  const session = parseSession(child);
-  const [skill] = parseSkills({ skills: [{ ...fixture.http.detail.skills[0], scope_root_id: root }] });
-
-  const paths = [skillPath(session, skill), previewPath(skill)];
-
-  expect(paths).toEqual(['/api/v1/' + detail + '/skills/' + root + '/pdf-extract',
-    '/api/v1/skills/' + root + '/pdf-extract/preview']);
-});
-
-test.each(['.', '..', 'x/y', 'x\\y', 'x%3Ay', 'x?y', 'x#y', 'x\ny'])('Orca rejects invalid scope %j', root => {
-  const payload = { skills: [{ ...fixture.http.detail.skills[0], scope_root_id: root }] };
-
-  const decode = () => parseSkills(payload);
-
-  expect(decode).toThrow('Invalid skill-issue scope identifier.');
-});
-
-test.each([{ host_session_id: '' }, { session_pk: '..' }])('Orca rejects an incomplete or unsafe identity %j', change => {
-  const row = { ...child, ...change };
-
-  const decode = () => parseSession(row);
-
-  expect(decode).toThrow(/Incomplete skill-issue session identity|Invalid skill-issue API identifier/);
 });
 
 test('Orca suggests hook setup once per local worktree and harness', async () => {

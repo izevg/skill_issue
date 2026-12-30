@@ -24,6 +24,7 @@
     <nav class="shell" aria-label="Dashboard sections">
       <button type="button" data-page="overview" aria-current="page">Overview</button>
       <button type="button" data-page="library">Library</button>
+      <button type="button" data-page="governance">Governance</button>
       <button type="button" data-page="worktrees">Worktrees</button>
       <button type="button" data-page="setup">Setup &amp; Config</button>
     </nav>
@@ -68,6 +69,34 @@
           <button type="button" data-filter="issues" aria-pressed="false">Issues</button>
           <button type="button" data-filter="pinned" aria-pressed="false">Pinned</button>
           <button type="button" data-filter="muted" aria-pressed="false">Muted</button>
+        </div>
+        <div class="facet-controls">
+          <div>
+            <label for="skill-grouping">Group by</label>
+            <select id="skill-grouping">
+              <option value="domain">Domain</option>
+              <option value="role">Role</option>
+              <option value="scope_tier">Scope tier</option>
+              <option value="severity">Severity</option>
+              <option value="flat" selected>Flat</option>
+            </select>
+          </div>
+          <div>
+            <label for="skill-domain">Domain</label>
+            <select id="skill-domain" data-facet="domain"><option value="">All domains</option></select>
+          </div>
+          <div>
+            <label for="skill-role">Role</label>
+            <select id="skill-role" data-facet="role"><option value="">All roles</option></select>
+          </div>
+          <div>
+            <label for="skill-tier">Scope tier</label>
+            <select id="skill-tier" data-facet="scope_tier"><option value="">All tiers</option></select>
+          </div>
+          <div>
+            <label for="skill-overlay">Overlay</label>
+            <select id="skill-overlay" data-facet="overlay_status"><option value="">All statuses</option></select>
+          </div>
         </div>
       </div>
       <div class="workspace">

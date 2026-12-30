@@ -234,6 +234,21 @@ fn static_content(request: &Request) -> Option<Response> {
             include_bytes!("assets/views/library.js"),
         ),
         (
+            "/views/governance/audit.js",
+            JAVASCRIPT,
+            include_bytes!("assets/views/governance/audit.js"),
+        ),
+        (
+            "/views/governance/facets.js",
+            JAVASCRIPT,
+            include_bytes!("assets/views/governance/facets.js"),
+        ),
+        (
+            "/views/repair/keywords.js",
+            JAVASCRIPT,
+            include_bytes!("assets/views/repair/keywords.js"),
+        ),
+        (
             "/views/operations.js",
             JAVASCRIPT,
             include_bytes!("assets/views/operations.js"),

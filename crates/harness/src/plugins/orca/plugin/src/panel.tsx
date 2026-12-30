@@ -97,7 +97,7 @@ async function requestDashboard(background: boolean) {
   const raw = target || background
     ? await plugin.request('skill-issue.dashboard', { ...(target && { workspaceId: target }), background })
     : await plugin.request('skill-issue.dashboard')
-  return dashboardFromWorker(raw)
+  return dashboardFromWorker(raw, read(dashboard))
 }
 
 function applyDashboard(data: Dashboard | null, next: string, detail: Awaited<ReturnType<typeof requestSession>> | null) {

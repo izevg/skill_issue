@@ -4,6 +4,7 @@ import {
   type OrcaNode, type Press, type Tone
 } from 'orca'
 import type { Control, Dashboard, LookupHit, LookupResult, Session, Skill } from './protocol'
+import { GovernanceView } from './governance/health'
 
 export type Feedback = { text: string; error: boolean }
 export type Preview = { id: string; content: string }
@@ -208,6 +209,7 @@ function TokenTotals({ stats }: { stats: Dashboard['tokenStats'] }) {
 
 export function HealthView({ data, diagnostics }: { data: Dashboard; diagnostics: OrcaNode }) {
   return <Stack gap="md">
+    <GovernanceView data={data} />
     <Card title="Index & Scorer">
       <Stack gap="sm">
         <IndexStats info={data.healthInfo} />

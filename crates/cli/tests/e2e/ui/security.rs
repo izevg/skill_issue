@@ -111,12 +111,15 @@ fn public_dashboard_assets_have_the_expected_media_types_and_security_headers() 
     let app = dashboard.get_unsigned("/app.js")?;
     let views = dashboard.get_unsigned("/dashboard.js")?;
     let css = dashboard.get_unsigned("/app.css")?;
-    let assets = [&shell, &app, &views, &css];
+    let audit = dashboard.get_unsigned("/views/governance/audit.js")?;
+    let facets = dashboard.get_unsigned("/views/governance/facets.js")?;
+    let keywords = dashboard.get_unsigned("/views/repair/keywords.js")?;
+    let assets = [&shell, &app, &views, &css, &audit, &facets, &keywords];
     let media = assets.map(|response| response.headers.get("content-type").map(String::as_str));
     let html = std::str::from_utf8(&shell.body)?;
 
     // Assert
-    assert_eq!(assets.map(|response| response.status), [200; 4]);
+    assert_eq!(assets.map(|response| response.status), [200; 7]);
     assert_eq!(
         media,
         [
@@ -124,6 +127,9 @@ fn public_dashboard_assets_have_the_expected_media_types_and_security_headers() 
             Some("text/javascript; charset=utf-8"),
             Some("text/javascript; charset=utf-8"),
             Some("text/css; charset=utf-8"),
+            Some("text/javascript; charset=utf-8"),
+            Some("text/javascript; charset=utf-8"),
+            Some("text/javascript; charset=utf-8"),
         ]
     );
     assert!(html.contains("<form id=\"handoff\""));

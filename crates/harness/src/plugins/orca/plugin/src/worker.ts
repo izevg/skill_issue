@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { HttpError, readGovernance } from './governance/request'
 import {
   consumeEvents, doctorReport, envelope, errorMessage, healthInfo, healthSummary, origin, parseLookup, parseSessions, parseSkills,
   previewPath, record, selectedSession, settings, skillPath, tokenStats, tokenSummary,
@@ -44,7 +45,7 @@ async function requestApi(url: string, token: string, body?: Record<string, unkn
     method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body),
     redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout
   })
-  if (!response.ok) throw new Error(`skill-issue API request failed (HTTP ${response.status}).`)
+  if (!response.ok) throw new HttpError(response.status)
   return envelope(await response.json())
 }
 
@@ -247,13 +248,14 @@ function workspaceRoutes(orca: OrcaWorkerApi) {
     return { ...scope, ...await attachApi() }
   }
 
-  async function dashboard(input?: { workspaceId?: string }): Promise<Dashboard | null> {
+  async function dashboard(input?: { workspaceId?: string }, includeGovernance = false): Promise<Dashboard | null> {
     const data = await connected()
     if (!data) return null
     const { focus, api, uiUrl, worktrees } = data
     const target = resolveWorktree(worktrees, focus, input?.workspaceId)
-    const [rows, health, metrics] = await Promise.all([
-      api('/api/v1/sessions'), api('/api/v1/health'), api('/api/v1/metrics/summary')
+    const [rows, health, metrics, audit] = await Promise.all([
+      api('/api/v1/sessions'), api('/api/v1/health'), api('/api/v1/metrics/summary'),
+      includeGovernance ? readGovernance(api, target.path) : null
     ])
     const sessions = parseSessions(rows)
     return {
@@ -262,7 +264,7 @@ function workspaceRoutes(orca: OrcaWorkerApi) {
       worktreeItems: worktreeSummaries(worktrees, focus, sessions),
       sessions: sessions.filter(s => s.worktree === target.path),
       health: healthSummary(health), metrics: tokenSummary(metrics),
-      uiUrl, healthInfo: healthInfo(health), tokenStats: tokenStats(metrics)
+      uiUrl, healthInfo: healthInfo(health), tokenStats: tokenStats(metrics), ...audit
     }
   }
 
@@ -374,7 +376,7 @@ export default function activate(orca: OrcaWorkerApi) {
   const feed = followEvents(changed, message => orca.log(message))
   activeFeed = feed
   orca.panels.handle('skill-issue.dashboard', async input => {
-    const data = await dashboard(input)
+    const data = await dashboard(input, true)
     if (data && !input?.background) feed.connect()
     return data
   })

@@ -6,6 +6,8 @@ import { Profiler } from 'react';
 import { afterEach, expect, test, vi } from 'vitest';
 import Panel, { setup } from '../../../src/plugins/orca/plugin/src/panel.tsx';
 import { healthInfo, parseSessions, parseSkills, tokenStats } from '../../../src/plugins/orca/plugin/src/protocol.ts';
+import { parseGovernance } from '../../../src/plugins/orca/plugin/src/governance/report.ts';
+import auditFixture from '../fixtures/governance/report.json';
 import producer from '../fixtures/producer-v1.json';
 import { Host, mountRequests } from './panel-host.jsx';
 
@@ -192,6 +194,81 @@ test('Orca displays updated counts and skills after background sync', async () =
 
   expect(screen.getByText(/Delivered 8 · Recommended/).textContent).toContain('Delivered 8');
   expect(screen.getByText('updated-skill').textContent).toBe('updated-skill');
+});
+
+async function mountGovernance(governance = parseGovernance(auditFixture.governance, auditFixture.issues)) {
+  const dashboard = vi.fn().mockResolvedValue(sampleDashboard([], { governance }));
+  const user = await mountPanel({ 'skill-issue.dashboard': dashboard });
+  await user.click(screen.getByRole('tab', { name: 'Health' }));
+  return { dashboard, user, governance, health: screen.getByRole('tabpanel', { name: 'Health' }) };
+}
+
+test.each([
+  ['domain', 'data (2)', 'Replay verified'],
+  ['role', 'reviewer (2)', 'Replay verified'],
+  ['scope', 'global (3)', 'Replay verified'],
+  ['severity', 'Blockers (1)', 'Quarantined'],
+])('Orca groups Health skills by %s', async (mode, group, badge) => {
+  const report = parseGovernance(auditFixture.governance, auditFixture.issues);
+  report.skills.find(skill => skill.id === 'pdf-extract').evidence = 'local_replay_verified';
+  const { user, health } = await mountGovernance(report);
+  const card = within(health).getByRole('region', { name: 'Governance' });
+
+  await user.selectOptions(within(card).getByLabelText('Group skills by'), mode);
+  const row = within(card).getByText(group, { selector: 'summary' }).parentElement;
+  const labels = row.textContent;
+
+  expect(labels).toContain(badge);
+});
+
+test('Orca retains the Health audit while a silent refresh loads its replacement', async () => {
+  const { dashboard, governance, health } = await mountGovernance();
+  const pending = Promise.withResolvers();
+  const replacement = { ...governance, overlay: { ...governance.overlay, refreshRequired: false } };
+  dashboard.mockReturnValue(pending.promise);
+  const card = within(health);
+
+  let completion;
+  await act(async () => { completion = backgroundChange(); });
+  const during = {
+    warning: card.getByRole('alert').textContent.trim(),
+    loading: screen.queryByRole('status'),
+  };
+  await act(async () => {
+    pending.resolve(sampleDashboard([], { governance: replacement }));
+    await completion;
+  });
+  const after = card.queryByRole('alert');
+
+  expect(during).toEqual({ warning: 'Refresh required', loading: null });
+  expect(after).toBeNull();
+});
+
+test('Orca Health renders the scoped collision and quarantine details', async () => {
+  const { user, health } = await mountGovernance();
+  const card = within(health);
+  const collision = card.getByText('Collisions (1)', { selector: 'summary' });
+  const quarantine = card.getByText('Quarantined overlays (1)', { selector: 'summary' });
+
+  await user.click(collision);
+  await user.click(quarantine);
+  const collisionDetail = collision.parentElement.textContent;
+  const quarantineDetail = quarantine.parentElement.textContent;
+
+  expect(collisionDetail).toContain('Alternative');
+  expect(collisionDetail).toContain('62.5%');
+  expect(quarantineDetail).toContain('TEXT_DIGEST_MISMATCH');
+});
+
+test('Orca Health preserves index and scorer information without governance', async () => {
+  const { health } = await mountGovernance(null);
+
+  const content = within(health);
+  const fallback = content.getByText('Governance is unavailable on this server.').textContent;
+  const scorer = content.getByRole('heading', { name: 'Index & Scorer' }).textContent;
+
+  expect(fallback).toBe('Governance is unavailable on this server.');
+  expect(scorer).toBe('Index & Scorer');
 });
 
 test('Orca keeps the last loaded snapshot visible when a background request fails', async () => {

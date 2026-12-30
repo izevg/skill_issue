@@ -34,9 +34,13 @@ fn orca_bundle_contains_the_declared_worker_and_panel() -> Result<(), Error> {
             "icon.png",
             "orca-plugin.json",
             "panel.test.ts",
+            "src/governance/health.tsx",
+            "src/governance/report.ts",
+            "src/governance/request.ts",
             "src/panel.tsx",
             "src/protocol.ts",
             "src/views.tsx",
+            "src/wire/fields.ts",
             "src/worker.ts",
             "tsconfig.json"
         ]

@@ -1,4 +1,5 @@
-import { action, element, emptyState, panel, pill, table } from '/dashboard.js';
+import { action, element, emptyState, panel, pill } from '/dashboard.js';
+import { groupedSkills, matchesFacets, skillBadges } from './governance/facets.js';
 
 function setting(session, field, skill) {
   return !!session?.[field]?.some(([root, id]) => root === skill.scope_root_id && id === skill.skill_id);
@@ -11,11 +12,6 @@ function matchesFilter(skill, session, filter) {
     case 'muted': return setting(session, 'muted_skills', skill);
     default: return true;
   }
-}
-
-function matchesSearch(skill, query) {
-  return [skill.name, skill.skill_id, skill.scope_root_id, skill.path]
-    .some(value => value?.toLowerCase().includes(query));
 }
 
 function skillAction(skill, label, run, disabled = false, key = label) {
@@ -57,7 +53,7 @@ function libraryActions(skill, { session }, client) {
     skillAction(skill, muted ? 'Unmute' : 'Mute', () => client.toggle(session, skill, 'mute', !muted),
       disabled, 'mute'),
   );
-  if (isRepairable(skill) && skill.skill_id) {
+  if (skill.skill_id && (available || isRepairable(skill))) {
     actions.append(skillAction(skill, 'Repair plan', event => client.inspect('repair', skill, event.currentTarget)));
   }
   return actions;
@@ -83,7 +79,7 @@ function source(skill) {
   const summary = element('summary', 'Source');
   details.dataset.disclosure = key;
   summary.dataset.focusKey = key;
-  details.append(summary, element('p', skill.path, 'code'));
+  details.append(summary, element('p', skill.scope_root_id, 'code'), element('p', skill.path, 'code'));
   if (skill.content_fingerprint) details.append(element('p', skill.content_fingerprint, 'code'));
   return details;
 }
@@ -95,8 +91,7 @@ function skillCell(skill) {
   info.append(element('p', name, 'skill-name'));
   if (skill.skill_id && skill.skill_id !== name) info.append(element('p', skill.skill_id, 'code muted'));
   if (skill.description) info.append(element('p', skill.description, 'muted skill-summary'));
-  metadata.append(pill(skill.scope_root_id));
-  if (!skill.validation_issues.length) metadata.append(pill('Healthy', 'ready'));
+  metadata.append(...skillBadges(skill));
   info.append(metadata);
   const issues = issueList(skill.validation_issues);
   if (issues) info.append(issues);
@@ -105,20 +100,23 @@ function skillCell(skill) {
 }
 
 function noMatches(state, query, filter) {
+  if (state.loadError) return emptyState('Library unavailable', state.loadError);
   if (state.loading) return emptyState('Loading skills', 'Reading the indexed library.');
   if ((filter === 'pinned' || filter === 'muted') && !state.session) {
     return emptyState('Choose a session', 'Pin and mute settings apply to the selected session.');
   }
-  if (query || filter !== 'all') return emptyState('No matching skills', 'Change the search or select All.');
+  if (query || filter !== 'all' || Object.values(state.facets).some(Boolean)) {
+    return emptyState('No matching skills', 'Change the search or filters.');
+  }
   return emptyState('No indexed skills', 'Refresh the skill index to make skills available here.');
 }
 
 export function library(state, client) {
   const query = state.search.trim().toLowerCase();
   const shown = state.skills.filter(skill =>
-    matchesFilter(skill, state.session, state.filter) && matchesSearch(skill, query));
+    matchesFilter(skill, state.session, state.filter) && matchesFacets(skill, state.facets, query));
   const columns = [['Skill', skillCell], ['Actions', skill => libraryActions(skill, state, client)]];
-  const content = shown.length ? table('Indexed skills', columns, shown, 'library') :
+  const content = shown.length ? groupedSkills(shown, state.grouping, columns) :
     noMatches(state, query, state.filter);
   const count = state.loading ? 'Loading…' : `${shown.length} of ${state.skills.length}`;
   const countLabel = element('span', count, 'muted');
