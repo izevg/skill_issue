@@ -14,7 +14,7 @@ use skill_issue_domain::session::{
 };
 use skill_issue_harness::{Response, protocol::HookBinding};
 
-use super::{hook_frame, required};
+use super::{hook_frame, required_with_token};
 use crate::{CompositionEnv, HttpReply, LoopbackServer, TestResult, full_terminal};
 
 const FINGERPRINT: &str = "sha256:0f6e5693fad94e5d40d780a125350050d4d0bbb681b5842a26c5bf6fdc0af9e0";
@@ -212,9 +212,9 @@ fn journey(env: &mut CompositionEnv, who: &Actor, start: u64) -> TestResult<Jour
     })
 }
 
-fn delivered(root: &str, host: &str, invocation: u64, start: i64) -> Journey {
+fn delivered(root: &str, host: &str, invocation: u64, start: i64, token: &str) -> Journey {
     Journey {
-        hook: required("sql-opt"),
+        hook: required_with_token("sql-opt", token),
         search: search_frames(),
         load: load_frames(root, invocation),
         confirmed: TransitionOutcome::Applied,
@@ -264,7 +264,15 @@ fn r16_parent_and_child_share_durable_state_across_hook_mcp_and_reopen() -> Test
     // Act
     let (child, forked) = parent.fork(&env)?;
     let first = journey(&mut env, &parent, t0)?;
+    let parent_token = env
+        .store
+        .ensure_session_delivery_token(&parent.session, t0)?
+        .ok_or("Missing parent token")?;
     let second = journey(&mut env, &child, t0 + 6_000)?;
+    let child_token = env
+        .store
+        .ensure_session_delivery_token(&child.session, t0 + 6_000)?
+        .ok_or("Missing child token")?;
     let ledger = debits(&env)?;
     env.clock.set(t0 + 11_000);
     let (p, stale_parent, new_parent) = invalidate(&env, &parent)?;
@@ -272,8 +280,11 @@ fn r16_parent_and_child_share_durable_state_across_hook_mcp_and_reopen() -> Test
     let posts = server.finish()?;
     // Assert
     assert_eq!(forked, LifecycleCommitOutcome::Applied);
-    assert_eq!(first, delivered(&root, &host, 102, at));
-    assert_eq!(second, delivered(&root, &host, 104, at + 6_000));
+    assert_eq!(first, delivered(&root, &host, 102, at, &parent_token));
+    assert_eq!(
+        second,
+        delivered(&root, &host, 104, at + 6_000, &child_token)
+    );
     assert_eq!(
         ledger,
         [charged(&parent, "mcp:101"), charged(&child, "mcp:103")].concat()

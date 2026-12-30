@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use skill_issue_application::{
     ApplicationError,
     ports::ScopedSkillRoot,
-    pull::{LoadDeps, SearchDeps},
+    pull::{ConfirmLoadRequest, LoadDeps, SearchDeps, confirm_skill_load_terminal},
 };
 
 use crate::protocol::HookBinding;
@@ -75,10 +75,15 @@ pub fn serve(
         initialized: None,
     };
     for line in reader.split(b'\n') {
-        if let Some(reply) = server.handle(&line?) {
+        if let Some((reply, pending_confirm)) = server.handle(&line?) {
             serde_json::to_writer(&mut writer, &reply).map_err(io::Error::other)?;
             writer.write_all(b"\n")?;
             writer.flush()?;
+            if let Some(confirm) = pending_confirm
+                && let Err(error) = confirm_skill_load_terminal(&server.deps.load, &confirm)
+            {
+                eprintln!("skill-issue: mcp delivery confirmation failed ({error})");
+            }
         }
     }
     Ok(())
@@ -100,26 +105,33 @@ struct Server<'a> {
 }
 
 impl Server<'_> {
-    fn handle(&mut self, line: &[u8]) -> Option<Value> {
+    fn handle(&mut self, line: &[u8]) -> Option<(Value, Option<ConfirmLoadRequest>)> {
         if line.iter().all(u8::is_ascii_whitespace) {
             return None;
         }
         let request = match rpc::decode(line) {
             Ok(request) => request,
-            Err(error) => return Some(error.reply(Value::Null)),
+            Err(error) => return Some((error.reply(Value::Null), None)),
         };
         let id = request.id?;
-        let response = match self.dispatch(&request.method, request.params) {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(error) => error.reply(id),
+        let (response, pending_confirm) = match self.dispatch(&request.method, request.params) {
+            Ok((result, confirm)) => (
+                json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                confirm,
+            ),
+            Err(error) => (error.reply(id), None),
         };
-        Some(response)
+        Some((response, pending_confirm))
     }
 
-    fn dispatch(&mut self, method: &str, params: Value) -> Result<Value, rpc::Error> {
+    fn dispatch(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Option<ConfirmLoadRequest>), rpc::Error> {
         match method {
-            "initialize" => self.initialize(&params),
-            "ping" => Ok(json!({})),
+            "initialize" => self.initialize(&params).map(|value| (value, None)),
+            "ping" => Ok((json!({}), None)),
             "tools/list" | "tools/call" => self.tools(method, params),
             _ => Err(rpc::Error::METHOD),
         }
@@ -147,7 +159,11 @@ impl Server<'_> {
         }))
     }
 
-    fn tools(&self, method: &str, params: Value) -> Result<Value, rpc::Error> {
+    fn tools(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Option<ConfirmLoadRequest>), rpc::Error> {
         let state = self
             .initialized
             .as_ref()
@@ -156,11 +172,15 @@ impl Server<'_> {
             return Err(rpc::Error::PARAMS);
         }
         if method == "tools/list" {
-            return Ok(tools::list(self.options));
+            return Ok((tools::list(self.options), None));
         }
         let binding = binding::recheck(self.context, state.binding.as_ref());
-        let result = binding.and_then(|binding| tools::call(self, binding.as_ref(), params));
-        Ok(tool_result(result, state.protocol))
+        let outcome = binding.and_then(|binding| tools::call(self, binding.as_ref(), params));
+        let (result, pending_confirm) = match outcome {
+            Ok(output) => (Ok(output.value), output.pending_confirm),
+            Err(error) => (Err(error), None),
+        };
+        Ok((tool_result(result, state.protocol), pending_confirm))
     }
 }
 

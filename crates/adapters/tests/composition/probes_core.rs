@@ -165,7 +165,10 @@ fn p1_choice_sentinel_joins_all_candidates_across_hook_and_mcp_live_and_cached()
     // Assert
     assert_eq!(
         hook_ctx,
-        "Relevant skills:\n- Optional: alpha \u{2014} alpha\nLoad with load_skill(skill_id).\n"
+        env.with_token(
+            &env.session,
+            "Relevant skills:\n- Optional: alpha \u{2014} alpha\nLoad with load_skill(skill_id).\n"
+        )?
     );
     assert_eq!(live_mcp["method"], "choice");
     assert_eq!(cached_mcp["method"], "choice");
@@ -205,7 +208,10 @@ fn p2_zero_durable_prompt_retention_across_db_and_wal() -> TestResult {
     // Assert
     assert_eq!(
         first_ctx,
-        "Relevant skills:\n- Required: sql-opt \u{2014} sql-opt\nLoad with load_skill(skill_id).\n"
+        env.with_token(
+            &env.session,
+            "Relevant skills:\n- Required: sql-opt \u{2014} sql-opt\nLoad with load_skill(skill_id).\n"
+        )?
     );
     assert_eq!(debounced.stdout, "");
     assert_eq!(posts, 1);
@@ -255,7 +261,10 @@ fn p3_dead_owner_reaps_after_expiry_without_refunding_debits() -> TestResult {
     assert_eq!(posts, 1);
     assert_eq!(
         next_ctx,
-        "Relevant skills:\n- Required: sql-opt \u{2014} sql-opt\nLoad with load_skill(skill_id).\n"
+        env.with_token(
+            &env.session,
+            "Relevant skills:\n- Required: sql-opt \u{2014} sql-opt\nLoad with load_skill(skill_id).\n"
+        )?
     );
     Ok(())
 }

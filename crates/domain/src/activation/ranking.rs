@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::policy::{
-    Candidate, PackReason, PackResult, PolicyParams, Tier, frame_tokens_ceil, render_compact_frame,
-    render_full_frame,
+    Candidate, PackReason, PackResult, PolicyParams, Tier, frame_tokens_ceil_with_extra,
+    render_compact_frame, render_full_frame,
 };
 
 /// Canonical sort key enforcing strict total order (`THM-RANK-01`, `THM-RANK-02`).
@@ -157,10 +157,14 @@ fn select_tiers(
     (req, opt)
 }
 
-fn try_compact_or_exceeded(max_tokens: usize, required: Vec<Candidate>) -> PackResult {
+fn try_compact_or_exceeded(
+    max_tokens: usize,
+    extra_footer_bytes: usize,
+    required: Vec<Candidate>,
+) -> PackResult {
     if let Some(single) = required.first() {
         let compact = render_compact_frame(single);
-        if frame_tokens_ceil(&compact) <= max_tokens {
+        if frame_tokens_ceil_with_extra(&compact, extra_footer_bytes) <= max_tokens {
             return PackResult {
                 required,
                 optional: Vec::new(),
@@ -179,6 +183,7 @@ fn try_compact_or_exceeded(max_tokens: usize, required: Vec<Candidate>) -> PackR
 
 fn pack_within_budget(
     max_tokens: usize,
+    extra_footer_bytes: usize,
     mut required: Vec<Candidate>,
     mut optional: Vec<Candidate>,
 ) -> PackResult {
@@ -192,10 +197,10 @@ fn pack_within_budget(
     }
     loop {
         if required.is_empty() && optional.is_empty() {
-            return try_compact_or_exceeded(max_tokens, required);
+            return try_compact_or_exceeded(max_tokens, extra_footer_bytes, required);
         }
         let full = render_full_frame(&required, &optional);
-        if frame_tokens_ceil(&full) <= max_tokens {
+        if frame_tokens_ceil_with_extra(&full, extra_footer_bytes) <= max_tokens {
             return PackResult {
                 required,
                 optional,
@@ -210,7 +215,7 @@ fn pack_within_budget(
             required.pop();
             continue;
         }
-        return try_compact_or_exceeded(max_tokens, required);
+        return try_compact_or_exceeded(max_tokens, extra_footer_bytes, required);
     }
 }
 
@@ -221,7 +226,23 @@ pub fn partition_and_pack(
     reset: bool,
     candidates: &[Candidate],
 ) -> PackResult {
+    partition_and_pack_with_footer_bytes(params, reset, candidates, 0)
+}
+
+/// Partitions and packs candidates while reserving `extra_footer_bytes` for an attached footer
+/// suffix (such as `session_token`) inside the exact UTF-8 token budget (`THM-ACT-06`).
+pub fn partition_and_pack_with_footer_bytes(
+    params: PolicyParams,
+    reset: bool,
+    candidates: &[Candidate],
+    extra_footer_bytes: usize,
+) -> PackResult {
     let ranked = sort_candidates(candidates);
     let (required, optional) = select_tiers(params, reset, &ranked);
-    pack_within_budget(params.max_recommendation_tokens, required, optional)
+    pack_within_budget(
+        params.max_recommendation_tokens,
+        extra_footer_bytes,
+        required,
+        optional,
+    )
 }

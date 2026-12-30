@@ -5,6 +5,7 @@ pub mod scoring_types;
 pub mod suppression;
 pub mod transitions;
 
+pub use crate::identity::is_valid_session_token;
 pub use model::{
     ActiveCatalog, BindingReason, BindingRecord, BindingStatus, CatalogEntry, DeliveryChannel,
     EventReceipt, HarnessNamespace, HostIdentity, MAX_FUTURE_SKEW_MS, NativeOriginKey,

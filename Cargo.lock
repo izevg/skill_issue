@@ -1424,6 +1424,7 @@ dependencies = [
  "aho-corasick",
  "dunce",
  "flate2",
+ "getrandom 0.3.4",
  "rusqlite",
  "rust-stemmers",
  "rustix",

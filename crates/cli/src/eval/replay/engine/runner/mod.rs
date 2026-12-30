@@ -185,6 +185,7 @@ impl Engine<'_> {
                 dialogue_turns: Vec::new(),
                 explicit_reask: event["payload"]["explicit_reask"] == true,
                 reset_covered: false,
+                extra_footer_bytes: 0,
             },
         );
         let trace = self.take_trace();

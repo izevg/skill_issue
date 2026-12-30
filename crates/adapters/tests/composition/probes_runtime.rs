@@ -330,12 +330,18 @@ fn m03_and_m09_topic_reset_deactivates_prior_recommendation_and_encodes_verified
     // Assert
     assert_eq!(
         first_ctx,
-        "Relevant skills:\n- Required: alpha \u{2014} alpha\nLoad with load_skill(skill_id).\n"
+        env.with_token(
+            &env.session,
+            "Relevant skills:\n- Required: alpha \u{2014} alpha\nLoad with load_skill(skill_id).\n"
+        )?
     );
     assert_eq!(duplicate_host, skill_issue_harness::Response::default());
     assert_eq!(
         second_ctx,
-        "Relevant skills:\n- Required: beta \u{2014} beta\nLoad with load_skill(skill_id).\n"
+        env.with_token(
+            &env.session,
+            "Relevant skills:\n- Required: beta \u{2014} beta\nLoad with load_skill(skill_id).\n"
+        )?
     );
     assert_eq!(posts, 2);
     assert_eq!(turn_keys.len(), 2);

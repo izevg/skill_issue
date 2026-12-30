@@ -49,6 +49,8 @@ pub struct PromptRequest {
     pub explicit_reask: bool,
     /// True when this prompt represents a substantive topic/goal reset.
     pub reset_covered: bool,
+    /// Exact extra UTF-8 bytes reserved in the recommendation footer (e.g. `session_token`) during packing.
+    pub extra_footer_bytes: usize,
 }
 
 /// Compact recommendation frame emitted on push (never full `SKILL.md` contents).

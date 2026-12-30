@@ -249,5 +249,6 @@ pub fn prompt_req(
         dialogue_turns: Vec::new(),
         explicit_reask: false,
         reset_covered: false,
+        extra_footer_bytes: 0,
     }
 }

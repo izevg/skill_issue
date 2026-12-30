@@ -83,6 +83,8 @@ pub struct ScoredTurn<'a> {
     pub candidates: &'a [ScoredCandidateInput],
     /// Activation policy parameters (thresholds, caps, token budget).
     pub policy: PolicyParams,
+    /// Exact extra UTF-8 bytes reserved in the frame footer (e.g. `session_token`) during packing.
+    pub extra_footer_bytes: usize,
     /// True when the user explicitly asked to re-recommend skills this turn.
     pub explicit_reask: bool,
     /// Observed workspace focus snapshot, when present.

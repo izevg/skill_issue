@@ -50,6 +50,14 @@ fn key() -> Value {
     json!({"type": "string", "minLength": 1})
 }
 
+fn session_token_schema(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "pattern": "^st_[0-9a-f]{32}$",
+        "description": description
+    })
+}
+
 fn search(schema: &mut Value, tool: Tool) {
     schema["properties"] = json!({
         "query": key(),
@@ -58,6 +66,9 @@ fn search(schema: &mut Value, tool: Tool) {
     schema["required"] = json!(["query"]);
     if matches!(tool, Tool::Search) {
         schema["properties"]["include_delivered"] = json!({"type": "boolean", "default": true});
+        schema["properties"]["session_token"] = session_token_schema(
+            "Optional session delivery token from the skill recommendation hook; pass it to scope search results to your active session.",
+        );
     }
 }
 
@@ -79,6 +90,9 @@ fn load(schema: &mut Value, aliases: bool) {
     } else {
         schema["required"] = json!(["skill_id"]);
     }
+    schema["properties"]["session_token"] = session_token_schema(
+        "Optional session delivery token from the skill recommendation hook; pass it so delivery is attributed to your active session.",
+    );
     add_window(schema, super::load::LOAD_CAP);
 }
 

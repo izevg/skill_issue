@@ -1,4 +1,4 @@
-//! Versioned SQLite schema migrations (v1 -> v2 -> v3 -> v4 -> v5 -> v6 -> v7) and verified WAL/VACUUM cleanup (`R03`, `R04`, `R05`).
+//! Versioned SQLite schema migrations (v1..v8) and verified WAL/VACUUM cleanup (`R03`, `R04`, `R05`).
 
 use rusqlite::{Connection, ErrorCode, params};
 use skill_issue_application::{ApplicationError, ports::LexicalAnalyzerPort};
@@ -11,13 +11,13 @@ pub(super) fn run(db: &Connection, now_ms: i64) -> Result<(), ApplicationError> 
     let version = db
         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
         .map_err(sql_error)?;
-    if version > 7 {
+    if version > 8 {
         return Err(ApplicationError::StoreUnavailable(format!(
             "Unsupported SQLite schema version {version}"
         )));
     }
     if version == 0 {
-        return init_v7_schema(db);
+        return init_v8_schema(db);
     }
     upgrade(db, version, now_ms)
 }
@@ -27,7 +27,11 @@ fn upgrade(db: &Connection, version: u32, now_ms: i64) -> Result<(), Application
     if version < 5 {
         migrate_v5(db, now_ms.cast_unsigned())?;
     }
-    upgrade_v6_and_v7(db, version)
+    upgrade_v6_and_v7(db, version)?;
+    if version < 8 {
+        migrate_v8(db)?;
+    }
+    Ok(())
 }
 
 fn upgrade_v6_and_v7(db: &Connection, version: u32) -> Result<(), ApplicationError> {
@@ -125,7 +129,7 @@ pub(super) fn try_finish_cleanup(store: &SqliteStore) -> Result<bool, Applicatio
     Ok(true)
 }
 
-fn init_v7_schema(db: &Connection) -> Result<(), ApplicationError> {
+fn init_v8_schema(db: &Connection) -> Result<(), ApplicationError> {
     db.execute_batch(include_str!("schema.sql"))
         .map_err(sql_error)?;
     db.execute(
@@ -133,7 +137,7 @@ fn init_v7_schema(db: &Connection) -> Result<(), ApplicationError> {
         params![ANALYZER_VERSION, GLOSSARY_VERSION],
     )
     .map_err(sql_error)?;
-    db.execute_batch("PRAGMA user_version = 7;")
+    db.execute_batch("PRAGMA user_version = 8;")
         .map_err(sql_error)
 }
 
@@ -336,6 +340,23 @@ fn migrate_v7(db: &Connection) -> Result<(), ApplicationError> {
     )
     .map_err(sql_error)?;
     backfill_search_analysis(db)
+}
+
+fn migrate_v8(db: &Connection) -> Result<(), ApplicationError> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_delivery_tokens (
+             token               TEXT PRIMARY KEY,
+             session_pk          TEXT NOT NULL,
+             context_generation  INTEGER NOT NULL CHECK (context_generation >= 1),
+             created_at_ms       INTEGER NOT NULL,
+             UNIQUE (session_pk, context_generation),
+             FOREIGN KEY (session_pk) REFERENCES sessions(session_pk) ON DELETE CASCADE
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_delivery_tokens_session
+             ON session_delivery_tokens(session_pk, context_generation);
+         PRAGMA user_version = 8;",
+    )
+    .map_err(sql_error)
 }
 
 fn ensure_current_analysis(db: &Connection) -> Result<(), ApplicationError> {

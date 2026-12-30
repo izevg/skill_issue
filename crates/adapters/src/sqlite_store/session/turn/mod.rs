@@ -336,6 +336,7 @@ pub(in crate::sqlite_store) fn score(
         catalog_revision: commit.catalog_revision,
         candidates: &commit.candidates,
         policy: commit.policy,
+        extra_footer_bytes: commit.extra_footer_bytes,
         explicit_reask: commit.explicit_reask,
         focus: commit.focus.as_ref(),
         used_strong_mask: commit.used_strong_mask,

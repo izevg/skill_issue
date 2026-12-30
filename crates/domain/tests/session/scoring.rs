@@ -39,6 +39,7 @@ fn scored<'a>(candidates: &'a [ScoredCandidateInput], at: i64) -> ScoredTurn<'a>
         catalog_revision: 1,
         candidates,
         policy: PolicyParams::default(),
+        extra_footer_bytes: 0,
         explicit_reask: false,
         focus: None,
         used_strong_mask: 0,

@@ -244,6 +244,7 @@ fn commit_scored(
         endpoint_key: turn.endpoint.canonical_identity().to_string(),
         candidates: scored_inputs,
         policy: turn.env.cfg.policy,
+        extra_footer_bytes: req.extra_footer_bytes,
         explicit_reask: req.explicit_reask,
         focus: turn.env.snapshot.focus.clone(),
         used_strong_mask: turn.state.used_read_domains(),

@@ -22,6 +22,7 @@ tar = { version = "0.4", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 toml_edit = { version = "0.23", default-features = false, features = ["parse", "serde"] }
 dunce = "1"
+getrandom = "0.3"
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

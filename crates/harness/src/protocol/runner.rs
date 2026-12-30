@@ -1,16 +1,21 @@
-use skill_issue_application::push::{
-    LifecycleDeps, LifecycleEvent, McpInvocation, McpVisibilityReceipt, PromptRequest, PushDeps,
-    PushOutcome, ToolInput, ToolObserveDeps, ToolObserveRequest, handle_lifecycle_event,
-    handle_tool_observed, handle_user_prompt,
+use skill_issue_application::{
+    ports::StateStorePort,
+    push::{
+        LifecycleDeps, LifecycleEvent, McpInvocation, McpVisibilityReceipt, PromptRequest,
+        PushDeps, PushOutcome, ToolInput, ToolObserveDeps, ToolObserveRequest,
+        handle_lifecycle_event, handle_tool_observed, handle_user_prompt,
+    },
 };
 use skill_issue_domain::{
+    activation::{
+        SESSION_TOKEN_FOOTER_EXTRA_BYTES, render_frame_with_session_token,
+        session_start_policy_with_token,
+    },
     governor::Visibility,
-    session::{HostIdentity, SessionRef},
+    session::{HostIdentity, SessionRef, is_valid_session_token},
 };
 
-use super::{
-    HarnessAdapter, Response, SESSION_START_SKILL_POLICY, SessionHint, SkillEvent, SkillOutcome,
-};
+use super::{HarnessAdapter, Response, SessionHint, SkillEvent, SkillOutcome};
 
 /// Independently authenticated identity, including the current generation.
 #[derive(Debug, Clone)]
@@ -171,6 +176,11 @@ fn prompt_outcome(
     id: &str,
     prompt: &str,
 ) -> SkillOutcome {
+    let token = session_token(
+        deps.push.store,
+        &evidence.binding.session,
+        deps.push.clock.now_ms(),
+    );
     let req = PromptRequest {
         session: evidence.binding.session.clone(),
         prompt_id: id.into(),
@@ -182,12 +192,23 @@ fn prompt_outcome(
         dialogue_turns: Vec::new(),
         explicit_reask: false,
         reset_covered: false,
+        extra_footer_bytes: if token.is_some() {
+            SESSION_TOKEN_FOOTER_EXTRA_BYTES
+        } else {
+            0
+        },
     };
     match handle_user_prompt(&deps.push, &req) {
-        PushOutcome::Recommended(report) if !report.frame.is_empty() => SkillOutcome::Recommend {
-            model_text: report.frame,
-            user_text: None,
-        },
+        PushOutcome::Recommended(report) if !report.frame.is_empty() => {
+            let model_text = match token.as_deref() {
+                Some(tok) => render_frame_with_session_token(&report.frame, tok),
+                None => report.frame,
+            };
+            SkillOutcome::Recommend {
+                model_text,
+                user_text: None,
+            }
+        }
         PushOutcome::Degraded { reason, detail } => {
             if let Some(code) =
                 skill_issue_application::scoring::public_transport_diagnostic(&detail)
@@ -274,6 +295,43 @@ fn observe(deps: &HookDeps<'_>, event: &SkillEvent, evidence: &HookEventEvidence
     }
 }
 
+enum TokenTarget {
+    Exact(SessionRef),
+    Next(SessionRef),
+    NextOrExact(SessionRef),
+}
+
+fn session_token(store: &dyn StateStorePort, session: &SessionRef, now_ms: u64) -> Option<String> {
+    match store.ensure_session_delivery_token(session, now_ms) {
+        Ok(token) => token.filter(|tok| is_valid_session_token(tok)),
+        Err(error) => {
+            eprintln!("skill-issue: session_token_unavailable ({error})");
+            None
+        }
+    }
+}
+
+fn resolve_lifecycle_token(
+    store: &dyn StateStorePort,
+    target: &TokenTarget,
+    now_ms: u64,
+) -> Option<String> {
+    match target {
+        TokenTarget::Exact(session) => session_token(store, session, now_ms),
+        TokenTarget::Next(session) => session_token(
+            store,
+            &session.with_generation(session.generation.saturating_add(1)),
+            now_ms,
+        ),
+        TokenTarget::NextOrExact(session) => session_token(
+            store,
+            &session.with_generation(session.generation.saturating_add(1)),
+            now_ms,
+        )
+        .or_else(|| session_token(store, session, now_ms)),
+    }
+}
+
 fn lifecycle(
     deps: &HookDeps<'_>,
     event: &SkillEvent,
@@ -282,7 +340,7 @@ fn lifecycle(
     let session = evidence.binding.session.clone();
     let source_id = evidence.event_id.clone();
     let event_ts_ms = evidence.event_ts_ms;
-    let event = match event {
+    let (lifecycle_event, token_target) = match event {
         SkillEvent::SessionStart { .. } if evidence.binding.child_id.is_some() => {
             let Some(parent) = evidence
                 .parent
@@ -291,39 +349,54 @@ fn lifecycle(
             else {
                 return degradation("child session has no verified parent");
             };
-            LifecycleEvent::ForkSession {
-                parent: parent.clone(),
-                child: session,
-                event_ts_ms,
-            }
+            (
+                LifecycleEvent::ForkSession {
+                    parent: parent.clone(),
+                    child: session.clone(),
+                    event_ts_ms,
+                },
+                TokenTarget::Exact(session),
+            )
         }
-        SkillEvent::SessionStart { source, .. } if source.as_deref() == Some("resume") => {
+        SkillEvent::SessionStart { source, .. } if source.as_deref() == Some("resume") => (
             LifecycleEvent::ResumeSession {
                 expected_gen: session.generation,
-                session,
+                session: session.clone(),
                 source_id,
                 event_ts_ms,
-            }
-        }
-        SkillEvent::SessionStart { source, .. } if source.as_deref() != Some("clear") => {
+            },
+            TokenTarget::NextOrExact(session),
+        ),
+        SkillEvent::SessionStart { source, .. } if source.as_deref() != Some("clear") => (
             LifecycleEvent::SessionStart {
-                session,
+                session: session.clone(),
                 source_id,
                 event_ts_ms,
+            },
+            TokenTarget::Exact(session),
+        ),
+        _ => (
+            LifecycleEvent::CompactGeneration {
+                expected_gen: session.generation,
+                session: session.clone(),
+                source_id,
+                event_ts_ms,
+            },
+            TokenTarget::Next(session),
+        ),
+    };
+    match handle_lifecycle_event(&deps.lifecycle, lifecycle_event) {
+        Ok(result) if result.update_notice_error.is_none() => {
+            let token = resolve_lifecycle_token(
+                deps.lifecycle.store,
+                &token_target,
+                deps.push.clock.now_ms(),
+            );
+            SkillOutcome::SessionPolicy {
+                model_text: session_start_policy_with_token(token.as_deref()),
+                user_text: result.update_notice.map(|notice| notice.to_string()),
             }
         }
-        _ => LifecycleEvent::CompactGeneration {
-            expected_gen: session.generation,
-            session,
-            source_id,
-            event_ts_ms,
-        },
-    };
-    match handle_lifecycle_event(&deps.lifecycle, event) {
-        Ok(result) if result.update_notice_error.is_none() => SkillOutcome::SessionPolicy {
-            model_text: SESSION_START_SKILL_POLICY.into(),
-            user_text: result.update_notice.map(|notice| notice.to_string()),
-        },
         _ => degradation("session lifecycle processing failed"),
     }
 }

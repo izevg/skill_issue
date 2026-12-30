@@ -1,4 +1,5 @@
 mod pull;
+mod session_token;
 
 use std::sync::Arc;
 
@@ -99,11 +100,17 @@ fn session_pin_and_mute_override_push_selection_only_for_the_target_session() ->
     assert!(untouched.iter().all(|row| !row.pinned && !row.muted));
     assert_eq!(
         decode_hook_context(&local)?,
-        "Relevant skills:\n- Required: alpha — alpha\nLoad with load_skill(skill_id).\n"
+        env.with_token(
+            &env.session,
+            "Relevant skills:\n- Required: alpha — alpha\nLoad with load_skill(skill_id).\n"
+        )?
     );
     assert_eq!(
         decode_hook_context(&neighbor)?,
-        "Relevant skills:\n- Required: beta — beta\nLoad with load_skill(skill_id).\n"
+        env.with_token(
+            &other,
+            "Relevant skills:\n- Required: beta — beta\nLoad with load_skill(skill_id).\n"
+        )?
     );
     assert!(
         local_state

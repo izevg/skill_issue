@@ -18,6 +18,18 @@ pub(super) struct SearchArgs {
     query: String,
     limit: Option<usize>,
     include_delivered: Option<bool>,
+    session_token: Option<String>,
+}
+
+fn validate_search(input: &SearchArgs, legacy: bool) -> Result<usize, ApplicationError> {
+    nonblank(&input.query)?;
+    let limit = input.limit.unwrap_or(10);
+    let legacy_forbidden =
+        legacy && (input.include_delivered.is_some() || input.session_token.is_some());
+    if !(1..=25).contains(&limit) || legacy_forbidden {
+        return Err(invalid());
+    }
+    Ok(limit)
 }
 
 pub(super) fn search(
@@ -25,13 +37,14 @@ pub(super) fn search(
     tool: Tool,
     input: SearchArgs,
 ) -> Result<Value, ApplicationError> {
-    nonblank(&input.query)?;
     let legacy = matches!(tool, Tool::LegacySearch);
-    let limit = input.limit.unwrap_or(10);
-    if !(1..=25).contains(&limit) || (legacy && input.include_delivered.is_some()) {
-        return Err(invalid());
-    }
-    let deps = &scope.server.deps.search;
+    let limit = validate_search(&input, legacy)?;
+    let resolved = scope.resolve_with_token(input.session_token.as_deref())?;
+    let effective = Scope {
+        server: scope.server,
+        session: resolved.session.as_ref(),
+    };
+    let deps = &effective.server.deps.search;
     let result = search_skills(
         deps,
         &SearchRequest {
@@ -39,19 +52,23 @@ pub(super) fn search(
             limit,
             include_delivered: input.include_delivered.unwrap_or(true),
             offline: false,
-            session: scope.session.cloned(),
-            project_root: scope.project().into(),
-            operation_id: format!("mcp:{}", (scope.server.context.next_invocation_id)()),
+            session: effective.session.cloned(),
+            project_root: effective.project().into(),
+            operation_id: format!("mcp:{}", (effective.server.context.next_invocation_id)()),
             turn_seq: None,
         },
     )?;
-    let options = scope.server.options;
+    let options = effective.server.options;
     let records = if legacy && !options.compat_extended_fields {
         Vec::new()
     } else {
-        list_skills(deps.store, scope.project())?
+        list_skills(deps.store, effective.project())?
     };
-    Ok(search_json(result, &records, legacy, scope))
+    let mut value = search_json(result, &records, legacy, &effective);
+    if resolved.token_stale {
+        value["session_token_stale"] = json!(true);
+    }
+    Ok(value)
 }
 
 fn search_json(

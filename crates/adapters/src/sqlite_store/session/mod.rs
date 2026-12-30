@@ -1,5 +1,6 @@
 mod delivery;
 pub(super) mod state;
+mod token;
 mod topic;
 mod turn;
 
@@ -19,6 +20,7 @@ pub(super) use delivery::{
     expire_overdue_loads, has_overdue_load, native_read, stage_load, terminal,
 };
 pub(super) use state::{registry, save_bindings, save_native_origins};
+pub(super) use token::{ensure as ensure_delivery_token, resolve as resolve_delivery_token};
 pub(super) use topic::{load_debounce, mark_debounce, save_debounce, touch};
 pub(super) use turn::{claim_owner, fence_legacy_owners_v4, finish, reserve, score, skip};
 

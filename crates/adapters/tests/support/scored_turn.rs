@@ -27,6 +27,7 @@ pub fn request(
         endpoint_key: "observability-test".into(),
         candidates: vec![candidate(row, eligible)],
         policy: PolicyParams::default(),
+        extra_footer_bytes: 0,
         explicit_reask: false,
         focus: None,
         used_strong_mask: 0,

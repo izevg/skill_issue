@@ -5,8 +5,8 @@ mod schema;
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use skill_issue_application::ApplicationError;
-use skill_issue_domain::session::SessionRef;
+use skill_issue_application::{ApplicationError, pull::ConfirmLoadRequest};
+use skill_issue_domain::session::{SessionRef, is_valid_session_token};
 
 use super::{McpOptions, Server};
 use crate::protocol::HookBinding;
@@ -67,6 +67,26 @@ fn empty_object() -> Value {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
+pub(super) struct ToolCallOutput {
+    pub value: Value,
+    pub pending_confirm: Option<ConfirmLoadRequest>,
+}
+
+impl ToolCallOutput {
+    pub(super) fn plain(value: Value) -> Self {
+        Self {
+            value,
+            pending_confirm: None,
+        }
+    }
+}
+
+pub(super) struct ResolvedScope {
+    pub session: Option<SessionRef>,
+    pub token_bound: bool,
+    pub token_stale: bool,
+}
+
 struct Scope<'a> {
     server: &'a Server<'a>,
     session: Option<&'a SessionRef>,
@@ -85,13 +105,54 @@ impl Scope<'_> {
         // The launch project validates initialize claims only. Unbound lookups see global roots.
         self.session.map_or("", |s| s.scope.project_root.as_str())
     }
+
+    fn resolve_with_token(&self, token: Option<&str>) -> Result<ResolvedScope, ApplicationError> {
+        let Some(tok) = token else {
+            return Ok(ResolvedScope {
+                session: self.session.cloned(),
+                token_bound: false,
+                token_stale: false,
+            });
+        };
+        if !is_valid_session_token(tok) {
+            return Err(invalid());
+        }
+        let deps = &self.server.deps.load;
+        let resolved = deps
+            .store
+            .resolve_session_delivery_token(tok, deps.clock.now_ms())?;
+        if let Some(bound) = self.session {
+            if resolved.as_ref() != Some(bound) {
+                return Err(ApplicationError::SessionBindingConflict(
+                    "session_token does not match bound session".into(),
+                ));
+            }
+            return Ok(ResolvedScope {
+                session: Some(bound.clone()),
+                token_bound: false,
+                token_stale: false,
+            });
+        }
+        Ok(match resolved {
+            Some(session) => ResolvedScope {
+                session: Some(session),
+                token_bound: true,
+                token_stale: false,
+            },
+            None => ResolvedScope {
+                session: None,
+                token_bound: false,
+                token_stale: true,
+            },
+        })
+    }
 }
 
 pub(super) fn call(
     server: &Server<'_>,
     binding: Option<&HookBinding>,
     params: Value,
-) -> Result<Value, ApplicationError> {
+) -> Result<ToolCallOutput, ApplicationError> {
     let call: Call = args(params)?;
     let tool = Tool::enabled(server.options)
         .find(|tool| tool.name() == call.name)
@@ -103,16 +164,28 @@ pub(super) fn call(
     dispatch(&scope, tool, call.arguments)
 }
 
-fn dispatch(scope: &Scope<'_>, tool: Tool, value: Value) -> Result<Value, ApplicationError> {
+fn dispatch(
+    scope: &Scope<'_>,
+    tool: Tool,
+    value: Value,
+) -> Result<ToolCallOutput, ApplicationError> {
     match tool {
-        Tool::Search | Tool::LegacySearch => {
-            args(value).and_then(|args| catalog::search(scope, tool, args))
-        }
+        Tool::Search | Tool::LegacySearch => args(value)
+            .and_then(|args| catalog::search(scope, tool, args))
+            .map(ToolCallOutput::plain),
         Tool::Load => args(value).and_then(|args| load::load(scope, args)),
-        Tool::Resource => args(value).and_then(|args| load::resource(scope, args)),
-        Tool::Status => args::<Empty>(value).and_then(|_| catalog::status(scope)),
-        Tool::List => args::<Empty>(value).and_then(|_| catalog::list(scope)),
-        Tool::Reference => args(value).and_then(|args| load::reference(scope, args)),
+        Tool::Resource => args(value)
+            .and_then(|args| load::resource(scope, args))
+            .map(ToolCallOutput::plain),
+        Tool::Status => args::<Empty>(value)
+            .and_then(|_| catalog::status(scope))
+            .map(ToolCallOutput::plain),
+        Tool::List => args::<Empty>(value)
+            .and_then(|_| catalog::list(scope))
+            .map(ToolCallOutput::plain),
+        Tool::Reference => args(value)
+            .and_then(|args| load::reference(scope, args))
+            .map(ToolCallOutput::plain),
     }
 }
 

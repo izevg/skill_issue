@@ -334,4 +334,21 @@ impl StateStorePort for SqliteStore {
     fn health_check(&self) -> StoreResult<StoreHealth> {
         self.read(catalog::health)
     }
+
+    fn ensure_session_delivery_token(
+        &self,
+        target: &SessionRef,
+        now_ms: u64,
+    ) -> StoreResult<Option<String>> {
+        let created_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        self.write(|db| session::ensure_delivery_token(db, target, created_ms))
+    }
+
+    fn resolve_session_delivery_token(
+        &self,
+        token: &str,
+        _now_ms: u64,
+    ) -> StoreResult<Option<SessionRef>> {
+        self.read(|db| session::resolve_delivery_token(db, token))
+    }
 }

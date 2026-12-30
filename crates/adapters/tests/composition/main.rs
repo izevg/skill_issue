@@ -188,6 +188,7 @@ pub fn prompt_req(session: &SessionRef, id: &str, text: &str, ts: i64) -> Prompt
         dialogue_turns: Vec::new(),
         explicit_reask: false,
         reset_covered: false,
+        extra_footer_bytes: 0,
     }
 }
 
@@ -389,6 +390,14 @@ impl CompositionEnv {
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).map_err(Into::into))
             .collect()
+    }
+
+    pub fn with_token(&self, session: &SessionRef, frame: &str) -> TestResult<String> {
+        let token = self
+            .store
+            .ensure_session_delivery_token(session, self.clock.now_ms())?
+            .ok_or("Missing minted session delivery token")?;
+        Ok(skill_issue_domain::activation::render_frame_with_session_token(frame, &token))
     }
 
     pub fn mcp_call(&self, tool: &str, args: Value, bound: bool) -> TestResult<Value> {

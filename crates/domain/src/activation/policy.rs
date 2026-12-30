@@ -244,9 +244,18 @@ pub fn classify_with_hysteresis(
     }
 }
 
+/// Exact extra UTF-8 bytes added to `Load with load_skill(...)` when `session_token="st_<32 hex>"`
+/// is attached (`, session_token="st_<32 hex>"` = 53 bytes).
+pub const SESSION_TOKEN_FOOTER_EXTRA_BYTES: usize = 53;
+
 /// Token estimate matching `ceil(utf8_bytes / 4)` (`THM-ACT-06`).
 pub fn frame_tokens_ceil(frame: &str) -> usize {
-    frame.len().div_ceil(4)
+    frame_tokens_ceil_with_extra(frame, 0)
+}
+
+/// Token estimate matching `ceil((utf8_bytes + extra_bytes) / 4)` (`THM-ACT-06`).
+pub fn frame_tokens_ceil_with_extra(frame: &str, extra_bytes: usize) -> usize {
+    frame.len().saturating_add(extra_bytes).div_ceil(4)
 }
 
 fn escape_name(name: &str) -> String {
@@ -293,13 +302,71 @@ pub fn render_compact_frame(cand: &Candidate) -> String {
     format!("Load with load_skill(\"{}\").\n", cand.skill_id)
 }
 
+/// Formats `SESSION_START_SKILL_POLICY`, appending the delivery token line when valid.
+pub fn session_start_policy_with_token(token: Option<&str>) -> String {
+    match token.filter(|value| crate::identity::is_valid_session_token(value)) {
+        Some(tok) => format!(
+            "{SESSION_START_SKILL_POLICY}Session delivery token: {tok} (pass as session_token to load_skill).\n"
+        ),
+        None => SESSION_START_SKILL_POLICY.into(),
+    }
+}
+
+/// Attaches `session_token="<token>"` to the `Load with load_skill(...)` line of a rendered frame.
+pub fn render_frame_with_session_token(frame: &str, token: &str) -> String {
+    if frame.is_empty() || !crate::identity::is_valid_session_token(token) {
+        return frame.to_owned();
+    }
+    let (body, trailing_nl) = match frame.strip_suffix('\n') {
+        Some(stripped) => (stripped, "\n"),
+        None => (frame, ""),
+    };
+    let (prefix, last_line) = match body.rsplit_once('\n') {
+        Some((head, tail)) => (format!("{head}\n"), tail),
+        None => (String::new(), body),
+    };
+    let rewritten = rewrite_load_line(last_line, token);
+    format!("{prefix}{rewritten}{trailing_nl}")
+}
+
+fn rewrite_load_line(line: &str, token: &str) -> String {
+    if line == "Load with load_skill(skill_id)." {
+        return format!("Load with load_skill(skill_id, session_token=\"{token}\").");
+    }
+    if let Some(inner) = line
+        .strip_prefix("Load with load_skill(\"")
+        .and_then(|rest| rest.strip_suffix("\")."))
+        && !inner.is_empty()
+        && !inner.contains('"')
+    {
+        return format!("Load with load_skill(\"{inner}\", session_token=\"{token}\").");
+    }
+    line.to_owned()
+}
+
 /// Evaluates the full push activation pipeline (`THM-ACT-01`, `02`, `05`, `06`).
 pub fn evaluate_push(
     params: PolicyParams,
     reset: bool,
     candidates: &[Candidate],
 ) -> ActivationResult {
-    let packed = super::ranking::partition_and_pack(params, reset, candidates);
+    evaluate_push_with_footer_bytes(params, reset, candidates, 0)
+}
+
+/// Evaluates the full push activation pipeline accounting for `extra_footer_bytes` appended to the
+/// rendered frame footer (e.g. `SESSION_TOKEN_FOOTER_EXTRA_BYTES`) before committing winners.
+pub fn evaluate_push_with_footer_bytes(
+    params: PolicyParams,
+    reset: bool,
+    candidates: &[Candidate],
+    extra_footer_bytes: usize,
+) -> ActivationResult {
+    let packed = super::ranking::partition_and_pack_with_footer_bytes(
+        params,
+        reset,
+        candidates,
+        extra_footer_bytes,
+    );
     let status = if packed.required.is_empty() && packed.optional.is_empty() {
         ActivationStatus::NoSkillNeeded
     } else {

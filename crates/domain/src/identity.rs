@@ -215,6 +215,16 @@ pub fn encode_length_framed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// Validates an opaque generation-bound session delivery token (`st_<32 lowercase ASCII hex>`).
+pub fn is_valid_session_token(token: &str) -> bool {
+    token.strip_prefix("st_").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
 /// Validates a lowercase ASCII identifier slug (`[a-z0-9][a-z0-9._-]{0,max_len-1}`).
 pub(crate) fn is_valid_slug(text: &str, max_len: usize) -> bool {
     let bytes = text.as_bytes();

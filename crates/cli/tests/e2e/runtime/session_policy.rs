@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
-use skill_issue_harness::SESSION_START_SKILL_POLICY;
+use skill_issue_domain::activation::{SESSION_START_SKILL_POLICY, session_start_policy_with_token};
+use skill_issue_domain::identity::is_valid_session_token;
 
 use crate::support::{Sandbox, TestResult, run_input};
 
@@ -23,6 +24,42 @@ fn invoke_hook(sandbox: &Sandbox, harness: &str, payload: &Value) -> TestResult<
     Ok((serde_json::from_str(&stdout)?, stderr))
 }
 
+fn extract_token(policy_text: &str) -> TestResult<String> {
+    let suffix = policy_text
+        .strip_prefix(SESSION_START_SKILL_POLICY)
+        .ok_or("policy missing canonical prefix")?;
+    let token = suffix
+        .strip_prefix("Session delivery token: ")
+        .and_then(|rest| rest.strip_suffix(" (pass as session_token to load_skill).\n"))
+        .ok_or("policy missing session delivery token line")?;
+    assert!(is_valid_session_token(token));
+    Ok(token.to_owned())
+}
+
+fn policy_pointer(harness: &str) -> &'static str {
+    match harness {
+        "cursor" => "/additional_context",
+        "antigravity" => "/injectSteps/0/systemMessage/systemMessage",
+        "opencode" | "hermes" | "pi" | "openclaw" => "/model_text",
+        _ => "/hookSpecificOutput/additionalContext",
+    }
+}
+
+fn expected_policy_frame(harness: &str, model_text: &str) -> Value {
+    match harness {
+        "cursor" => json!({"additional_context": model_text}),
+        "antigravity" => {
+            json!({"injectSteps":[{"systemMessage":{"systemMessage":model_text}}],"terminationBehavior":""})
+        }
+        "opencode" | "hermes" | "pi" | "openclaw" => {
+            json!({"v":1,"block":false,"model_text":model_text})
+        }
+        _ => {
+            json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":model_text}})
+        }
+    }
+}
+
 #[test]
 fn cli_session_start_emits_policy_json_for_all_command_and_plugin_harnesses() -> TestResult {
     // Arrange
@@ -32,72 +69,61 @@ fn cli_session_start_emits_policy_json_for_all_command_and_plugin_harnesses() ->
         (
             "codex",
             json!({"hook_event_name":"SessionStart","session_id":"s-codex","cwd":cwd,"source":"startup"}),
-            json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":SESSION_START_SKILL_POLICY}}),
         ),
         (
             "claude",
             json!({"hook_event_name":"SessionStart","session_id":"s-claude","cwd":cwd,"source":"startup"}),
-            json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":SESSION_START_SKILL_POLICY}}),
         ),
         (
             "qoder",
             json!({"hook_event_name":"SessionStart","session_id":"s-qoder","cwd":cwd,"source":"startup"}),
-            json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":SESSION_START_SKILL_POLICY}}),
         ),
         (
             "zcode",
             json!({"hook_event_name":"SessionStart","session_id":"s-zcode","cwd":cwd,"source":"startup"}),
-            json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":SESSION_START_SKILL_POLICY}}),
         ),
         (
             "kimi",
             json!({"hook_event_name":"SessionStart","session_id":"s-kimi","cwd":cwd,"source":"startup"}),
-            json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":SESSION_START_SKILL_POLICY}}),
         ),
         (
             "cursor",
             json!({"hook_event_name":"sessionStart","conversation_id":"s-cursor","workspace_roots":[cwd],"source":"startup"}),
-            json!({"additional_context":SESSION_START_SKILL_POLICY}),
         ),
         (
             "antigravity",
             json!({"hookEventName":"SessionStart","conversationId":"s-agy","workspacePaths":[cwd],"source":"startup"}),
-            json!({"injectSteps":[{"systemMessage":{"systemMessage":SESSION_START_SKILL_POLICY}}],"terminationBehavior":""}),
         ),
         (
             "opencode",
             json!({"v":1,"event":"start","session_id":"s-oc","cwd":cwd,"source":"startup"}),
-            json!({"v":1,"block":false,"model_text":SESSION_START_SKILL_POLICY}),
         ),
         (
             "hermes",
             json!({"v":1,"event":"start","session_id":"s-hermes","cwd":cwd,"source":"startup"}),
-            json!({"v":1,"block":false,"model_text":SESSION_START_SKILL_POLICY}),
         ),
         (
             "pi",
             json!({"v":1,"event":"start","session_id":"s-pi","cwd":cwd,"source":"startup"}),
-            json!({"v":1,"block":false,"model_text":SESSION_START_SKILL_POLICY}),
         ),
         (
             "openclaw",
             json!({"v":1,"event":"start","session_id":"s-claw","cwd":cwd,"source":"startup"}),
-            json!({"v":1,"block":false,"model_text":SESSION_START_SKILL_POLICY}),
         ),
     ];
 
-    // Act
-    let actual = cases
-        .iter()
-        .map(|(harness, payload, _)| invoke_hook(&sandbox, harness, payload))
-        .collect::<TestResult<Vec<_>>>()?;
-
-    // Assert
-    let expected: Vec<_> = cases
-        .into_iter()
-        .map(|(_, _, frame)| (frame, String::new()))
-        .collect();
-    assert_eq!(actual, expected);
+    // Act / Assert
+    for (harness, payload) in cases {
+        let (frame, stderr) = invoke_hook(&sandbox, harness, &payload)?;
+        let text = frame
+            .pointer(policy_pointer(harness))
+            .and_then(Value::as_str)
+            .ok_or("missing policy text")?;
+        let token = extract_token(text)?;
+        let expected =
+            expected_policy_frame(harness, &session_start_policy_with_token(Some(&token)));
+        assert_eq!((frame, stderr), (expected, String::new()));
+    }
     Ok(())
 }
 
@@ -134,13 +160,20 @@ fn cli_session_resume_clear_and_compact_emit_policy_even_on_fresh_store() -> Tes
         .collect::<TestResult<Vec<_>>>()?;
 
     // Assert
-    let expected_frame = json!({
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": SESSION_START_SKILL_POLICY
-        }
-    });
     assert_eq!(precompact, (String::new(), String::new()));
-    assert_eq!(actual, vec![(expected_frame, String::new()); 4]);
+    for (frame, stderr) in actual {
+        let text = frame
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(Value::as_str)
+            .ok_or("missing additionalContext")?;
+        let token = extract_token(text)?;
+        assert_eq!(
+            (frame, stderr),
+            (
+                expected_policy_frame("codex", &session_start_policy_with_token(Some(&token))),
+                String::new()
+            )
+        );
+    }
     Ok(())
 }

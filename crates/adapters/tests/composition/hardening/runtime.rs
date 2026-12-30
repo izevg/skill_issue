@@ -17,7 +17,7 @@ use crate::{
     prompt_req, run_noul_with_barrier_reply, start_overflow_429_server,
 };
 
-use super::{hook_frame, required};
+use super::{hook_frame, required_for};
 use skill_issue_application::push::PushRecommendation;
 
 fn recommended(ids: &[&str], frame: &str) -> PushOutcome {
@@ -86,8 +86,8 @@ fn r02_single_and_multi_token_prompts_never_persist_in_db_wal_or_cache() -> Test
     let stored = [markers(&fs::read(db)?), markers(&fs::read(&cache)?)];
     // Assert
     assert_eq!(posts, 2);
-    assert_eq!(first, required("sql-opt"));
-    assert_eq!(second, required("sql-opt"));
+    assert_eq!(first, required_for(&env, "sql-opt")?);
+    assert_eq!(second, required_for(&env, "sql-opt")?);
     assert!(u64::try_from(wal.len())? >= 32 + 24 + page_size);
     assert_eq!(live, [Vec::<&str>::new(), vec![], vec![]]);
     assert_eq!(stored, [Vec::<&str>::new(), vec![]]);
@@ -123,7 +123,7 @@ fn r06_mismatched_payload_prompt_id_is_rejected_without_second_reservation() -> 
     let reservation_count: u64 =
         db.query_row("SELECT COUNT(*) FROM turn_reservations", [], |r| r.get(0))?;
     // Assert
-    assert_eq!(first_ctx, required("sql-opt"));
+    assert_eq!(first_ctx, required_for(&env, "sql-opt")?);
     assert_eq!(spoofed.exit_code, 0);
     assert_eq!(spoofed.stdout, "");
     assert_eq!(spoofed.stderr, "skill-issue: inconsistent_event_identity\n");
@@ -166,7 +166,7 @@ fn r08_http_502_on_explicit_new_goal_expires_prior_recommendation_and_score() ->
         .load_session_snapshot(&env.session, t0 + 2_001)?
         .ok_or("Missing snapshot")?;
     // Assert
-    assert_eq!(first_ctx, required("alpha"));
+    assert_eq!(first_ctx, required_for(&env, "alpha")?);
     assert_eq!(degraded, bad_gateway());
     assert_eq!(posts, 2);
     assert!(snap.reset_pending);
@@ -204,7 +204,7 @@ fn r09_expired_substantive_reset_owner_prevents_stable_ack_on_next_prompt() -> T
     let posts = server.finish()?;
     // Assert
     assert_eq!(claimed, PromptOwnerOutcome::Claimed);
-    assert_eq!(initial_ctx, required("sql-opt"));
+    assert_eq!(initial_ctx, required_for(&env, "sql-opt")?);
     assert_eq!(posts, 2);
     assert_eq!(ok_outcome, recommended(&["sql-opt"], SQL_FRAME));
     Ok(())

@@ -5,11 +5,11 @@ use serde_json::{Value, json};
 use skill_issue_application::{
     ApplicationError,
     ports::{IndexedSkillRecord, ScopedSkillRoot},
-    pull::{LoadSkillRequest, resolve_skill_record, stage_skill_load},
+    pull::{ConfirmLoadRequest, LoadSkillRequest, resolve_skill_record, stage_skill_load},
 };
-use skill_issue_domain::session::DeliveryChannel;
+use skill_issue_domain::session::{DeliveryChannel, is_valid_session_token};
 
-use super::{Scope, catalog::root_kind, invalid, nonblank};
+use super::{Scope, ToolCallOutput, catalog::root_kind, invalid, nonblank};
 
 pub(super) use resource::{reference, resource};
 
@@ -21,6 +21,7 @@ pub(super) const RESOURCE_CAP: usize = 131_072;
 pub(super) struct LoadArgs {
     skill_id: Option<String>,
     skill_key: Option<String>,
+    session_token: Option<String>,
     #[serde(flatten)]
     window: Window,
 }
@@ -91,6 +92,13 @@ fn target(scope: &Scope<'_>, id: &str) -> Result<Target, ApplicationError> {
 impl LoadArgs {
     fn validate(&self, aliases: bool) -> Result<&str, ApplicationError> {
         self.window.validate(LOAD_CAP)?;
+        if self
+            .session_token
+            .as_deref()
+            .is_some_and(|tok| !is_valid_session_token(tok))
+        {
+            return Err(invalid());
+        }
         let id = input_key(self, aliases)?;
         nonblank(id)?;
         Ok(id.trim())
@@ -112,23 +120,65 @@ pub(crate) fn observed_selector(value: Value) -> Result<ObservedSelector, Applic
     })
 }
 
-pub(super) fn load(scope: &Scope<'_>, input: LoadArgs) -> Result<Value, ApplicationError> {
-    let target = target(
-        scope,
-        input.validate(scope.server.options.compat_tool_aliases)?,
-    )?;
-    let request = stage_request(scope, &target, &input.window);
+pub(super) fn load(scope: &Scope<'_>, input: LoadArgs) -> Result<ToolCallOutput, ApplicationError> {
+    let skill_id = input.validate(scope.server.options.compat_tool_aliases)?;
+    let resolved = scope.resolve_with_token(input.session_token.as_deref())?;
+    let effective = Scope {
+        server: scope.server,
+        session: resolved.session.as_ref(),
+    };
+    let target = target(&effective, skill_id)?;
+    let request = stage_request(&effective, &target, &input.window);
     if request.session.is_none() {
-        verify_read_only_scope(scope)?;
+        verify_read_only_scope(&effective)?;
     }
-    let output = stage_skill_load(&scope.server.deps.load, &request)?;
-    render_load(
-        scope,
+    let output = stage_skill_load(&effective.server.deps.load, &request)?;
+    let (mut value, whole_returned) = render_load(
+        &effective,
         &target,
         &output,
         &input.window,
         request.invocation_id,
-    )
+    )?;
+    if resolved.token_stale {
+        value["session_token_stale"] = json!(true);
+    }
+    let pending_confirm = build_pending_confirm(
+        &effective,
+        &target,
+        &output,
+        request.invocation_id,
+        resolved.token_bound && whole_returned,
+    );
+    Ok(ToolCallOutput {
+        value,
+        pending_confirm,
+    })
+}
+
+fn build_pending_confirm(
+    scope: &Scope<'_>,
+    target: &Target,
+    output: &skill_issue_application::pull::LoadSkillOutput,
+    invocation_id: u64,
+    eligible: bool,
+) -> Option<ConfirmLoadRequest> {
+    if !eligible || !output.load_staged {
+        return None;
+    }
+    let session = scope.session?.clone();
+    let now_ms = i64::try_from(scope.server.deps.load.clock.now_ms()).unwrap_or(i64::MAX);
+    Some(ConfirmLoadRequest {
+        session,
+        skill_key: target.record.key.clone(),
+        invocation_id,
+        channel: DeliveryChannel::Mcp,
+        model_visible_bytes: target.record.bytes,
+        model_visible_sha256: target.record.digest.clone(),
+        receipt_ts_ms: now_ms,
+        whole_untransformed: true,
+        event_ts_ms: now_ms,
+    })
 }
 
 fn verify_read_only_scope(scope: &Scope<'_>) -> Result<(), ApplicationError> {
@@ -189,13 +239,14 @@ fn render_load(
     output: &skill_issue_application::pull::LoadSkillOutput,
     window: &Window,
     invocation_id: u64,
-) -> Result<Value, ApplicationError> {
+) -> Result<(Value, bool), ApplicationError> {
     let offset = window.offset();
     let (content, next_offset, truncated) = slice(
         &output.content,
         offset,
         window.max_bytes.unwrap_or(LOAD_CAP),
     )?;
+    let whole_returned = offset == 0 && !truncated && content.len() as u64 == output.total_bytes;
     let mut value = load_json(scope, target, output);
     value["content"] = json!(content);
     value["offset_bytes"] = json!(offset);
@@ -211,7 +262,7 @@ fn render_load(
             value["invocation_id"] = json!(invocation_id);
         }
     }
-    Ok(value)
+    Ok((value, whole_returned))
 }
 
 fn load_json(

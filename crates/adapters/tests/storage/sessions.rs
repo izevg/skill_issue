@@ -127,6 +127,7 @@ fn scoring_consumes_the_original_focus_and_preserves_newer_touches() -> TestResu
         endpoint_key: "judge".into(),
         candidates: vec![scored_candidate(&row)],
         policy: PolicyParams::default(),
+        extra_footer_bytes: 0,
         explicit_reask: false,
         focus: snapshot.focus,
         used_strong_mask: 1,

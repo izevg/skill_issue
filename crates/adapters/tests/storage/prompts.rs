@@ -123,6 +123,7 @@ fn anchor(
         endpoint_key: endpoint.into(),
         candidates: vec![candidate],
         policy: PolicyParams::default(),
+        extra_footer_bytes: 0,
         explicit_reask: false,
         focus: None,
         used_strong_mask: 0,

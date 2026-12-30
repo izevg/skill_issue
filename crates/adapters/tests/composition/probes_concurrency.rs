@@ -131,7 +131,10 @@ fn m04_busy_live_owner_does_not_block_warm_cache_hit() -> TestResult {
     // Assert
     assert_eq!(
         warm_ctx,
-        "Relevant skills:\n- Required: sql-opt \u{2014} sql-opt\nLoad with load_skill(skill_id).\n"
+        env.with_token(
+            &env.session,
+            "Relevant skills:\n- Required: sql-opt \u{2014} sql-opt\nLoad with load_skill(skill_id).\n"
+        )?
     );
     assert_eq!(posts, 2);
     assert!(matches!(
@@ -290,7 +293,10 @@ fn m12_incomplete_shortlist_coverage_skips_anchor_focus_and_cache() -> TestResul
     assert_eq!(posts, 1);
     assert_eq!(
         ctx,
-        "Relevant skills:\n- Required: alpha \u{2014} alpha\nLoad with load_skill(skill_id).\n"
+        env.with_token(
+            &env.session,
+            "Relevant skills:\n- Required: alpha \u{2014} alpha\nLoad with load_skill(skill_id).\n"
+        )?
     );
     assert!(snap.anchor.is_none());
     assert_eq!(snap.focus.map(|f| f.strong()), Some(1 << 2));

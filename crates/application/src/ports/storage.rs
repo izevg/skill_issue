@@ -269,6 +269,8 @@ pub struct ScoredTurnCommit {
     pub candidates: Vec<ScoredCandidateInput>,
     /// Activation policy parameters used for authoritative in-transaction packing.
     pub policy: PolicyParams,
+    /// Extra UTF-8 bytes reserved in the recommendation footer (e.g. `session_token`) during packing.
+    pub extra_footer_bytes: usize,
     /// True when the user explicitly requested re-recommendation this turn.
     pub explicit_reask: bool,
     /// Snapshot of workspace focus used for scoring.
@@ -548,6 +550,22 @@ pub trait StateStorePort {
     ) -> StoreResult<CatalogPublishOutcome>;
     /// Checks SQLite WAL mode, FTS5 availability, and aggregate counts.
     fn health_check(&self) -> StoreResult<StoreHealth>;
+    /// Returns or mints a generation-bound opaque delivery token for an active session.
+    fn ensure_session_delivery_token(
+        &self,
+        _session: &SessionRef,
+        _now_ms: u64,
+    ) -> StoreResult<Option<String>> {
+        Ok(None)
+    }
+    /// Resolves a valid delivery token to its active session iff its generation still matches.
+    fn resolve_session_delivery_token(
+        &self,
+        _token: &str,
+        _now_ms: u64,
+    ) -> StoreResult<Option<SessionRef>> {
+        Ok(None)
+    }
 }
 
 /// Disposable `scores.sqlite3` cache port storing validated numeric observations only.

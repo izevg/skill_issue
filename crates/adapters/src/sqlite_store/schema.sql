@@ -366,3 +366,15 @@ CREATE TABLE local_replay_attestations (
     test_set_digest TEXT NOT NULL,
     attested_at_ms  INTEGER NOT NULL CHECK (attested_at_ms >= 0)
 );
+
+CREATE TABLE session_delivery_tokens (
+    token               TEXT PRIMARY KEY,
+    session_pk          TEXT NOT NULL,
+    context_generation  INTEGER NOT NULL CHECK (context_generation >= 1),
+    created_at_ms       INTEGER NOT NULL,
+    UNIQUE (session_pk, context_generation),
+    FOREIGN KEY (session_pk) REFERENCES sessions(session_pk) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_session_delivery_tokens_session
+    ON session_delivery_tokens(session_pk, context_generation);

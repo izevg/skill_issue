@@ -284,7 +284,7 @@ fn assert_migrated_catalog(store: &SqliteStore, session: &SessionRef) -> TestRes
     let key = SkillKey::new("global", "sql-mig", "sha256:fp-v6");
 
     // Assert
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     assert_eq!(snap.catalog_revision, 9);
     assert_eq!(snap.bindings.len(), 1);
     assert_eq!(snap.bindings[0].key, key);

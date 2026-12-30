@@ -14,7 +14,7 @@ use super::super::suppression::{
     mark_recommended, record_non_emitted_reasons, should_suppress_reentry,
 };
 use super::registry::SessionRegistry;
-use crate::activation::{Candidate, MAX_BPS, Tier, evaluate_push};
+use crate::activation::{Candidate, MAX_BPS, Tier, evaluate_push_with_footer_bytes};
 use crate::governor::touch_set::{
     FocusConsumption, FocusDiscard, TouchSet, consume_used_focus, discard_prior_task_focus,
     observe_touch, reset_covered_focus, snapshot_touch,
@@ -128,7 +128,12 @@ fn commit_decision_bindings(
     turn: ScoredTurn<'_>,
 ) -> (CommittedTurnDecision, u64) {
     let (live_candidates, suppressed) = build_live_candidates(session, turn_seq, turn);
-    let act = evaluate_push(turn.policy, turn.topic_reset, &live_candidates);
+    let act = evaluate_push_with_footer_bytes(
+        turn.policy,
+        turn.topic_reset,
+        &live_candidates,
+        turn.extra_footer_bytes,
+    );
     let key_by_slot: BTreeMap<_, _> = turn
         .candidates
         .iter()

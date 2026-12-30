@@ -14,7 +14,7 @@ use skill_issue_domain::{
 use skill_issue_harness::Response;
 use std::sync::Arc;
 
-use super::{hook_frame, required};
+use super::{hook_frame, required_for};
 use crate::{
     CompositionEnv, HttpReply, LoopbackServer, TestResult, full_terminal, prompt_req, stage_commit,
 };
@@ -130,7 +130,7 @@ fn r25_first_hook_one_ms_overdue_recommends_before_any_read_and_rejects_late_suc
     // Assert
     assert_eq!(staged, LoadStageOutcome::Staged);
     assert_eq!(decision, ("recommended".into(), "scored".into()));
-    assert_eq!(frame, required("sql-opt"));
+    assert_eq!(frame, required_for(&env, "sql-opt")?);
     assert_eq!(late, TransitionOutcome::NoOp);
     assert_eq!(after, decision);
     assert_eq!(posts, 1);
@@ -155,7 +155,7 @@ fn r08_current_abandoned_reset_expires_recommendations_after_eight_days() -> Tes
     let binding = &snap.bindings[0];
     let posts = server.finish()?;
     // Assert
-    assert_eq!(first, required("sql-opt"));
+    assert_eq!(first, required_for(&env, "sql-opt")?);
     assert_eq!(claimed, PromptOwnerOutcome::Claimed);
     assert_eq!(snap.last_applied_turn_seq, 2);
     assert!(snap.reset_pending);
@@ -190,7 +190,7 @@ fn expired_substantive_owner_without_reset_preserves_the_recommendation() -> Tes
     let binding = after.bindings.first().ok_or("Missing recommendation")?;
     let posts = server.finish()?;
     // Assert
-    assert_eq!(first, required("sql-opt"));
+    assert_eq!(first, required_for(&env, "sql-opt")?);
     assert_eq!(claimed, PromptOwnerOutcome::Claimed);
     assert_eq!(after.last_applied_turn_seq, 2);
     assert_eq!(after.anchor.map(|a| a.unresolved_substantive), Some(true));
@@ -251,7 +251,7 @@ fn r26_superseded_owner_cannot_invalidate_a_newer_cached_turn_on_reopen() -> Tes
     );
     let posts = server.finish()?;
     // Assert
-    assert_eq!(first, required("sql-opt"));
+    assert_eq!(first, required_for(&env, "sql-opt")?);
     assert_eq!(claimed, PromptOwnerOutcome::Claimed);
     assert_eq!(
         newer,

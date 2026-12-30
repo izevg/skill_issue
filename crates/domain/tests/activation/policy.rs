@@ -1,8 +1,11 @@
 use skill_issue_domain::activation::{
-    ActivationStatus, Candidate, PackReason, PolicyParams, ScoreProvenance, Tier,
-    classify_with_hysteresis, ema_update_bps, evaluate_push, frame_tokens_ceil, partition_and_pack,
-    render_full_frame, resolve_shadowing_winners, sort_candidates,
+    ActivationStatus, Candidate, PackReason, PolicyParams, SESSION_START_SKILL_POLICY,
+    SESSION_TOKEN_FOOTER_EXTRA_BYTES, ScoreProvenance, Tier, classify_with_hysteresis,
+    ema_update_bps, evaluate_push, frame_tokens_ceil, partition_and_pack,
+    partition_and_pack_with_footer_bytes, render_compact_frame, render_frame_with_session_token,
+    render_full_frame, resolve_shadowing_winners, session_start_policy_with_token, sort_candidates,
 };
+use skill_issue_domain::identity::is_valid_session_token;
 
 fn cand(scope: &str, id: &str, score: u16, priority: u16) -> Candidate {
     Candidate {
@@ -191,4 +194,133 @@ fn optional_only_69_byte_frame_fits_at_18_tokens() {
     // Assert
     assert_eq!(packed.reason, PackReason::PackedFull);
     assert_eq!(packed.frame.len(), 69);
+}
+
+#[test]
+fn session_token_validation_accepts_only_32_lowercase_hex_with_prefix() {
+    // Arrange
+    let valid = "st_0123456789abcdef0123456789abcdef";
+    let invalid = [
+        "",
+        "st_",
+        "tk_0123456789abcdef0123456789abcdef",
+        "st_0123456789ABCDEF0123456789abcdef",
+        "st_0123456789abcdef0123456789abcde",
+        "st_0123456789abcdef0123456789abcdef0",
+        "st_0123456789abcdef0123456789abcdeg",
+        "st_0123456789abcdef0123456789abcde ",
+    ];
+
+    // Act / Assert
+    assert!(is_valid_session_token(valid));
+    for candidate in invalid {
+        assert!(!is_valid_session_token(candidate));
+    }
+}
+
+#[test]
+fn render_frame_with_session_token_rewrites_full_and_compact_frames() {
+    // Arrange
+    let token = "st_a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let item = cand("global", "sql-opt", 8_000, 10);
+    let full = render_full_frame(std::slice::from_ref(&item), &[]);
+    let compact = render_compact_frame(&item);
+
+    // Act
+    let full_with_token = render_frame_with_session_token(&full, token);
+    let compact_with_token = render_frame_with_session_token(&compact, token);
+    let untouched_empty = render_frame_with_session_token("", token);
+    let untouched_bad_token = render_frame_with_session_token(&full, "bad_token");
+
+    // Assert
+    assert_eq!(
+        full_with_token,
+        format!(
+            "Relevant skills:\n- Required: sql-opt \u{2014} sql-opt\n\
+             Load with load_skill(skill_id, session_token=\"{token}\").\n"
+        )
+    );
+    assert_eq!(
+        compact_with_token,
+        format!("Load with load_skill(\"sql-opt\", session_token=\"{token}\").\n")
+    );
+    assert_eq!(untouched_empty, "");
+    assert_eq!(untouched_bad_token, full);
+}
+
+#[test]
+fn session_start_policy_with_token_appends_line_only_for_valid_token() {
+    // Arrange
+    let token = "st_00112233445566778899aabbccddeeff";
+
+    // Act
+    let with_valid = session_start_policy_with_token(Some(token));
+    let with_invalid = session_start_policy_with_token(Some("invalid"));
+    let with_none = session_start_policy_with_token(None);
+
+    // Assert
+    assert_eq!(
+        with_valid,
+        format!(
+            "{SESSION_START_SKILL_POLICY}\
+             Session delivery token: {token} (pass as session_token to load_skill).\n"
+        )
+    );
+    assert_eq!(with_invalid, SESSION_START_SKILL_POLICY);
+    assert_eq!(with_none, SESSION_START_SKILL_POLICY);
+}
+
+#[test]
+fn pack_with_session_token_footer_enforces_220_token_bound_on_full_and_compact() {
+    // Arrange: 6 long skills fit without token (853B = 214 tok) but overflow with 53B token (906B = 227 tok).
+    let token = "st_0123456789abcdef0123456789abcdef";
+    let pad = "a".repeat(52);
+    let candidates: Vec<Candidate> = (0..6)
+        .map(|i| {
+            let score = if i < 3 { 9_500 } else { 5_000 };
+            cand("global", &format!("sql-{pad}-{i}"), score, 10)
+        })
+        .collect();
+    let compact_only = PolicyParams {
+        max_recommendation_tokens: 25,
+        ..PolicyParams::default()
+    };
+    let short_req = [cand("global", "sql-opt", 9_500, 10)];
+
+    // Act
+    let without_extra = partition_and_pack(PolicyParams::default(), false, &candidates);
+    let with_extra = partition_and_pack_with_footer_bytes(
+        PolicyParams::default(),
+        false,
+        &candidates,
+        SESSION_TOKEN_FOOTER_EXTRA_BYTES,
+    );
+    let emitted = render_frame_with_session_token(&with_extra.frame, token);
+    let compact_exceeded = partition_and_pack_with_footer_bytes(
+        compact_only,
+        false,
+        &short_req,
+        SESSION_TOKEN_FOOTER_EXTRA_BYTES,
+    );
+
+    // Assert
+    assert_eq!(
+        emitted.len() - with_extra.frame.len(),
+        SESSION_TOKEN_FOOTER_EXTRA_BYTES
+    );
+    assert_eq!(without_extra.optional.len(), 3);
+    assert_eq!(with_extra.reason, PackReason::PackedFull);
+    assert_eq!(with_extra.required.len(), 3);
+    assert_eq!(with_extra.optional.len(), 2);
+    assert!(
+        !with_extra
+            .optional
+            .iter()
+            .any(|c| c.skill_id.ends_with("-5"))
+    );
+    assert!(frame_tokens_ceil(&emitted) <= 220);
+    // Compact frame is 32B + 53B = 85B (22 tok <= 25 tok) -> fits compact fallback cleanly.
+    assert_eq!(compact_exceeded.reason, PackReason::PackedCompact);
+    let compact_emitted = render_frame_with_session_token(&compact_exceeded.frame, token);
+    assert!(frame_tokens_ceil(&compact_emitted) <= compact_only.max_recommendation_tokens);
 }
