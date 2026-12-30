@@ -1,6 +1,7 @@
 //! Driven Hexagonal port traits and shared transport/storage DTOs.
 
 pub mod governance;
+pub mod lexical;
 pub mod scorer;
 pub mod storage;
 pub mod system;
@@ -10,6 +11,7 @@ pub use governance::{
     LocalReplayAttestation, OverlayBackupRequest, OverlayReplaceRequest, OverlayRollbackResult,
     SkillGovernanceMeta, StoredOverlaySnapshot,
 };
+pub use lexical::LexicalAnalyzerPort;
 
 pub use scorer::{
     ChoiceGroupRequest, DoctorProbeRequest, EndpointPrivacyPolicy, NoulChunkRequest, ProbeMode,
@@ -20,13 +22,13 @@ pub use scorer::{
 pub use storage::{
     BindingSnapshot, BreakerFence, BreakerFinalizeRequest, CacheLookupError, CatalogPublishOutcome,
     CatalogPublishRequest, ClaimProbeRequest, ClaimPromptOwnerRequest, ClaimedProbe,
-    DebitSessionFence, DebounceMark, FenceResult, IndexedSkillRecord, LexicalCandidateHit,
-    LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit, LoadStageOutcome,
-    LoadTerminalCommit, LoadedSkillContent, NativeReadCommit, PermitAdmission, PostDebitRequest,
-    PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest, ResourceEntry,
-    RetrievalSkill, RuntimeTelemetry, ScoredTurnCommit, ScorerCachePort, SemanticAnchor,
-    SemanticControls, SessionEventMeta, SessionSnapshot, SkillIssueRecord, SkippedTurnCommit,
-    StateStorePort, StoreHealth,
+    DebitSessionFence, DebounceMark, DualLexicalQuery, FenceResult, IndexedSkillRecord,
+    LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit,
+    LoadStageOutcome, LoadTerminalCommit, LoadedSkillContent, NativeReadCommit, PermitAdmission,
+    PostDebitRequest, PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest,
+    ResourceEntry, RetrievalSkill, RuntimeTelemetry, ScoredTurnCommit, ScorerCachePort,
+    SemanticAnchor, SemanticControls, SessionEventMeta, SessionSnapshot, SkillIssueRecord,
+    SkippedTurnCommit, StateStorePort, StoreHealth,
 };
 pub use system::{
     ArtifactStat, BackupCreateRequest, ClockPort, ConfigPort, GlobalConfig, GuardedReplaceRequest,

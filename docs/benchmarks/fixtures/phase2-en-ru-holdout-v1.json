@@ -1,0 +1,586 @@
+{
+  "fixture_version": "phase2-en-ru-holdout-v1",
+  "disjoint_from_dev_examples": true,
+  "catalog": [
+    {
+      "skill_id": "sql-migrations",
+      "name": "SQL Schema Migrations",
+      "description": "Design reversible PostgreSQL and SQLite schema migrations, table indexes, and zero-downtime DDL changes.",
+      "keywords": ["sql", "postgres", "sqlite", "migration", "schema"],
+      "body": "Use forward migrations with explicit locks, alter table guards, and foreign key verification in PostgreSQL."
+    },
+    {
+      "skill_id": "release-rollback",
+      "name": "Release Rollback Playbook",
+      "description": "Execute deterministic deployment rollbacks and revert schema or binary releases safely.",
+      "keywords": ["rollback", "revert", "recovery"],
+      "body": "Verify pre-image checksums before running rollback scripts and confirm service health."
+    },
+    {
+      "skill_id": "xlsx-spreadsheets",
+      "name": "Spreadsheet Automation",
+      "description": "Build and audit Excel xlsx workbooks, CSV exports, pivot tables, and worksheet formulas.",
+      "keywords": ["xlsx", "excel", "spreadsheet", "csv", "formulas"],
+      "body": "Validate cell formulas, sheet names, and numeric formatting when generating workbook reports."
+    },
+    {
+      "skill_id": "docx-reports",
+      "name": "Word Document Authoring",
+      "description": "Create structured docx OOXML word documents, headers, and formatted specifications.",
+      "keywords": ["docx", "ooxml", "word"],
+      "body": "Generate clean OOXML paragraphs and styles without manual XML corruption."
+    },
+    {
+      "skill_id": "pdf-extract",
+      "name": "PDF Extraction",
+      "description": "Extract text, forms, and layout blocks from PDF files using deterministic pipelines.",
+      "keywords": ["pdf", "pdf-extract", "forms"],
+      "body": "Run pdf-extract over multi-page PDF documents while preserving page boundaries."
+    },
+    {
+      "skill_id": "cpp-memory-audit",
+      "name": "C++ Memory Safety",
+      "description": "Diagnose C++ allocator leaks, RAII ownership bugs, and sanitizers in native modules.",
+      "keywords": ["C++", "raii", "asan", "native"],
+      "body": "Inspect C++ smart pointers, move semantics, and AddressSanitizer traces for src/main.cpp."
+    },
+    {
+      "skill_id": "csharp-dotnet-ops",
+      "name": "C# Runtime Diagnostics",
+      "description": "Debug C# async tasks, garbage collection pauses, and .NET assemblies.",
+      "keywords": ["C#", "dotnet", "clr"],
+      "body": "Profile C# allocations and threadpool starvation in .NET services."
+    },
+    {
+      "skill_id": "k8s-rollout",
+      "name": "Kubernetes Deployments",
+      "description": "Configure k8s deployments, Helm charts, ingress routing, and pod readiness probes.",
+      "keywords": ["k8s", "kubernetes", "helm", "ingress"],
+      "body": "Apply k8s manifests with kubectl, verify pod rollouts, and check ingress health."
+    },
+    {
+      "skill_id": "docker-containers",
+      "name": "Docker Container Builds",
+      "description": "Author multi-stage Dockerfiles, Docker Compose stacks, and minimal container images.",
+      "keywords": ["docker", "dockerfile", "container", "compose"],
+      "body": "Pin base image digests in Dockerfile layers and isolate container networks."
+    },
+    {
+      "skill_id": "ci-release-pipeline",
+      "name": "CI Release Pipeline",
+      "description": "Maintain GitHub Actions continuous integration workflows, linters, and automated release pipelines.",
+      "keywords": ["ci", "github-actions", "release", "linter"],
+      "body": "Configure CI pipeline caching, shellcheck verification, and tagged binary builds."
+    },
+    {
+      "skill_id": "test-architecture",
+      "name": "Production Test Strategy",
+      "description": "Write unit tests, Testcontainers integration suites, Playwright e2e checks, and Stryker mutation audits.",
+      "keywords": ["testing", "vitest", "testcontainers", "playwright", "e2e"],
+      "body": "Follow strict AAA unit tests, real database integration boundaries, and regression checks."
+    },
+    {
+      "skill_id": "ui-motion-craft",
+      "name": "Interface Motion Craft",
+      "description": "Design smooth UI animations, spring transitions, gesture physics, and reduced-motion fallbacks.",
+      "keywords": ["animation", "transition", "spring", "gesture", "reduced-motion"],
+      "body": "Calibrate easing curves, keyframes, drag and drop microinteractions, and SVG animation."
+    },
+    {
+      "skill_id": "responsive-frontend",
+      "name": "Responsive UI Layout",
+      "description": "Build adaptive mobile layouts, CSS Grid design systems, and clean typography components.",
+      "keywords": ["frontend", "css", "responsive", "layout", "typography"],
+      "body": "Verify breakpoint reflow, mobile tap targets, and modular UI component spacing."
+    },
+    {
+      "skill_id": "wcag-accessibility",
+      "name": "WCAG Accessibility Audit",
+      "description": "Verify color contrast, keyboard navigation, ARIA roles, focus rings, and screen reader flows.",
+      "keywords": ["a11y", "accessibility", "wcag", "aria", "contrast"],
+      "body": "Audit keyboard tab order, visible focus outlines, and WCAG AA contrast ratios."
+    },
+    {
+      "skill_id": "digital-forensics",
+      "name": "Digital Forensics Triage",
+      "description": "Inspect disk images, memory dumps, file metadata, and security incident artifacts read-only.",
+      "keywords": ["forensics", "disk-image", "memory-dump", "metadata"],
+      "body": "Preserve chain of custody hashes when analyzing forensic disk images and logs."
+    },
+    {
+      "skill_id": "pcap-traffic-lab",
+      "name": "Network PCAP Analysis",
+      "description": "Analyze Wireshark pcap captures, tcpdump traces, DNS queries, and TLS handshakes offline.",
+      "keywords": ["pcap", "wireshark", "tcpdump", "network-traffic"],
+      "body": "Inspect packet capture timing, protocol anomalies, and retransmissions in pcapng files."
+    },
+    {
+      "skill_id": "binary-reversing",
+      "name": "Binary Reverse Engineering",
+      "description": "Disassemble ELF binaries, inspect symbols with Ghidra or Radare, and explain control flow.",
+      "keywords": ["reverse-engineering", "disassemble", "elf", "ghidra"],
+      "body": "Perform static binary analysis and decompile functions without executing untrusted binaries."
+    },
+    {
+      "skill_id": "git-workflow-review",
+      "name": "Git Workflow and Code Review",
+      "description": "Manage git branches, worktrees, interactive rebase, merge conflicts, and pull request code reviews.",
+      "keywords": ["git", "rebase", "worktree", "code-review"],
+      "body": "Use git bisect, clean commit boundaries, and disciplined pull request reviews."
+    },
+    {
+      "skill_id": "hexagonal-ddd",
+      "name": "Hexagonal DDD Architecture",
+      "description": "Structure Clean Architecture boundaries, ports and adapters, and domain-driven refactoring.",
+      "keywords": ["architecture", "hexagonal", "ddd", "refactoring"],
+      "body": "Keep dependencies pointing inward toward pure domain modules with explicit port traits."
+    },
+    {
+      "skill_id": "formal-tla-lean",
+      "name": "Formal Verification Suite",
+      "description": "Model concurrent protocols in TLA+ with TLC, prove theorems in Lean 4, and check invariants with Z3.",
+      "keywords": ["formal-verification", "TLA+", "lean4", "z3", "tlc"],
+      "body": "Detect deadlocks and race conditions using model checking and SMT solver proofs."
+    },
+    {
+      "skill_id": "perf-profiling",
+      "name": "Performance Profiling",
+      "description": "Profile CPU flamegraphs, measure p95 latency, reduce peak RSS, and locate memory leaks.",
+      "keywords": ["profiling", "flamegraph", "latency", "p95", "rss"],
+      "body": "Benchmark cold startup overhead, throughput bottlenecks, and caching efficiency."
+    },
+    {
+      "skill_id": "stats-bayesian",
+      "name": "Statistical Modeling",
+      "description": "Run hypothesis tests, regression models, confidence intervals, Bayesian PyMC, and time series analysis.",
+      "keywords": ["statistics", "regression", "bayesian", "pymc", "time-series"],
+      "body": "Validate statistical power, causal panel data, and p-value assumptions with statsmodels."
+    },
+    {
+      "skill_id": "portfolio-allocation",
+      "name": "Portfolio Allocation and Risk",
+      "description": "Optimize asset allocation, bond ladders, ETF rebalancing, VaR, CVaR, and Monte Carlo simulations.",
+      "keywords": ["portfolio", "bonds", "etf", "rebalancing", "cvar"],
+      "body": "Compute Sharpe ratio, XIRR, CAGR, and volatility attribution across diversified assets."
+    },
+    {
+      "skill_id": "household-budgeting",
+      "name": "Household Financial Planning",
+      "description": "Organize personal finance, household budgets, emergency funds, debt payoff, and savings goals.",
+      "keywords": ["household-budget", "personal-finance", "savings", "debt"],
+      "body": "Track recurring expenses, liquidity reserves, and insurance coverage for families."
+    },
+    {
+      "skill_id": "equity-valuation",
+      "name": "Fundamental Equity Valuation",
+      "description": "Build DCF cash flow valuations, earnings analysis, dividend checks, and investment memos.",
+      "keywords": ["dcf", "valuation", "dividends", "equity-research"],
+      "body": "Analyze balance sheet quality, free cash flow durability, and peer multiples."
+    },
+    {
+      "skill_id": "macro-scenarios",
+      "name": "Macroeconometric Scenarios",
+      "description": "Model inflation paths, central bank interest rates, SVAR, BVAR, and impulse responses.",
+      "keywords": ["macroeconomics", "inflation", "svar", "bvar"],
+      "body": "Evaluate monetary policy shocks, GDP vintages, and macroeconomic forecast intervals."
+    },
+    {
+      "skill_id": "rust-systems",
+      "name": "Rust Systems Engineering",
+      "description": "Write safe Rust crates with cargo, clippy, rusqlite, serde, and strict lifetime design.",
+      "keywords": ["rust", "cargo", "clippy", "rusqlite", "crate"],
+      "body": "Enforce borrow checker invariants and zero unsafe code in src/main.rs and workspace crates."
+    },
+    {
+      "skill_id": "python-services",
+      "name": "Python Service Engineering",
+      "description": "Develop Python backends with FastAPI, Pydantic, pandas, numpy, uv, and ruff linting.",
+      "keywords": ["python", "fastapi", "pydantic", "pandas", "ruff"],
+      "body": "Structure typed Python modules and data pipelines cleanly."
+    },
+    {
+      "skill_id": "ts-web-apps",
+      "name": "TypeScript Web Applications",
+      "description": "Build TypeScript services and web apps with React, Next.js, NestJS, and ESLint.",
+      "keywords": ["typescript", "react", "nextjs", "nestjs", "eslint"],
+      "body": "Enforce strict TypeScript compiler checks and shared API contracts."
+    },
+    {
+      "skill_id": "web-research-ops",
+      "name": "Web Research and Monitoring",
+      "description": "Run Tavily web searches, crawl site documentation, enrich CRM entities, and monitor webpage changes.",
+      "keywords": ["web-search", "tavily", "crawl", "monitor"],
+      "body": "Synthesize multi-source market reports with explicit URL citations."
+    },
+    {
+      "skill_id": "mobile-emulators",
+      "name": "Mobile Simulator Automation",
+      "description": "Drive iOS Simulator via xcodebuild and Android Emulator AVDs over adb for mobile testing.",
+      "keywords": ["ios-simulator", "android-emulator", "adb", "xcodebuild"],
+      "body": "Install mobile builds, inspect accessibility trees, and capture simulator logs."
+    },
+    {
+      "skill_id": "skill-repair-cli",
+      "name": "Library Repair CLI",
+      "description": "Run guarded skill repairs with --apply, inspect --json diagnostics, and verify durable backups.",
+      "keywords": ["--apply", "--json", "repair", "backup"],
+      "body": "Execute skill-issue library repair --apply with pre-image digests and --json output."
+    },
+    {
+      "skill_id": "t3-config-sync",
+      "name": "T3 Config Synchronizer",
+      "description": "Validate and merge t3.json companion manifests alongside SQLite state and noul scorer schemas.",
+      "keywords": ["t3.json", "SQLite", "noul", "config"],
+      "body": "Check t3.json syntax, SQLite WAL state, and noul chunk contracts before publishing."
+    },
+    {
+      "skill_id": "team-coder",
+      "name": "Team Coder Protocol",
+      "description": "Follow team-coder implementation directives, clean git boundaries, and evidence reports.",
+      "keywords": ["team-coder", "directive", "gates"],
+      "body": "Execute scoped changes per team-coder rules with zero slop regressions."
+    },
+    {
+      "skill_id": "sqlite-fts5-ops",
+      "name": "SQLite FTS5 Operations",
+      "description": "Tune SQLite WAL checkpoints, FTS5 virtual tables, and pragma busy_timeout settings.",
+      "keywords": ["SQLite", "fts5", "wal", "pragma"],
+      "body": "Manage SQLite full-text search projections and transactional sync triggers."
+    },
+    {
+      "skill_id": "apply-prose-guide",
+      "name": "Job Application Writing",
+      "description": "Apply clear structure when drafting cover letters and resume summaries.",
+      "keywords": ["writing", "resume", "letters"],
+      "body": "Apply concise phrasing when you apply for engineering leadership positions."
+    }
+  ],
+  "paired_cases": [
+    {
+      "id": "H01-db-migration",
+      "family": "database",
+      "en": "How do I plan a reversible schema migration for PostgreSQL?",
+      "ru": "Как спланировать обратимую миграцию схемы для базы данных постгрес?",
+      "gold": ["sql-migrations"],
+      "excluded": ["xlsx-spreadsheets"]
+    },
+    {
+      "id": "H02-rollback",
+      "family": "deployment",
+      "en": "Need a safe rollback checklist to revert a bad release",
+      "ru": "Нужен безопасный план отката для отмены неудачного релиза",
+      "gold": ["release-rollback"],
+      "excluded": []
+    },
+    {
+      "id": "H03-sql-table-disambig",
+      "family": "disambiguation",
+      "en": "Add a foreign key index to the users table in postgres sql query",
+      "ru": "Добавь индекс и внешний ключ в таблицу пользователей для sql запроса в базе",
+      "gold": ["sql-migrations"],
+      "excluded": ["xlsx-spreadsheets"]
+    },
+    {
+      "id": "H04-xlsx-table-disambig",
+      "family": "disambiguation",
+      "en": "Fix a broken formula in the revenue table on our excel worksheet",
+      "ru": "Исправь сломанную формулу в таблице выручки на листе эксель",
+      "gold": ["xlsx-spreadsheets"],
+      "excluded": ["sql-migrations"]
+    },
+    {
+      "id": "H05-pivot-csv",
+      "family": "spreadsheets",
+      "en": "Generate a pivot table summary from monthly csv spreadsheets",
+      "ru": "Собери сводную таблицу из ежемесячных электронных таблиц и csv",
+      "gold": ["xlsx-spreadsheets"],
+      "excluded": ["sql-migrations"]
+    },
+    {
+      "id": "H06-docx-ooxml",
+      "family": "documents",
+      "en": "Build a formatted Word document using OOXML styles",
+      "ru": "Сгенерируй оформленный документ word в формате ooxml",
+      "gold": ["docx-reports"],
+      "excluded": ["pdf-extract"]
+    },
+    {
+      "id": "H07-pdf-slug",
+      "family": "documents",
+      "en": "Run pdf-extract to pull structured sections from an archived PDF",
+      "ru": "Используй pdf-extract чтобы извлечь из пдф структурированные разделы",
+      "gold": ["pdf-extract"],
+      "excluded": ["docx-reports"]
+    },
+    {
+      "id": "H08-cpp-literal",
+      "family": "literals",
+      "en": "Track down a C++ memory leak in our native module",
+      "ru": "Найди утечку памяти в C++ нативном модуле",
+      "gold": ["cpp-memory-audit"],
+      "excluded": ["csharp-dotnet-ops"]
+    },
+    {
+      "id": "H09-csharp-literal",
+      "family": "literals",
+      "en": "Investigate C# garbage collection pauses in async workers",
+      "ru": "Разбери паузы сборщика мусора в C# сервисе",
+      "gold": ["csharp-dotnet-ops"],
+      "excluded": ["cpp-memory-audit"]
+    },
+    {
+      "id": "H10-k8s-literal",
+      "family": "devops",
+      "en": "Debug a failing k8s deployment ingress with helm",
+      "ru": "Почини падающий деплоймент в кластере кубернетес через k8s и хелм",
+      "gold": ["k8s-rollout"],
+      "excluded": ["docker-containers"]
+    },
+    {
+      "id": "H11-docker",
+      "family": "devops",
+      "en": "Shrink our multi-stage Dockerfile container image size",
+      "ru": "Уменьши размер образа контейнеров в докере",
+      "gold": ["docker-containers"],
+      "excluded": ["k8s-rollout"]
+    },
+    {
+      "id": "H12-ci-pipeline",
+      "family": "devops",
+      "en": "Speed up our GitHub Actions CI pipeline and linter checks",
+      "ru": "Ускорь сборку пайплайна и проверку линтера перед релизом",
+      "gold": ["ci-release-pipeline"],
+      "excluded": []
+    },
+    {
+      "id": "H13-testing-inflected",
+      "family": "testing",
+      "en": "Add Testcontainers integration tests and e2e checks for checkout",
+      "ru": "Добавь автотесты и покрытие тестами для проверки интеграционного тестирования",
+      "gold": ["test-architecture"],
+      "excluded": []
+    },
+    {
+      "id": "H14-ui-motion",
+      "family": "frontend",
+      "en": "Refine drawer spring transitions and drag and drop gestures with reduced motion",
+      "ru": "Настрой плавные переходы панели, жесты и перетаскивание с плавной анимацией",
+      "gold": ["ui-motion-craft"],
+      "excluded": []
+    },
+    {
+      "id": "H15-responsive-layout",
+      "family": "frontend",
+      "en": "Fix responsive mobile layout spacing and CSS grid reflow",
+      "ru": "Почини адаптивную мобильную верстку и макет интерфейса",
+      "gold": ["responsive-frontend"],
+      "excluded": []
+    },
+    {
+      "id": "H16-a11y",
+      "family": "frontend",
+      "en": "Audit WCAG color contrast and keyboard focus navigation",
+      "ru": "Проверь доступность, контрастность и навигацию с клавиатуры для скринридера",
+      "gold": ["wcag-accessibility"],
+      "excluded": []
+    },
+    {
+      "id": "H17-forensics",
+      "family": "security",
+      "en": "Analyze a forensic disk image and memory dump for incident metadata",
+      "ru": "Проведи форензику образа диска, дампа памяти и метаданных расследования инцидента",
+      "gold": ["digital-forensics"],
+      "excluded": ["pcap-traffic-lab"]
+    },
+    {
+      "id": "H18-pcap",
+      "family": "security",
+      "en": "Inspect suspicious packets in a Wireshark pcap capture",
+      "ru": "Проанализируй подозрительные пакеты и сетевой трафик в дампе трафика",
+      "gold": ["pcap-traffic-lab"],
+      "excluded": ["digital-forensics"]
+    },
+    {
+      "id": "H19-reverse",
+      "family": "security",
+      "en": "Disassemble an ELF binary for static reverse engineering",
+      "ru": "Сделай дизассемблирование бинарного файла и реверс инжиниринг бинарника",
+      "gold": ["binary-reversing"],
+      "excluded": []
+    },
+    {
+      "id": "H20-git-review",
+      "family": "git",
+      "en": "Resolve a messy git rebase merge conflict before code review",
+      "ru": "Разрули конфликт слияния после ребейза ветки перед ревью кода",
+      "gold": ["git-workflow-review"],
+      "excluded": []
+    },
+    {
+      "id": "H21-architecture",
+      "family": "architecture",
+      "en": "Untangle domain dependencies using hexagonal architecture refactoring",
+      "ru": "Распутай зависимости через гексагональную архитектуру и рефакторинг",
+      "gold": ["hexagonal-ddd"],
+      "excluded": []
+    },
+    {
+      "id": "H22-formal",
+      "family": "formal",
+      "en": "Check a concurrent lock protocol for deadlock using TLA+ model checking",
+      "ru": "Проверь протокол на дедлок и гонку данных через формальную верификацию",
+      "gold": ["formal-tla-lean"],
+      "excluded": []
+    },
+    {
+      "id": "H23-profiling",
+      "family": "performance",
+      "en": "Capture a CPU flamegraph to diagnose p95 latency and peak RSS growth",
+      "ru": "Запусти профилирование чтобы найти утечку памяти и причины высокой латентности",
+      "gold": ["perf-profiling"],
+      "excluded": []
+    },
+    {
+      "id": "H24-statistics",
+      "family": "analytics",
+      "en": "Fit a Bayesian regression and compute confidence intervals on time series",
+      "ru": "Построй байесовскую регрессию и доверительный интервал для временных рядов",
+      "gold": ["stats-bayesian"],
+      "excluded": []
+    },
+    {
+      "id": "H25-portfolio",
+      "family": "finance",
+      "en": "Rebalance our ETF and bonds portfolio to control volatility",
+      "ru": "Проведи ребалансировку портфеля облигаций и оцени волатильность",
+      "gold": ["portfolio-allocation"],
+      "excluded": ["household-budgeting"]
+    },
+    {
+      "id": "H26-family-budget",
+      "family": "finance",
+      "en": "Plan a household budget with an emergency fund and debt payoff schedule",
+      "ru": "Спланируй семейный бюджет, подушку безопасности и погашение долгов",
+      "gold": ["household-budgeting"],
+      "excluded": ["portfolio-allocation"]
+    },
+    {
+      "id": "H27-equity-dcf",
+      "family": "finance",
+      "en": "Prepare a DCF valuation and dividend cash flow memo for an issuer",
+      "ru": "Подготовь оценку бизнеса эмитента по денежному потоку и дивидендам",
+      "gold": ["equity-valuation"],
+      "excluded": ["macro-scenarios"]
+    },
+    {
+      "id": "H28-macro",
+      "family": "finance",
+      "en": "Forecast inflation and central bank interest rate impulse responses",
+      "ru": "Смоделируй инфляцию и ключевую ставку центробанка в макросценарии",
+      "gold": ["macro-scenarios"],
+      "excluded": ["equity-valuation"]
+    },
+    {
+      "id": "H29-cli-flag-apply",
+      "family": "literals",
+      "en": "Run repair with --apply and inspect --json output",
+      "ru": "Запусти команду ремонта с флагом --apply и проверь --json вывод",
+      "gold": ["skill-repair-cli"],
+      "excluded": ["apply-prose-guide"]
+    },
+    {
+      "id": "H30-dotted-t3-json",
+      "family": "literals",
+      "en": "Sync t3.json with noul scorer metadata in SQLite",
+      "ru": "Синхронизируй t3.json с параметрами noul в SQLite",
+      "gold": ["t3-config-sync"],
+      "excluded": []
+    },
+    {
+      "id": "H31-slashed-path",
+      "family": "literals",
+      "en": "Review borrow checker errors in src/main.rs for our Rust crate",
+      "ru": "Проверь ошибки в src/main.rs для крейта на расте",
+      "gold": ["rust-systems"],
+      "excluded": []
+    },
+    {
+      "id": "H32-multi-complement",
+      "family": "complements",
+      "en": "Write Testcontainers integration tests for a Docker Compose service",
+      "ru": "Напиши автотесты и тестирование для сервиса в докере и контейнерах",
+      "gold": ["test-architecture", "docker-containers"],
+      "excluded": []
+    },
+    {
+      "id": "H33-colloquial-paraphrase-residual",
+      "family": "residual_paraphrase",
+      "en": "Make this slow old app feel snappy on cheap hardware",
+      "ru": "Сделай чтобы программа не тормозила на слабом старом железе",
+      "gold": ["perf-profiling"],
+      "excluded": []
+    },
+    {
+      "id": "H34-colloquial-ui-residual",
+      "family": "residual_paraphrase",
+      "en": "The sidebar looks cramped and awkward on tiny screens",
+      "ru": "Боковая панель выглядит тесной и неудобной на маленьком экране",
+      "gold": ["responsive-frontend"],
+      "excluded": []
+    }
+  ],
+  "hard_negatives": [
+    {
+      "id": "N01-ru-substring-protest",
+      "query": "Организуй мирный протест и аттестацию сотрудников",
+      "forbidden": ["test-architecture"]
+    },
+    {
+      "id": "N02-en-substring-legitimate",
+      "query": "Verify legitimate digital signatures on mailed envelopes",
+      "forbidden": ["git-workflow-review"]
+    },
+    {
+      "id": "N03-en-substring-decision",
+      "query": "Record a precise decision about office catering vendors",
+      "forbidden": ["ci-release-pipeline"]
+    },
+    {
+      "id": "N04-bare-ambiguous-table-ru",
+      "query": "Покажи обычную таблицу расписания встреч",
+      "forbidden": ["xlsx-spreadsheets", "sql-migrations"]
+    },
+    {
+      "id": "N05-negated-motion-en",
+      "query": "Please disable animation completely for this kiosk screen",
+      "forbidden": ["ui-motion-craft"]
+    },
+    {
+      "id": "N06-negated-motion-ru",
+      "query": "Пожалуйста отключи анимацию полностью на этом экране",
+      "forbidden": ["ui-motion-craft"]
+    },
+    {
+      "id": "N07-en-substring-builder",
+      "query": "Find a reliable home builder for kitchen cabinets",
+      "forbidden": ["responsive-frontend", "ui-motion-craft"]
+    },
+    {
+      "id": "N08-ru-substring-context",
+      "query": "Объясни общий контекст этой исторической главы",
+      "forbidden": ["test-architecture"]
+    }
+  ],
+  "no_skill_turns": [
+    {"id": "S01-en-thanks", "query": "Thanks, that makes sense!"},
+    {"id": "S02-en-ok", "query": "ok, continue please"},
+    {"id": "S03-en-weather", "query": "What is the weather forecast tomorrow morning?"},
+    {"id": "S04-en-greeting", "query": "Good morning, ready to start"},
+    {"id": "S05-en-ack", "query": "Sounds great, go ahead"},
+    {"id": "S06-ru-thanks", "query": "Спасибо, всё понятно!"},
+    {"id": "S07-ru-ok", "query": "Хорошо, продолжай"},
+    {"id": "S08-ru-time", "query": "Который сейчас час в Токио?"},
+    {"id": "S09-ru-greeting", "query": "Привет, начинаем работу"},
+    {"id": "S10-ru-ack", "query": "Отлично, принято"}
+  ]
+}

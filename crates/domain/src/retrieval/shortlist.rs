@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 
+use super::lexical::MAX_TOTAL_CONCEPT_SIGNAL_BPS;
 use crate::{DomainError, activation::quantize_score_bps};
 
 /// Default Stage 1 shortlist cap matching one `noul` chunk.
@@ -61,10 +62,14 @@ pub struct ShortlistCandidate {
     pub description: String,
     /// Indexed keywords and tags.
     pub keywords: Vec<String>,
-    /// Precomputed runtime FTS5/BM25 + structural score in basis points `[0..=10_000]`.
+    /// Precomputed runtime FTS5/BM25 + structural + additive concept score in basis points `[0..=10_000]`.
     pub lex_score_bps: u16,
-    /// Positive raw lexical evidence before quantization.
+    /// Pre-concept lexical + structural score in basis points `[0..=10_000]` used to preserve baseline top-K membership.
+    pub pre_concept_score_bps: u16,
+    /// Positive raw lexical or concept evidence before quantization.
     pub has_raw_positive_hit: bool,
+    /// True strictly when direct pre-concept lexical evidence (BM25 or exact ID) is positive.
+    pub is_lexical_winner: bool,
 }
 
 /// Stage 1 evidence supplied by the FTS adapter for one candidate.
@@ -78,6 +83,8 @@ pub struct LexicalEvidence {
     pub active_continuity: bool,
     /// Whether the skill is an active prerequisite.
     pub active_prereq: bool,
+    /// Deduplicated, bounded additive Aho-Corasick concept signal in basis points `[0..=7_500]`.
+    pub concept_signal_bps: u16,
 }
 
 /// Distinguishes online semantic judging from full-catalog lexical pull/fallback.
@@ -134,23 +141,52 @@ pub fn baseline_keyword_rank(query: &str, candidate: &ShortlistCandidate) -> u32
     score
 }
 
+struct RawScoreParts {
+    pre_concept: f64,
+    total: f64,
+    is_lexical_winner: bool,
+}
+
 fn raw_score(
     query: &str,
     candidate: &ShortlistCandidate,
     evidence: LexicalEvidence,
-) -> Result<f64, DomainError> {
+) -> Result<RawScoreParts, DomainError> {
     if !evidence.bm25.is_finite() {
         return Err(DomainError::NonFiniteScore);
     }
     let exact_id_hit = !query.is_empty() && candidate.skill_id.to_lowercase() == query;
-    Ok((-evidence.bm25).max(0.0)
-        + f64::from(exact_id_hit)
-        + 0.5 * f64::from(evidence.project_scope_match)
+    let direct_lexical = (-evidence.bm25).max(0.0) + f64::from(exact_id_hit);
+    let is_lexical_winner = direct_lexical > 0.0;
+    let struct_bonus = 0.5 * f64::from(evidence.project_scope_match)
         + 0.25 * f64::from(evidence.active_continuity)
-        + 0.25 * f64::from(evidence.active_prereq))
+        + 0.25 * f64::from(evidence.active_prereq);
+    let pre_concept = if is_lexical_winner {
+        direct_lexical + struct_bonus
+    } else {
+        0.0
+    };
+    let concept = f64::from(
+        evidence
+            .concept_signal_bps
+            .min(MAX_TOTAL_CONCEPT_SIGNAL_BPS),
+    ) / 10_000.0;
+    let total = if is_lexical_winner {
+        pre_concept + concept
+    } else if concept > 0.0 {
+        concept
+    } else {
+        struct_bonus
+    };
+    Ok(RawScoreParts {
+        pre_concept,
+        total,
+        is_lexical_winner,
+    })
 }
 
-/// Normalizes the full set of scoped FTS observations, including structural bonuses.
+/// Normalizes the full set of scoped FTS observations, including structural bonuses
+/// and bounded additive concept signal.
 pub fn normalize_lexical_scores(
     query: &str,
     candidates: &[(ShortlistCandidate, LexicalEvidence)],
@@ -161,41 +197,75 @@ pub fn normalize_lexical_scores(
         .iter()
         .map(|(candidate, evidence)| raw_score(&query, candidate, *evidence))
         .collect::<Result<Vec<_>, _>>()?;
-    let base = raw.iter().copied().fold(1.0_f64, f64::max);
+    let pre_base = raw.iter().map(|r| r.pre_concept).fold(1.0_f64, f64::max);
+    let total_base = raw.iter().map(|r| r.total).fold(1.0_f64, f64::max);
     candidates
         .iter()
         .zip(raw)
-        .map(|((candidate, _), score)| {
+        .map(|((candidate, _), parts)| {
             let mut scored = candidate.clone();
-            let denominator = if absolute { score + 4.0 } else { base };
-            scored.lex_score_bps = quantize_score_bps(score / denominator)?;
-            scored.has_raw_positive_hit = score > 0.0;
+            let pre_denom = if absolute {
+                parts.pre_concept + 4.0
+            } else {
+                pre_base
+            };
+            let total_denom = if absolute {
+                parts.total + 4.0
+            } else {
+                total_base
+            };
+            scored.pre_concept_score_bps = quantize_score_bps(parts.pre_concept / pre_denom)?;
+            scored.lex_score_bps = quantize_score_bps(parts.total / total_denom)?;
+            scored.has_raw_positive_hit = parts.total > 0.0;
+            scored.is_lexical_winner = parts.is_lexical_winner;
             Ok(scored)
         })
         .collect()
 }
 
-fn compare_canonical(a: &ShortlistCandidate, b: &ShortlistCandidate) -> Ordering {
-    b.lex_score_bps
-        .cmp(&a.lex_score_bps)
+fn compare_pre_concept(a: &ShortlistCandidate, b: &ShortlistCandidate) -> Ordering {
+    b.pre_concept_score_bps
+        .cmp(&a.pre_concept_score_bps)
         .then_with(|| a.scope_root_id.cmp(&b.scope_root_id))
         .then_with(|| a.skill_id.cmp(&b.skill_id))
 }
 
-fn rank_positive_hits(candidates: &[ShortlistCandidate]) -> Vec<ShortlistCandidate> {
-    let mut scored: Vec<_> = candidates
+fn compare_canonical(a: &ShortlistCandidate, b: &ShortlistCandidate) -> Ordering {
+    b.is_lexical_winner
+        .cmp(&a.is_lexical_winner)
+        .then_with(|| b.lex_score_bps.cmp(&a.lex_score_bps))
+        .then_with(|| a.scope_root_id.cmp(&b.scope_root_id))
+        .then_with(|| a.skill_id.cmp(&b.skill_id))
+}
+
+fn select_bounded_hits(candidates: &[ShortlistCandidate], cap: usize) -> Vec<ShortlistCandidate> {
+    let mut lexical: Vec<_> = candidates
         .iter()
-        .filter(|cand| cand.has_raw_positive_hit)
+        .filter(|cand| cand.has_raw_positive_hit && cand.is_lexical_winner)
         .cloned()
         .collect();
-    scored.sort_by(compare_canonical);
-    scored
+    lexical.sort_by(compare_pre_concept);
+    lexical.truncate(cap);
+    lexical.sort_by(compare_canonical);
+    if lexical.len() >= cap {
+        return lexical;
+    }
+    let mut concept_only: Vec<_> = candidates
+        .iter()
+        .filter(|cand| cand.has_raw_positive_hit && !cand.is_lexical_winner)
+        .cloned()
+        .collect();
+    concept_only.sort_by(compare_canonical);
+    concept_only.truncate(cap - lexical.len());
+    lexical.extend(concept_only);
+    lexical
 }
 
 /// Runtime Stage 1 candidate selection using FTS5/BM25 lexical scores (`THM-RANK-03`).
 ///
 /// - `OnlineSemantic` with `|C| <= 64`: passes ALL eligible candidates with zero lexical floor.
-/// - `OnlineSemantic` with `|C| > 64`: keeps positive lexical/exact-ID hits capped at `shortlist_max.clamp(1, 128)`.
+/// - `OnlineSemantic` with `|C| > 64`: preserves exact baseline top-`K` lexical winner membership
+///   before additive concept reranking, filling spare slots only with concept-only hits.
 /// - `LexicalPull { limit }`: evaluates the FULL eligible catalog and applies caller `limit` only.
 pub fn select_shortlist(
     query: &str,
@@ -208,24 +278,21 @@ pub fn select_shortlist(
         all.sort_by(compare_canonical);
         return ShortlistOutcome::FullPassThrough(all);
     }
-    let fts_terms = super::tokenize::build_fts_terms(query);
-    if fts_terms.is_empty() {
+    if !super::tokenize::has_usable_query_terms(query) {
         return ShortlistOutcome::EmptyLexical;
     }
-    let mut ranked = rank_positive_hits(candidates);
-    if ranked.is_empty() {
+    let cap = match mode {
+        Stage1Mode::OnlineSemantic => shortlist_max.clamp(1, MAX_SHORTLIST_CAP),
+        Stage1Mode::LexicalPull { limit } => limit,
+    };
+    let has_any_positive = candidates.iter().any(|c| c.has_raw_positive_hit);
+    if !has_any_positive {
         return ShortlistOutcome::EmptyLexical;
     }
+    let selected = select_bounded_hits(candidates, cap);
     match mode {
-        Stage1Mode::OnlineSemantic => {
-            let cap = shortlist_max.clamp(1, MAX_SHORTLIST_CAP);
-            ranked.truncate(cap);
-            ShortlistOutcome::Shortlisted(ranked)
-        }
-        Stage1Mode::LexicalPull { limit } => {
-            ranked.truncate(limit);
-            ShortlistOutcome::LexicalHits(ranked)
-        }
+        Stage1Mode::OnlineSemantic => ShortlistOutcome::Shortlisted(selected),
+        Stage1Mode::LexicalPull { .. } => ShortlistOutcome::LexicalHits(selected),
     }
 }
 
@@ -244,7 +311,9 @@ mod tests {
             description: String::new(),
             keywords: Vec::new(),
             lex_score_bps: 3646,
+            pre_concept_score_bps: 3646,
             has_raw_positive_hit: true,
+            is_lexical_winner: true,
         };
         let global = ShortlistCandidate {
             scope_root_id: "global".into(),

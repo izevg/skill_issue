@@ -48,12 +48,14 @@ const SYNONYMS: &[(&str, &str)] = &[
         "\u{0434}\u{043e}\u{043a}\u{0443}\u{043c}\u{0435}\u{043d}\u{0442}",
         "docx",
     ),
-    (
-        "\u{0442}\u{0430}\u{0431}\u{043b}\u{0438}\u{0446}\u{0430}",
-        "xlsx",
-    ),
     ("\u{0440}\u{0430}\u{0441}\u{0442}", "rust"),
 ];
+
+// Only the legacy baseline expands this pair without a contextual cue.
+const AMBIGUOUS_TABLE: (&str, &str) = (
+    "\u{0442}\u{0430}\u{0431}\u{043b}\u{0438}\u{0446}\u{0430}",
+    "xlsx",
+);
 
 fn is_combining_mark(ch: char) -> bool {
     matches!(
@@ -110,6 +112,20 @@ pub fn tokenize_query(text: &str) -> Vec<String> {
     split_query(&text.to_lowercase())
 }
 
+/// Isolated surface tokenizer exclusively for `7,000-bps` topic-drift detection.
+///
+/// Strictly independent of Phase 2 morphological stemming, protected literal encoding,
+/// and Aho-Corasick concept triggers so retrieval arm toggles never alter topic-reset behavior.
+pub fn tokenize_topic_drift(text: &str) -> Vec<String> {
+    tokenize_query(text)
+}
+
+/// Returns true when `query` yields at least one usable FTS5 term or protected technical literal.
+pub fn has_usable_query_terms(query: &str) -> bool {
+    !build_fts_terms(query).is_empty()
+        || !super::lexical::extract_protected_literals(query).is_empty()
+}
+
 // Keep the caller's spelling until SQLite has applied its own Unicode version.
 fn split_query(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -128,6 +144,10 @@ fn split_query(text: &str) -> Vec<String> {
 
 /// Expands tokens with bidirectional RU/EN synonyms preserving deterministic uniqueness.
 pub fn enrich_tokens_ru_en(tokens: &[String]) -> Vec<String> {
+    expand_synonyms(tokens, Some(AMBIGUOUS_TABLE))
+}
+
+fn expand_synonyms(tokens: &[String], extra: Option<(&str, &str)>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for tok in tokens {
@@ -135,21 +155,18 @@ pub fn enrich_tokens_ru_en(tokens: &[String]) -> Vec<String> {
             out.push(tok.clone());
         }
         let lookup = tok.to_lowercase();
-        for (ru, en) in SYNONYMS {
-            if lookup == *ru && seen.insert((*en).to_string()) {
-                out.push((*en).to_string());
-            } else if lookup == *en && seen.insert((*ru).to_string()) {
-                out.push((*ru).to_string());
+        for (ru, en) in SYNONYMS.iter().copied().chain(extra) {
+            if lookup == ru && seen.insert(en.to_string()) {
+                out.push(en.to_string());
+            } else if lookup == en && seen.insert(ru.to_string()) {
+                out.push(ru.to_string());
             }
         }
     }
     out
 }
 
-/// Constructs original-spelling Stage 1 FTS5 query terms: exact terms (quoted if hyphenated)
-/// plus `<token>*` prefix variants for plain alphanumeric tokens of length `>= 4`.
-pub fn build_fts_terms(text: &str) -> Vec<String> {
-    let tokens = enrich_tokens_ru_en(&split_query(text));
+fn terms_from_tokens(tokens: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for tok in tokens {
@@ -169,6 +186,17 @@ pub fn build_fts_terms(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Keeps exact and prefix translations in BM25 while leaving ambiguous pairs to context rules.
+pub fn build_unambiguous_fts_terms(text: &str) -> Vec<String> {
+    terms_from_tokens(expand_synonyms(&split_query(text), None))
+}
+
+/// Constructs original-spelling Stage 1 FTS5 query terms: exact terms (quoted if hyphenated)
+/// plus `<token>*` prefix variants for plain alphanumeric tokens of length `>= 4`.
+pub fn build_fts_terms(text: &str) -> Vec<String> {
+    terms_from_tokens(enrich_tokens_ru_en(&split_query(text)))
 }
 
 /// Computes integer Jaccard drift in basis points `[0..=10_000]`.

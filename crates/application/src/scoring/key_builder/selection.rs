@@ -4,7 +4,9 @@ use crate::{
     ApplicationError,
     ports::{IndexedSkillRecord, RetrievalSkill, StateStorePort},
 };
-use skill_issue_domain::retrieval::{ShortlistCandidate, normalize_lexical_scores};
+use skill_issue_domain::retrieval::{
+    RetrievalArmConfig, ShortlistCandidate, normalize_lexical_scores,
+};
 use skill_issue_domain::session::SkillKey;
 use std::collections::BTreeMap;
 
@@ -27,7 +29,9 @@ pub fn record_to_shortlist(rec: &IndexedSkillRecord) -> ShortlistCandidate {
         description: rec.description.clone(),
         keywords: rec.keywords.clone(),
         lex_score_bps: 0,
+        pre_concept_score_bps: 0,
         has_raw_positive_hit: false,
+        is_lexical_winner: false,
     }
 }
 
@@ -43,6 +47,8 @@ pub fn score_lexical_candidates(
     join_and_normalize(query, candidates, hits)
 }
 
+pub use crate::ports::DualLexicalQuery as DualStage1Query;
+
 /// Joins eligible records with revision-fenced scope-isolated lexical evidence.
 pub fn score_lexical_candidates_at_revision(
     store: &dyn StateStorePort,
@@ -52,13 +58,29 @@ pub fn score_lexical_candidates_at_revision(
     expected_revision: u64,
     pull_scope: bool,
 ) -> Result<Vec<ShortlistCandidate>, ApplicationError> {
-    let hits = if pull_scope {
-        store.query_pull_lexical_candidates_at_revision(project_root, query, expected_revision)?
-    } else {
-        store.query_lexical_candidates_at_revision(project_root, query, expected_revision)?
-    };
+    let req = DualStage1Query::plain(query, RetrievalArmConfig::default(), pull_scope);
+    score_lexical_candidates_at_revision_with_arms(
+        store,
+        project_root,
+        req,
+        eligible,
+        expected_revision,
+    )
+}
+
+/// Joins eligible records with revision-fenced lexical evidence using explicit Phase 2 arms
+/// and dual raw/enriched query representation (exact ID match uses `req.raw`).
+pub fn score_lexical_candidates_at_revision_with_arms(
+    store: &dyn StateStorePort,
+    project_root: &str,
+    req: DualStage1Query<'_>,
+    eligible: &[RetrievalSkill],
+    expected_revision: u64,
+) -> Result<Vec<ShortlistCandidate>, ApplicationError> {
+    let hits =
+        store.query_lexical_candidates_dual_at_revision(project_root, req, expected_revision)?;
     let candidates = eligible.iter().map(|r| (&r.key, ranking_key(r)));
-    join_and_normalize(query, candidates, hits)
+    join_and_normalize(req.raw, candidates, hits)
 }
 
 fn join_and_normalize<'a>(
@@ -85,21 +107,41 @@ pub fn select_semantic_shortlist(
     catalog_rev: u64,
     records: Vec<RetrievalSkill>,
 ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+    select_semantic_shortlist_dual(
+        store,
+        project_root,
+        DualStage1Query::plain(query, RetrievalArmConfig::default(), false),
+        shortlist_max,
+        catalog_rev,
+        records,
+    )
+}
+
+/// Selects the Stage 1 online semantic shortlist keeping `req.raw` intact for exact ID
+/// equality and literal extraction while allowing `req.fts` to carry weak touch tags.
+pub fn select_semantic_shortlist_dual(
+    store: &dyn StateStorePort,
+    project_root: &str,
+    req: DualStage1Query<'_>,
+    shortlist_max: usize,
+    catalog_rev: u64,
+    records: Vec<RetrievalSkill>,
+) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
     use skill_issue_domain::retrieval::{ShortlistOutcome, Stage1Mode, select_shortlist};
 
     let inputs = if records.len() <= NOUL_CHUNK_SIZE {
         records.iter().map(ranking_key).collect()
     } else {
-        score_lexical_candidates_at_revision(
+        score_lexical_candidates_at_revision_with_arms(
             store,
             project_root,
-            query,
+            req,
             &records,
             catalog_rev,
-            false,
         )?
     };
-    let chosen = match select_shortlist(query, &inputs, shortlist_max, Stage1Mode::OnlineSemantic) {
+    let chosen = match select_shortlist(req.fts, &inputs, shortlist_max, Stage1Mode::OnlineSemantic)
+    {
         ShortlistOutcome::FullPassThrough(items)
         | ShortlistOutcome::Shortlisted(items)
         | ShortlistOutcome::LexicalHits(items) => items,
@@ -117,7 +159,9 @@ fn ranking_key(record: &RetrievalSkill) -> ShortlistCandidate {
         description: String::new(),
         keywords: Vec::new(),
         lex_score_bps: 0,
+        pre_concept_score_bps: 0,
         has_raw_positive_hit: false,
+        is_lexical_winner: false,
     }
 }
 

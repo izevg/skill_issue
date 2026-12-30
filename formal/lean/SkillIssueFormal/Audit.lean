@@ -22,6 +22,12 @@ elab "#audit" decl:ident : command => do
 #audit SkillIssueFormal.Activation.THM_RANK_03
 #audit SkillIssueFormal.Activation.THM_RANK_03_MODES
 #audit SkillIssueFormal.Activation.THM_RANK_05_SCOPE_ISOLATION
+#audit SkillIssueFormal.Activation.THM_PHASE2_CONCEPT_SIGNAL_BOUNDED
+#audit SkillIssueFormal.Activation.THM_PHASE2_PRECONCEPT_WINNER_NON_EVICTION
+#audit SkillIssueFormal.Activation.THM_PHASE2_CUTOFF_ORDER_CONTROL
+#audit SkillIssueFormal.Activation.THM_PHASE2_SCOPE_AND_MODE_PRESERVED
+#audit SkillIssueFormal.Activation.THM_PHASE2_DELIVERY_IDENTITY_INVARIANT
+#audit SkillIssueFormal.Activation.THM_PHASE2_TOPIC_DRIFT_ARM_INVARIANT
 #audit SkillIssueFormal.Activation.prereq_visit_order_witness
 #audit SkillIssueFormal.Breaker.THM_CB_01
 #audit SkillIssueFormal.Breaker.THM_CB_02

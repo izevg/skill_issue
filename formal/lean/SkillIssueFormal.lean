@@ -3,6 +3,7 @@ import SkillIssueFormal.Session.Step
 import SkillIssueFormal.Session.TheoremsA
 import SkillIssueFormal.Session.TheoremsB
 import SkillIssueFormal.Activation.Ranking
+import SkillIssueFormal.Activation.Ranking.Phase2Lexical
 import SkillIssueFormal.Activation.Policy
 import SkillIssueFormal.Activation.PolicyTheorems
 import SkillIssueFormal.Breaker.Model

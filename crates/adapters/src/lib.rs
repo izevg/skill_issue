@@ -3,6 +3,7 @@
 
 pub mod clock;
 pub mod config;
+pub mod lexical;
 pub mod library_fs;
 pub mod scorer_cache;
 pub mod sqlite_store;

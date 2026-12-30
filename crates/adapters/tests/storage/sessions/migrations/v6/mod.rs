@@ -94,7 +94,7 @@ fn populated_v5_migrates_idempotently_to_v6_preserving_sessions_and_text_digest(
         .ok_or("missing migrated session")?;
 
     // Assert
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert_eq!(actual_schema, expected_schema);
     assert_eq!(record.governance.text_digest, "sha256:text-1");
     assert_eq!(record.governance.scope_tier, ScopeTier::Global);

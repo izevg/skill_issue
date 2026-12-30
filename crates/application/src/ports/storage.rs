@@ -3,14 +3,15 @@
 use skill_issue_domain::activation::PolicyParams;
 use skill_issue_domain::breaker::BreakerState;
 use skill_issue_domain::governor::{
-    AbstractCacheKey, CacheBatch, InvocationConfig, TouchSet, VerifiedNativeReadWitness,
+    AbstractCacheKey, CacheBatch, TouchSet, VerifiedNativeReadWitness,
 };
-use skill_issue_domain::retrieval::LexicalEvidence;
+use skill_issue_domain::retrieval::{
+    ANALYZER_VERSION, GLOSSARY_VERSION, LexicalEvidence, RetrievalArmConfig,
+};
 use skill_issue_domain::safety::{SkillIssueCode, SkillIssueSeverity};
 use skill_issue_domain::session::{
-    BindingStatus, CommittedTurnDecision, DeliveryChannel, FocusSnapshot, ScoreObservation,
-    ScoredCandidateInput, SessionRef, SessionRegistry, SkillKey, TerminalPayload,
-    TransitionOutcome,
+    CommittedTurnDecision, DeliveryChannel, FocusSnapshot, ScoredCandidateInput, SessionRef,
+    SessionRegistry, SkillKey, TerminalPayload, TransitionOutcome,
 };
 
 use super::governance::{
@@ -21,6 +22,7 @@ use super::system::ScopedSkillRoot;
 use crate::ApplicationError;
 
 pub use super::governance::{CatalogPublishOutcome, CatalogPublishRequest};
+pub use super::lexical::DualLexicalQuery;
 
 mod admission;
 mod lifecycle;
@@ -32,7 +34,8 @@ pub use admission::{
     PermitAdmission, PostDebitRequest,
 };
 pub use lifecycle::{
-    LifecycleCommitOutcome, LifecycleTransition, SessionEventMeta, SkippedTurnCommit,
+    BindingSnapshot, DebounceMark, LifecycleCommitOutcome, LifecycleTransition, SemanticAnchor,
+    SemanticControls, SessionEventMeta, SessionSnapshot, SkippedTurnCommit,
 };
 pub use load::{LoadStageCommit, LoadStageOutcome};
 pub use telemetry::{CacheLookupError, FenceResult, RuntimeTelemetry, StoreHealth};
@@ -168,103 +171,6 @@ pub struct SkillIssueRecord {
     pub message: String,
     /// Pre-image SHA-256 digest of the inspected file.
     pub pre_image_sha256: String,
-}
-
-/// Controls that must stay stable for acknowledgment suppression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SemanticControls {
-    /// Effective activation thresholds and recommendation caps.
-    pub activation: PolicyParams,
-    /// Governor profile and effective limits.
-    pub invocation: InvocationConfig,
-    /// EMA smoothing weight.
-    pub ema_alpha_bps: u16,
-    /// Maximum shortlisted candidate count.
-    pub shortlist_max: usize,
-    /// Rendering budget for judge state.
-    pub state_max_chars: usize,
-}
-
-impl From<&super::system::GlobalConfig> for SemanticControls {
-    fn from(config: &super::system::GlobalConfig) -> Self {
-        Self {
-            activation: config.policy,
-            invocation: config.invocation,
-            ema_alpha_bps: config.ema_alpha_bps,
-            shortlist_max: config.shortlist_max,
-            state_max_chars: config.state_max_chars,
-        }
-    }
-}
-
-/// Persisted complete-semantic anchor governing `StableAck` eligibility.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SemanticAnchor {
-    /// Context generation when the anchor was established.
-    pub generation: u64,
-    /// Catalog revision when the anchor was established.
-    pub catalog_revision: u64,
-    /// Privacy policy revision when the anchor was established.
-    pub policy_revision: u32,
-    /// Canonical endpoint identity that produced the complete semantic score.
-    pub endpoint_key: String,
-    /// Relevant product controls at the time of the complete observation.
-    pub controls: SemanticControls,
-    /// Non-empty versioned irreversible topic signature token hashes (`R02`).
-    pub topic_hashes: Vec<String>,
-    /// True when a later substantive prompt has not been resolved semantically.
-    pub unresolved_substantive: bool,
-}
-
-/// Persisted push debounce mark storing ONLY the irreversible versioned batch digest (`B02`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DebounceMark {
-    /// Session context generation.
-    pub generation: u64,
-    /// Irreversible versioned digest of the authorized batch identity (zero prompt text).
-    pub batch_digest: String,
-    /// Timestamp when the batch was admitted.
-    pub admitted_ms: u64,
-}
-
-/// Compact view of one binding inside a verified current session generation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BindingSnapshot {
-    /// Versioned scoped skill key.
-    pub key: SkillKey,
-    /// Binding lifecycle status.
-    pub status: BindingStatus,
-    /// Delivery channel if verified delivered.
-    pub delivered_via: Option<DeliveryChannel>,
-    /// Latest score observation if scored.
-    pub score: Option<ScoreObservation>,
-    /// Turn sequence when last recommended.
-    pub last_recommended_turn: Option<u64>,
-    /// Armed re-entry flag.
-    pub reentry_armed: bool,
-}
-
-/// Authoritative snapshot for an exact matching `(SessionKey, ScopeKey, generation)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionSnapshot {
-    /// Verified live session reference.
-    pub session: SessionRef,
-    /// Active catalog revision at read time.
-    pub catalog_revision: u64,
-    /// Highest applied turn sequence.
-    pub last_applied_turn_seq: u64,
-    /// Live unexpired strong touch snapshot.
-    pub focus: Option<FocusSnapshot>,
-    /// Exact domain material-delta flag (`pending.strong & !covered != 0`).
-    pub has_material_delta: bool,
-    /// Live weak workspace domain bitmask for Stage 1 enrichment.
-    pub weak_touch_mask: u64,
-    /// Complete semantic anchor, if any.
-    pub anchor: Option<SemanticAnchor>,
-    /// Unresolved topic drift requiring reset on the next accepted score.
-    pub reset_pending: bool,
-    /// Active bindings belonging to this exact generation.
-    pub bindings: Vec<BindingSnapshot>,
 }
 
 /// Request to atomically reserve an immutable prompt turn identity and snapshot (`M04`, `M09`).
@@ -558,6 +464,15 @@ pub trait StateStorePort {
         project_root: &str,
         query: &str,
     ) -> StoreResult<Vec<LexicalCandidateHit>>;
+    /// Queries FTS5 lexical candidates with explicit Phase 2 retrieval arm flags (for ablation).
+    fn query_lexical_candidates_with_arms(
+        &self,
+        project_root: &str,
+        query: &str,
+        _arms: RetrievalArmConfig,
+    ) -> StoreResult<Vec<LexicalCandidateHit>> {
+        self.query_lexical_candidates(project_root, query)
+    }
     /// Atomically queries scope-isolated semantic lexical candidates at `expected_revision`.
     fn query_lexical_candidates_at_revision(
         &self,
@@ -578,6 +493,27 @@ pub trait StateStorePort {
         query: &str,
         expected_revision: u64,
     ) -> StoreResult<Vec<LexicalCandidateHit>>;
+    /// Queries the requested scope with a single revision fence for raw and enriched evidence.
+    fn query_lexical_candidates_dual_at_revision(
+        &self,
+        project_root: &str,
+        query: DualLexicalQuery<'_>,
+        expected_revision: u64,
+    ) -> StoreResult<Vec<LexicalCandidateHit>> {
+        if query.pull_scope {
+            self.query_pull_lexical_candidates_at_revision(
+                project_root,
+                query.fts,
+                expected_revision,
+            )
+        } else {
+            self.query_lexical_candidates_at_revision(project_root, query.fts, expected_revision)
+        }
+    }
+    /// Loads the pinned `(analyzer_version, glossary_version)` recorded in `catalog_meta`.
+    fn load_analyzer_versions(&self) -> StoreResult<(String, String)> {
+        Ok((ANALYZER_VERSION.to_string(), GLOSSARY_VERSION.to_string()))
+    }
     /// Resolves a single active skill record by exact/canonical ID within `project_root`.
     fn load_skill_record(
         &self,

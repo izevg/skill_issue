@@ -65,7 +65,14 @@ PRAGMA wal_autocheckpoint = 1000;
 
 ## Relational & FTS5 Schema
 
-The canonical schema lives in `crates/adapters/src/sqlite_store/schema.sql` at `PRAGMA user_version = 6`. The migrations in `crates/adapters/src/sqlite_store/migrate.rs` follow `v1 -> v2 -> v3 -> v4 -> v5 -> v6`. Adapter tests compare the canonical SQLite catalog from a clean database with the SQL listing below and with independent upgrades from populated v1, v2, v4, and v5 databases. The comparisons require exact agreement on tables, constraints, foreign key actions, virtual tables, indexes including partial-index predicates, and triggers.
+The canonical schema lives in `crates/adapters/src/sqlite_store/schema.sql` at `PRAGMA user_version = 7`. The migrations in `crates/adapters/src/sqlite_store/migrate.rs` follow `v1 -> v2 -> v3 -> v4 -> v5 -> v6 -> v7`. Adapter tests compare the canonical SQLite catalog from a clean database with the SQL listing below and with independent upgrades from populated v1, v2, v4, v5, and v6 databases. The comparisons require exact agreement on tables, constraints, foreign key actions, virtual tables, indexes including partial-index predicates, and triggers.
+
+Phase 2 persists pinned `analyzer_version` and `glossary_version` in `catalog_meta` and projects
+symmetric protected literals, EN/RU Snowball stems, and word-boundary Aho-Corasick concept tokens
+into the `analysis` column of the single `skills_fts` virtual table. `indexed_token_count` counts
+only the five canonical content columns (`name`, `description`, `keywords`, `headings`, `body_text`)
+so document length normalization and Phase 0 baseline ablation remain invariant. Updating
+`analyzer_version` or `glossary_version` never changes `content_fingerprint` (`delivery_identity`).
 
 Catalog publication commits `catalog_meta.overlay_json`, the alias-set digest, skill facets and
 FTS5 rows in one transaction. The projection contains the compiled decisions, including
@@ -107,7 +114,9 @@ CREATE TABLE catalog_meta (
     revision            INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     pending_cleanup     INTEGER NOT NULL DEFAULT 0 CHECK (pending_cleanup IN (0, 1)),
     alias_set_digest    TEXT NOT NULL DEFAULT '',
-    overlay_json        TEXT
+    overlay_json        TEXT,
+    analyzer_version    TEXT NOT NULL DEFAULT '',
+    glossary_version    TEXT NOT NULL DEFAULT ''
 );
 INSERT INTO catalog_meta(singleton) VALUES (1);
 
@@ -147,6 +156,7 @@ CREATE TABLE skills (
     aliases_json        TEXT NOT NULL DEFAULT '[]',
     overlay_status      TEXT NOT NULL DEFAULT 'none' CHECK (overlay_status IN ('none', 'active', 'quarantined')),
     evidence_status     TEXT,
+    search_analysis     TEXT NOT NULL DEFAULT '',
     UNIQUE (scope_root_id, skill_id),
     UNIQUE (scope_root_id, canonical_dir)
 );
@@ -161,21 +171,22 @@ CREATE VIRTUAL TABLE skills_fts USING fts5(
     keywords,
     headings,
     body_text,
+    analysis,
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
 CREATE VIRTUAL TABLE skills_fts_vocab USING fts5vocab(skills_fts, instance);
 
 CREATE TRIGGER trg_skills_fts_insert AFTER INSERT ON skills BEGIN
-    INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text)
+    INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text, analysis)
     VALUES (new.rowid_id, new.scope_root_id, new.skill_id, new.name, new.description,
-            new.search_keywords, new.search_headings, new.search_body);
+            new.search_keywords, new.search_headings, new.search_body, new.search_analysis);
 END;
-CREATE TRIGGER trg_skills_fts_update AFTER UPDATE OF scope_root_id, skill_id, name, description, search_keywords, search_headings, search_body ON skills BEGIN
+CREATE TRIGGER trg_skills_fts_update AFTER UPDATE OF scope_root_id, skill_id, name, description, search_keywords, search_headings, search_body, search_analysis ON skills BEGIN
     DELETE FROM skills_fts WHERE rowid = old.rowid_id;
-    INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text)
+    INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text, analysis)
     VALUES (new.rowid_id, new.scope_root_id, new.skill_id, new.name, new.description,
-            new.search_keywords, new.search_headings, new.search_body);
+            new.search_keywords, new.search_headings, new.search_body, new.search_analysis);
 END;
 CREATE TRIGGER trg_skills_fts_delete AFTER DELETE ON skills BEGIN
     DELETE FROM skills_fts WHERE rowid = old.rowid_id;

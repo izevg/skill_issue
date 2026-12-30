@@ -247,7 +247,7 @@ fn clean_v5_and_documented_ddl_match_canonically_including_predicates_and_trigge
     let doc = inspect_canonical_schema(&doc_conn)?;
     let version: u64 = clean_db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     // Assert
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert_eq!(doc, clean);
     assert!(clean.indexes["idx_one_prompt_owner"].contains("WHERE scorer_owner IS NOT NULL"));
     assert!(!clean.tables.contains_key("touch_history"));

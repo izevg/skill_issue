@@ -14,9 +14,7 @@ fn lexical_hit(record: IndexedSkillRecord, bm25: f64) -> LexicalCandidateHit {
         record: (&record).into(),
         evidence: LexicalEvidence {
             bm25,
-            project_scope_match: false,
-            active_continuity: false,
-            active_prereq: false,
+            ..LexicalEvidence::default()
         },
     }
 }

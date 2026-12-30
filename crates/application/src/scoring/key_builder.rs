@@ -3,8 +3,10 @@
 mod selection;
 pub(crate) use selection::hydrate_selection;
 pub use selection::{
-    is_lexical_pull_eligible, is_semantic_eligible, record_to_shortlist, score_lexical_candidates,
-    score_lexical_candidates_at_revision, select_semantic_shortlist,
+    DualStage1Query, is_lexical_pull_eligible, is_semantic_eligible, record_to_shortlist,
+    score_lexical_candidates, score_lexical_candidates_at_revision,
+    score_lexical_candidates_at_revision_with_arms, select_semantic_shortlist,
+    select_semantic_shortlist_dual,
 };
 
 use skill_issue_domain::governor::{AbstractCacheKey, ChoiceGroup, OrderedCandidateKey};

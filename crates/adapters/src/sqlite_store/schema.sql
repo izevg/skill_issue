@@ -18,7 +18,9 @@ CREATE TABLE catalog_meta (
     revision            INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     pending_cleanup     INTEGER NOT NULL DEFAULT 0 CHECK (pending_cleanup IN (0, 1)),
     alias_set_digest    TEXT NOT NULL DEFAULT '',
-    overlay_json        TEXT
+    overlay_json        TEXT,
+    analyzer_version    TEXT NOT NULL DEFAULT '',
+    glossary_version    TEXT NOT NULL DEFAULT ''
 );
 INSERT INTO catalog_meta(singleton) VALUES (1);
 
@@ -58,6 +60,7 @@ CREATE TABLE skills (
     aliases_json        TEXT NOT NULL DEFAULT '[]',
     overlay_status      TEXT NOT NULL DEFAULT 'none' CHECK (overlay_status IN ('none', 'active', 'quarantined')),
     evidence_status     TEXT,
+    search_analysis     TEXT NOT NULL DEFAULT '',
     UNIQUE (scope_root_id, skill_id),
     UNIQUE (scope_root_id, canonical_dir)
 );
@@ -72,21 +75,22 @@ CREATE VIRTUAL TABLE skills_fts USING fts5(
     keywords,
     headings,
     body_text,
+    analysis,
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
 CREATE VIRTUAL TABLE skills_fts_vocab USING fts5vocab(skills_fts, instance);
 
 CREATE TRIGGER trg_skills_fts_insert AFTER INSERT ON skills BEGIN
-    INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text)
+    INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text, analysis)
     VALUES (new.rowid_id, new.scope_root_id, new.skill_id, new.name, new.description,
-            new.search_keywords, new.search_headings, new.search_body);
+            new.search_keywords, new.search_headings, new.search_body, new.search_analysis);
 END;
-CREATE TRIGGER trg_skills_fts_update AFTER UPDATE OF scope_root_id, skill_id, name, description, search_keywords, search_headings, search_body ON skills BEGIN
+CREATE TRIGGER trg_skills_fts_update AFTER UPDATE OF scope_root_id, skill_id, name, description, search_keywords, search_headings, search_body, search_analysis ON skills BEGIN
     DELETE FROM skills_fts WHERE rowid = old.rowid_id;
-    INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text)
+    INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text, analysis)
     VALUES (new.rowid_id, new.scope_root_id, new.skill_id, new.name, new.description,
-            new.search_keywords, new.search_headings, new.search_body);
+            new.search_keywords, new.search_headings, new.search_body, new.search_analysis);
 END;
 CREATE TRIGGER trg_skills_fts_delete AFTER DELETE ON skills BEGIN
     DELETE FROM skills_fts WHERE rowid = old.rowid_id;

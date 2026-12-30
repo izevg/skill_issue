@@ -124,3 +124,62 @@ fn choice_margin_below_optional_threshold_abstains() -> Result<(), String> {
         if result.mode == "choice" && result.required_ids.is_empty() && result.optional_ids.is_empty()));
     Ok(())
 }
+
+#[test]
+fn topic_drift_stays_isolated_from_phase2_concepts_and_morphology() -> Result<(), String> {
+    // Arrange: anchor has surface tokens ["refactor", "sql", "schema"].
+    let mut h = PushHarness::new(5_000)?;
+    h.cfg.global.invocation.cache_ttl_ms = 0;
+    h.store.allow_turn(&h.sref, "p2", 2, 5_000);
+    h.store
+        .reserve("p2", 2, h.anchored_snapshot(&["refactor", "sql", "schema"]));
+    h.scorer
+        .set_noul(vec![0], MockScorer::score_single(0, 8_000));
+
+    // Act: "tune database query" shares Phase 2 database/SQL concepts with the anchor
+    // but zero surface tokens, so isolated surface drift is 10_000 bps >= 7_000 bps.
+    let outcome = h.send("p2", "tune database query", 5_000);
+
+    // Assert
+    let commits = h.store.scored_commits.borrow();
+    assert!(matches!(outcome, PushOutcome::Recommended(_)));
+    assert_eq!(commits.len(), 1);
+    assert!(commits[0].topic_reset);
+    Ok(())
+}
+
+#[test]
+fn weak_touch_tags_preserve_raw_query_exact_skill_id_equality_in_stage1() -> Result<(), String> {
+    // Arrange: 65 eligible records (> 64 cutoff) where weak touch tag "sql" is appended to fts.
+    use skill_issue_application::ports::RetrievalSkill;
+    use skill_issue_application::scoring::key_builder::{
+        DualStage1Query, select_semantic_shortlist_dual,
+    };
+    use skill_issue_domain::retrieval::RetrievalArmConfig;
+
+    let mut records = make_many_records(65);
+    records[0] = make_skill_record("pdf-extract", "Extract text from PDF files");
+    let h = PushHarness::with_records(5_000, records.clone())?;
+    let retrieval: Vec<RetrievalSkill> = records.iter().map(RetrievalSkill::from).collect();
+
+    // Act: dual query keeps raw = "pdf-extract" while fts carries weak tag "sql".
+    let selected = select_semantic_shortlist_dual(
+        &h.store,
+        "/repo",
+        DualStage1Query {
+            raw: "pdf-extract",
+            fts: "pdf-extract sql",
+            pull_scope: false,
+            arms: RetrievalArmConfig::phase2_default(),
+        },
+        64,
+        1,
+        retrieval,
+    )
+    .map_err(|err| err.to_string())?;
+
+    // Assert: exact skill_id match against raw prompt survives weak tag enrichment.
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].key.skill_id, "pdf-extract");
+    Ok(())
+}

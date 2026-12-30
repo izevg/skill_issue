@@ -12,7 +12,9 @@ fn item(scope: &str, id: &str, lex_bps: u16) -> ShortlistCandidate {
         description: "desc".to_string(),
         keywords: vec!["sql".to_string()],
         lex_score_bps: lex_bps,
+        pre_concept_score_bps: lex_bps,
         has_raw_positive_hit: lex_bps > 0,
+        is_lexical_winner: lex_bps > 0,
     }
 }
 
@@ -163,6 +165,7 @@ fn lexical_pull_retains_raw_positive_evidence_rounded_to_zero() -> Result<(), Do
         normalize_lexical_scores("query", &[(item("global", "low", 0), evidence)], false)?;
     let expected = ShortlistCandidate {
         has_raw_positive_hit: true,
+        is_lexical_winner: true,
         ..item("global", "low", 0)
     };
     let outcome = select_shortlist(

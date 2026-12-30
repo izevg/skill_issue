@@ -129,7 +129,7 @@ fn stored_vs_vocab_token_counts(
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let vocab_raw: BTreeMap<i64, i64> = db
-        .prepare("SELECT doc, COUNT(*) FROM skills_fts_vocab GROUP BY doc")?
+        .prepare("SELECT doc, COUNT(*) FROM skills_fts_vocab WHERE col != 'analysis' GROUP BY doc")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let mut expected: BTreeMap<i64, i64> = stored.keys().map(|&doc| (doc, 0)).collect();
@@ -207,7 +207,7 @@ fn populated_v2_upgrade_matches_the_complete_clean_v5_catalog() -> TestResult {
     let expected = inspect_canonical_schema(&Connection::open(clean.path())?)?;
     let (stored_counts, expected_counts) = stored_vs_vocab_token_counts(&db)?;
     // Assert
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert_eq!(actual, expected);
     assert_eq!(stored_counts, expected_counts);
     assert_eq!(stored_counts.values().copied().collect::<Vec<_>>(), [7]);

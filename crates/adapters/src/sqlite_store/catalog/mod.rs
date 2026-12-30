@@ -21,7 +21,7 @@ use skill_issue_domain::{
 
 use super::{rows, sql_error};
 
-pub(super) use lexical::query_scoped;
+pub(super) use lexical::query_scoped_dual;
 use lexical::ranked_visible_winners;
 pub(in crate::sqlite_store) use publish::backfill_indexed_token_counts;
 pub(super) use publish::{persist_publication, publish};
@@ -297,6 +297,15 @@ pub(super) fn revision(db: &Connection) -> Result<u64, ApplicationError> {
         "SELECT revision FROM catalog_meta WHERE singleton = 1",
         [],
         |row| row.get(0),
+    )
+    .map_err(sql_error)
+}
+
+pub(super) fn analyzer_versions(db: &Connection) -> Result<(String, String), ApplicationError> {
+    db.query_row(
+        "SELECT analyzer_version, glossary_version FROM catalog_meta WHERE singleton = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .map_err(sql_error)
 }

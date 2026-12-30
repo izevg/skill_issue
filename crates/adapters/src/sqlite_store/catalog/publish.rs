@@ -4,10 +4,12 @@ use rusqlite::{Connection, params};
 use skill_issue_application::{
     ApplicationError,
     ports::{
-        CatalogPublishOutcome, CatalogPublishRequest, IndexedSkillRecord, RootKind, ScopedSkillRoot,
+        CatalogPublishOutcome, CatalogPublishRequest, IndexedSkillRecord, LexicalAnalyzerPort,
+        RootKind, ScopedSkillRoot,
     },
 };
 use skill_issue_domain::{
+    retrieval::{ANALYZER_VERSION, DocumentTextFields, GLOSSARY_VERSION},
     safety::SkillIssueSeverity,
     session::{CatalogEntry, TransitionOutcome},
 };
@@ -55,8 +57,15 @@ pub(in crate::sqlite_store) fn publish(
         .map(projection::write)
         .transpose()?;
     db.execute(
-        "UPDATE catalog_meta SET alias_set_digest = ?1, overlay_json = ?2 WHERE singleton = 1",
-        params![request.alias_set_digest, overlay],
+        "UPDATE catalog_meta
+         SET alias_set_digest = ?1, overlay_json = ?2, analyzer_version = ?3, glossary_version = ?4
+         WHERE singleton = 1",
+        params![
+            request.alias_set_digest,
+            overlay,
+            ANALYZER_VERSION,
+            GLOSSARY_VERSION
+        ],
     )
     .map_err(sql_error)?;
     persist_publication(db, &registry, now)?;
@@ -82,14 +91,19 @@ fn replace_index(
     insert_issues(db, request, now)
 }
 
-const TOKEN_SCAN: &str = "SELECT doc FROM skills_fts_vocab";
+const TOKEN_SCAN: &str = "SELECT doc, col FROM skills_fts_vocab";
 
 fn indexed_token_counts(db: &Connection) -> Result<BTreeMap<i64, u32>, ApplicationError> {
     // The instance vocabulary is term-ordered, so grouping in SQL would sort it.
+    // Count only the five canonical content columns so auxiliary `analysis` tokens leave `dl` invariant.
     let mut counts = BTreeMap::<i64, u32>::new();
     let mut scan = db.prepare(TOKEN_SCAN).map_err(sql_error)?;
     let mut docs = scan.query([]).map_err(sql_error)?;
     while let Some(row) = docs.next().map_err(sql_error)? {
+        let col: String = row.get(1).map_err(sql_error)?;
+        if col == "analysis" {
+            continue;
+        }
         let count = counts.entry(row.get(0).map_err(sql_error)?).or_default();
         *count = count
             .checked_add(1)
@@ -185,6 +199,24 @@ fn insert_root(db: &Connection, root: &ScopedSkillRoot, now: u64) -> Result<(), 
     Ok(())
 }
 
+fn prepare_skill_analysis(
+    row: &IndexedSkillRecord,
+    words: &str,
+    headings_text: &str,
+    body: &str,
+) -> Result<String, ApplicationError> {
+    let analyzer = crate::lexical::Phase2LexicalAnalyzer::shared()?;
+    Ok(analyzer
+        .analyze_document(&DocumentTextFields {
+            name: &row.name,
+            description: &row.description,
+            keywords: words,
+            headings: headings_text,
+            body,
+        })
+        .encoded_analysis_text)
+}
+
 fn insert_skill(
     db: &Connection,
     row: &IndexedSkillRecord,
@@ -210,6 +242,8 @@ fn insert_skill(
     } else {
         row.governance.text_digest.as_str()
     };
+    let headings_text = text.headings.join(" ");
+    let analysis_text = prepare_skill_analysis(row, &words, &headings_text, &text.body)?;
     let evidence_status = row.governance.evidence_status.map(|s| s.as_str());
     db.execute(
         "INSERT INTO skills (scope_root_id, skill_id, rel_path, canonical_dir, name, description,
@@ -217,9 +251,10 @@ fn insert_skill(
             is_active, is_recommendable, content_fingerprint, file_sha256, body_bytes,
             search_keywords, token_estimate, resources_json, is_pinned, is_muted, mtime_ns,
             indexed_at_ms, search_headings, search_body, heading_index_json,
-            text_digest, roles_json, domain, aliases_json, overlay_status, evidence_status)
+            text_digest, roles_json, domain, aliases_json, overlay_status, evidence_status,
+            search_analysis)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20, ?21, ?22, 0, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
+            ?17, ?18, ?19, ?20, ?21, ?22, 0, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
         params![
             row.key.scope_root_id,
             row.key.skill_id,
@@ -244,7 +279,7 @@ fn insert_skill(
             row.pinned,
             row.muted,
             now,
-            text.headings.join(" "),
+            headings_text,
             text.body,
             encode(&text.headings)?,
             text_digest,
@@ -252,7 +287,8 @@ fn insert_skill(
             row.governance.domain,
             encode(&row.governance.effective_aliases)?,
             row.governance.overlay_status.as_str(),
-            evidence_status
+            evidence_status,
+            analysis_text
         ],
     )
     .map_err(sql_error)?;

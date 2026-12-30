@@ -48,6 +48,12 @@
       "THM-OVL-02-QUARANTINE",
       "THM-OVL-03-FACET-INV",
       "THM-OVL-04-EVIDENCE-STALE"
+    ],
+    "retrieval/phase2_lexical.smt2": [
+      "THM-P2-CONCEPT-BOUND",
+      "THM-P2-NO-LEX-EVICT",
+      "THM-P2-DELIVERY-INV",
+      "THM-P2-DRIFT-ISO"
     ]
   },
   "py_obligations": {
@@ -141,6 +147,17 @@
       {"id": "NEG-OVL-04: role mapped to workflow_only alters Stage 1 eligibility", "expected": "sat"},
       {"id": "WIT-OVL-01: valid overlay activates while preserving delivery_identity", "expected": "sat"},
       {"id": "WIT-OVL-02: resource-only update preserves text_digest alias binding", "expected": "sat"}
+    ],
+    "retrieval/phase2_lexical_proofs.py": [
+      {"id": "THM-P2-01: deduplicated bounded concept signal enforces evidence precedence and caps", "expected": "unsat"},
+      {"id": "THM-P2-02: derived pre-concept lexical winner prevents project-scope concept eviction", "expected": "unsat"},
+      {"id": "THM-P2-03: analyzer and glossary version bumps preserve delivery_identity", "expected": "unsat"},
+      {"id": "THM-P2-04: topic drift reset threshold is invariant to retrieval arm toggles", "expected": "unsat"},
+      {"id": "NEG-P2-01: uncapped concept sum exceeds 7500 bps bound", "expected": "sat"},
+      {"id": "NEG-P2-02: missing lexical partition lets concept-only hit evict lexical winner", "expected": "sat"},
+      {"id": "NEG-P2-03: hashing analyzer_version into delivery_identity breaks delivered suppression", "expected": "sat"},
+      {"id": "NEG-P2-04: project bonus in lexical predicate lets concept-only project row evict lex-63", "expected": "sat"},
+      {"id": "WIT-P2-01: concept-only candidates enter remaining slots when |L| < K", "expected": "sat"}
     ]
   }
 }

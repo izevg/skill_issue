@@ -134,7 +134,7 @@ fn topic_hashes(
     privacy: &EndpointPrivacyPolicy,
     cache: &dyn crate::ports::ScorerCachePort,
 ) -> Vec<String> {
-    use skill_issue_domain::retrieval::{redact_secrets, tokenize_query};
+    use skill_issue_domain::retrieval::{redact_secrets, tokenize_topic_drift};
     use std::collections::BTreeMap;
 
     let scope = req.session.canonical_bound_scope_key();
@@ -146,7 +146,7 @@ fn topic_hashes(
         .filter(|_| privacy.allow_dialogue_history);
     let mut counts = BTreeMap::new();
     for text in std::iter::once(req.prompt.as_str()).chain(dialogue) {
-        for token in tokenize_query(&redact_secrets(text, &secrets)) {
+        for token in tokenize_topic_drift(&redact_secrets(text, &secrets)) {
             *counts.entry(token).or_insert(0_usize) += 1;
         }
     }

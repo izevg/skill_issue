@@ -1,0 +1,410 @@
+{
+  "glossary_version": "en-ru-concepts-v1",
+  "concepts": [
+    {
+      "id": "dbmigration",
+      "weight_bps": 2200,
+      "direct": [
+        "migration", "migrations", "migrate", "alembic", "flyway", "schema migration",
+        "миграция", "миграции", "миграцию", "миграций", "миграцией", "мигрировать"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "rollback",
+      "weight_bps": 2200,
+      "direct": [
+        "rollback", "rollbacks", "revert",
+        "откат", "отката", "откатить", "откатом"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "database",
+      "weight_bps": 1800,
+      "direct": [
+        "database", "databases", "postgres", "postgresql", "sqlite", "mysql", "sql",
+        "база", "базы", "базу", "базе", "база данных", "базы данных", "базу данных",
+        "базе данных", "субд", "постгрес", "бд", "sql запрос", "sql запросы"
+      ],
+      "conditional": [
+        "table", "tables",
+        "таблица", "таблицы", "таблицу", "таблице", "таблиц", "таблицей"
+      ],
+      "context_cues": [
+        "sql", "postgres", "postgresql", "sqlite", "mysql", "schema", "migration", "migrations",
+        "query", "queries", "index", "indexes", "join", "select", "alter", "drop", "foreign",
+        "база", "базы", "базу", "бд", "субд", "миграция", "миграции", "миграцию",
+        "запрос", "запросы", "запросов", "индекс", "индексы", "схема", "схемы", "постгрес"
+      ],
+      "negative_cues": ["not sql", "без sql"]
+    },
+    {
+      "id": "spreadsheet",
+      "weight_bps": 2200,
+      "direct": [
+        "xlsx", "xls", "ods", "excel", "spreadsheet", "spreadsheets", "workbook", "worksheet",
+        "pivot table", "csv",
+        "эксель", "электронная таблица", "электронные таблицы", "сводная таблица",
+        "сводную таблицу", "сводной таблицы"
+      ],
+      "conditional": [
+        "table", "tables",
+        "таблица", "таблицы", "таблицу", "таблице", "таблиц", "таблицей"
+      ],
+      "context_cues": [
+        "excel", "xlsx", "xls", "ods", "csv", "spreadsheet", "workbook", "worksheet",
+        "pivot", "formula", "formulas", "cell", "cells", "sheet", "sheets",
+        "эксель", "лист", "листа", "листе", "листы", "ячейка", "ячейки", "ячеек",
+        "формула", "формулы", "формулу", "сводная", "сводной", "книга"
+      ],
+      "negative_cues": []
+    },
+    {
+      "id": "testing",
+      "weight_bps": 2000,
+      "direct": [
+        "test", "tests", "unit test", "unit tests", "integration test", "integration tests",
+        "testcontainers", "vitest", "pytest", "playwright", "mutation testing", "stryker", "e2e",
+        "regression test", "тест", "тесты", "тестов", "тестами", "тесте", "тестирование",
+        "тестировать", "автотест", "автотесты", "юнит", "покрытие тестами", "регрессионный тест"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "errordiag",
+      "weight_bps": 1900,
+      "direct": [
+        "error", "errors", "exception", "exceptions", "stack trace", "traceback",
+        "ошибка", "ошибки", "ошибку", "ошибок", "ошибкой", "исключение", "исключения", "стектрейс"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "docker",
+      "weight_bps": 2100,
+      "direct": [
+        "docker", "dockerfile", "docker compose", "container", "containers", "containerize",
+        "докер", "докере", "докера", "контейнер", "контейнеры", "контейнеров",
+        "контейнерах", "контейнеризация"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "kubernetes",
+      "weight_bps": 2200,
+      "direct": [
+        "kubernetes", "k8s", "helm", "kubectl", "ingress", "statefulset", "daemonset",
+        "кубернетес", "кубер", "хелм", "поды", "деплоймент", "кластер кубернетес"
+      ],
+      "conditional": ["cluster", "pod", "pods", "кластер", "под"],
+      "context_cues": [
+        "k8s", "kubernetes", "helm", "kubectl", "ingress", "namespace", "manifest",
+        "кубер", "кубернетес", "хелм", "манифест", "деплой"
+      ],
+      "negative_cues": []
+    },
+    {
+      "id": "cibuild",
+      "weight_bps": 1800,
+      "direct": [
+        "github actions", "ci pipeline", "workflow", "continuous integration", "release pipeline",
+        "пайплайн", "пайплайна", "сборка", "сборки", "релиз", "релиза", "деплой", "деплоя",
+        "линтер", "линтера"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "uimotion",
+      "weight_bps": 2200,
+      "direct": [
+        "animation", "animations", "transition", "transitions", "microinteraction",
+        "microinteractions", "spring physics", "gesture", "gestures", "drag and drop",
+        "reduced motion", "keyframes", "easing", "svg animation",
+        "анимация", "анимации", "анимацию", "анимаций", "плавность", "плавный", "плавные",
+        "плавная", "переходы", "переходов", "микровзаимодействие", "микровзаимодействия",
+        "жесты", "жестов", "перетаскивание", "перетаскивания", "пружинная анимация"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": [
+        "disable motion", "disable animation", "disable animations", "no animation",
+        "no motion", "turn off animation", "remove animation",
+        "отключи анимацию", "отключить анимацию", "без анимации", "без анимаций",
+        "убери анимацию", "убрать анимацию", "выключи анимацию"
+      ]
+    },
+    {
+      "id": "uicomponents",
+      "weight_bps": 1800,
+      "direct": [
+        "frontend", "responsive layout", "mobile layout", "design system", "ui component",
+        "copywriting", "typography", "css grid",
+        "интерфейс", "интерфейса", "верстка", "верстку", "верстки", "адаптив",
+        "адаптивная верстка", "мобильная верстка", "дизайн система", "макет", "типографика"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "accessibility",
+      "weight_bps": 2100,
+      "direct": [
+        "accessibility", "a11y", "wcag", "color contrast", "keyboard navigation",
+        "screen reader", "aria", "focus ring",
+        "доступность", "доступности", "контраст", "контрастность", "контрастности",
+        "навигация с клавиатуры", "скринридер", "фокус клавиатуры"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "docsword",
+      "weight_bps": 1900,
+      "direct": [
+        "docx", "word document", "ooxml",
+        "ворд", "документ", "документы", "документа", "документ word", "документ docx"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "pdfdocs",
+      "weight_bps": 2100,
+      "direct": [
+        "pdf", "pdf extract", "pdf merge", "pdf form",
+        "пдф", "пдф файл", "извлечь из пдф"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "securityforensics",
+      "weight_bps": 2200,
+      "direct": [
+        "digital forensics", "disk image", "memory dump", "forensic", "forensics",
+        "incident response", "artifact analysis", "metadata analysis",
+        "форензика", "форензики", "криминалистика", "образ диска", "дамп памяти",
+        "метаданные", "метаданных", "расследование инцидента", "аудит безопасности"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "networkpcap",
+      "weight_bps": 2200,
+      "direct": [
+        "pcap", "pcapng", "wireshark", "tcpdump", "packet capture", "network traffic",
+        "protocol analysis",
+        "трафик", "трафика", "сетевой трафик", "дамп трафика", "перехват пакетов",
+        "анализ пакетов", "анализ трафика", "сниффер"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "reverseeng",
+      "weight_bps": 2200,
+      "direct": [
+        "reverse engineering", "disassemble", "disassembly", "decompile", "binary analysis",
+        "ghidra", "radare", "elf binary",
+        "реверс инжиниринг", "дизассемблирование", "дизассемблировать",
+        "декомпиляция", "анализ бинарника", "бинарник", "бинарный файл"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "gitops",
+      "weight_bps": 1900,
+      "direct": [
+        "git", "git worktree", "rebase", "cherry-pick", "pull request", "code review",
+        "merge conflict", "git bisect",
+        "гит", "ветка", "ветки", "ветку", "слияние", "ребейз", "коммит", "коммиты",
+        "коммитов", "пул реквест", "ревью кода", "код ревью", "конфликт слияния"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "architecture",
+      "weight_bps": 2000,
+      "direct": [
+        "hexagonal architecture", "clean architecture", "domain driven design", "ddd",
+        "архитектура", "архитектуру", "архитектуры", "гексагональная архитектура",
+        "рефакторинг", "рефакторинга"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "formalverify",
+      "weight_bps": 2200,
+      "direct": [
+        "formal verification", "model checking", "tla+", "tlc", "lean 4", "z3",
+        "deadlock", "race condition",
+        "формальная верификация", "проверка моделей", "дедлок", "гонка данных"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "performance",
+      "weight_bps": 2000,
+      "direct": [
+        "profiling", "flamegraph", "benchmark", "latency", "memory leak", "peak rss",
+        "throughput", "caching",
+        "профилирование", "профилировать", "бенчмарк", "бенчмарки", "латентность",
+        "задержка", "задержки", "утечка памяти", "утечку памяти", "производительность",
+        "производительности", "оптимизация", "оптимизацию", "кэширование"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "statistics",
+      "weight_bps": 2100,
+      "direct": [
+        "hypothesis test", "regression", "bayesian", "p-value", "confidence interval",
+        "panel data", "statsmodels", "time series", "causal inference", "pymc",
+        "статистика", "статистики", "регрессия", "регрессии", "регрессию",
+        "гипотеза", "гипотезы", "байесовский", "доверительный интервал",
+        "временные ряды", "временных рядов"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "financeportfolio",
+      "weight_bps": 2100,
+      "direct": [
+        "portfolio", "asset allocation", "rebalancing", "bonds", "etf", "sharpe ratio",
+        "cvar", "monte carlo", "xirr", "cagr", "volatility",
+        "портфель", "портфеля", "портфеле", "облигации", "облигаций", "облигациями",
+        "ребалансировка", "ребалансировку", "диверсификация", "волатильность", "доходность"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "familybudget",
+      "weight_bps": 2100,
+      "direct": [
+        "household budget", "personal finance", "savings goal", "emergency fund",
+        "debt payoff", "expense tracking",
+        "семейный бюджет", "семейного бюджета", "личный бюджет", "расходы семьи",
+        "накопления", "подушка безопасности", "погашение долгов", "долги"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "fundamentalinvest",
+      "weight_bps": 2100,
+      "direct": [
+        "dcf", "valuation", "earnings", "cash flow", "dividends", "investment memo",
+        "equity research", "balance sheet",
+        "оценка бизнеса", "эмитент", "эмитента", "дивиденды", "дивидендов",
+        "денежный поток", "мультипликаторы", "инвестиционный мемо"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "macroecon",
+      "weight_bps": 2100,
+      "direct": [
+        "macroeconomics", "inflation", "interest rate", "central bank", "svar", "bvar",
+        "impulse response", "monetary policy",
+        "макроэкономика", "макроэкономики", "инфляция", "инфляции", "ключевая ставка",
+        "центробанк", "денежная политика", "макросценарии"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "rustlang",
+      "weight_bps": 1800,
+      "direct": [
+        "rust", "cargo", "clippy", "borrow checker", "rusqlite", "crate",
+        "раст", "расте", "карго", "крейт"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "pythonlang",
+      "weight_bps": 1800,
+      "direct": [
+        "python", "pydantic", "fastapi", "pandas", "numpy", "ruff",
+        "питон", "питоне", "пандас"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "typescript",
+      "weight_bps": 1800,
+      "direct": [
+        "typescript", "javascript", "react", "nextjs", "nestjs", "eslint",
+        "тайпскрипт", "джаваскрипт", "реакт"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "websearch",
+      "weight_bps": 1900,
+      "direct": [
+        "web search", "tavily", "crawl site", "monitor webpage", "enrich crm",
+        "веб поиск", "найти в интернете", "поиск в интернете", "мониторинг сайта",
+        "исследование рынка"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    },
+    {
+      "id": "mobileemu",
+      "weight_bps": 2100,
+      "direct": [
+        "ios simulator", "android emulator", "adb", "xcodebuild", "avd",
+        "симулятор ios", "эмулятор андроид", "андроид эмулятор", "мобильное приложение"
+      ],
+      "conditional": [],
+      "context_cues": [],
+      "negative_cues": []
+    }
+  ]
+}

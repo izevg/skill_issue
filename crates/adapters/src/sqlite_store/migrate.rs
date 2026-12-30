@@ -1,21 +1,23 @@
-//! Versioned SQLite schema migrations (v1 -> v2 -> v3 -> v4 -> v5 -> v6) and verified WAL/VACUUM cleanup (`R03`, `R04`, `R05`).
+//! Versioned SQLite schema migrations (v1 -> v2 -> v3 -> v4 -> v5 -> v6 -> v7) and verified WAL/VACUUM cleanup (`R03`, `R04`, `R05`).
 
-use rusqlite::{Connection, ErrorCode};
-use skill_issue_application::ApplicationError;
+use rusqlite::{Connection, ErrorCode, params};
+use skill_issue_application::{ApplicationError, ports::LexicalAnalyzerPort};
+use skill_issue_domain::retrieval::{ANALYZER_VERSION, DocumentTextFields, GLOSSARY_VERSION};
 
 use super::{SqliteStore, session, sql_error};
+use crate::lexical::Phase2LexicalAnalyzer;
 
 pub(super) fn run(db: &Connection, now_ms: i64) -> Result<(), ApplicationError> {
     let version = db
         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
         .map_err(sql_error)?;
-    if version > 6 {
+    if version > 7 {
         return Err(ApplicationError::StoreUnavailable(format!(
             "Unsupported SQLite schema version {version}"
         )));
     }
     if version == 0 {
-        return init_v6_schema(db);
+        return init_v7_schema(db);
     }
     upgrade(db, version, now_ms)
 }
@@ -25,15 +27,30 @@ fn upgrade(db: &Connection, version: u32, now_ms: i64) -> Result<(), Application
     if version < 5 {
         migrate_v5(db, now_ms.cast_unsigned())?;
     }
+    upgrade_v6_and_v7(db, version)
+}
+
+fn upgrade_v6_and_v7(db: &Connection, version: u32) -> Result<(), ApplicationError> {
     if version < 6 {
         migrate_v6(db)?;
-    } else if db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('catalog_meta') WHERE name = 'overlay_json')",
-        [], |row| row.get::<_, bool>(0),
-    ).map_err(sql_error)? {
+    } else if missing_overlay_column(db)? {
         migrate_preview_overlay(db)?;
     }
+    if version < 7 {
+        migrate_v7(db)?;
+    } else {
+        ensure_current_analysis(db)?;
+    }
     Ok(())
+}
+
+fn missing_overlay_column(db: &Connection) -> Result<bool, ApplicationError> {
+    db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('catalog_meta') WHERE name = 'overlay_json')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(sql_error)
 }
 
 fn upgrade_legacy(db: &Connection, version: u32, now_ms: i64) -> Result<(), ApplicationError> {
@@ -108,10 +125,15 @@ pub(super) fn try_finish_cleanup(store: &SqliteStore) -> Result<bool, Applicatio
     Ok(true)
 }
 
-fn init_v6_schema(db: &Connection) -> Result<(), ApplicationError> {
+fn init_v7_schema(db: &Connection) -> Result<(), ApplicationError> {
     db.execute_batch(include_str!("schema.sql"))
         .map_err(sql_error)?;
-    db.execute_batch("PRAGMA user_version = 6;")
+    db.execute(
+        "UPDATE catalog_meta SET analyzer_version = ?1, glossary_version = ?2 WHERE singleton = 1",
+        params![ANALYZER_VERSION, GLOSSARY_VERSION],
+    )
+    .map_err(sql_error)?;
+    db.execute_batch("PRAGMA user_version = 7;")
         .map_err(sql_error)
 }
 
@@ -269,4 +291,116 @@ fn migrate_v6(db: &Connection) -> Result<(), ApplicationError> {
          PRAGMA user_version = 6;",
     )
     .map_err(sql_error)
+}
+
+fn migrate_v7(db: &Connection) -> Result<(), ApplicationError> {
+    db.execute_batch(
+        "ALTER TABLE catalog_meta ADD COLUMN analyzer_version TEXT NOT NULL DEFAULT '';
+         ALTER TABLE catalog_meta ADD COLUMN glossary_version TEXT NOT NULL DEFAULT '';
+         ALTER TABLE skills ADD COLUMN search_analysis TEXT NOT NULL DEFAULT '';
+         DROP TRIGGER IF EXISTS trg_skills_fts_insert;
+         DROP TRIGGER IF EXISTS trg_skills_fts_update;
+         DROP TRIGGER IF EXISTS trg_skills_fts_delete;
+         DROP TABLE IF EXISTS skills_fts_vocab;
+         DROP TABLE IF EXISTS skills_fts;
+         CREATE VIRTUAL TABLE skills_fts USING fts5(
+             scope_root_id UNINDEXED,
+             skill_id UNINDEXED,
+             name,
+             description,
+             keywords,
+             headings,
+             body_text,
+             analysis,
+             tokenize = 'unicode61 remove_diacritics 2'
+         );
+         CREATE VIRTUAL TABLE skills_fts_vocab USING fts5vocab(skills_fts, instance);
+         CREATE TRIGGER trg_skills_fts_insert AFTER INSERT ON skills BEGIN
+             INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text, analysis)
+             VALUES (new.rowid_id, new.scope_root_id, new.skill_id, new.name, new.description,
+                     new.search_keywords, new.search_headings, new.search_body, new.search_analysis);
+         END;
+         CREATE TRIGGER trg_skills_fts_update AFTER UPDATE OF scope_root_id, skill_id, name, description, search_keywords, search_headings, search_body, search_analysis ON skills BEGIN
+             DELETE FROM skills_fts WHERE rowid = old.rowid_id;
+             INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text, analysis)
+             VALUES (new.rowid_id, new.scope_root_id, new.skill_id, new.name, new.description,
+                     new.search_keywords, new.search_headings, new.search_body, new.search_analysis);
+         END;
+         CREATE TRIGGER trg_skills_fts_delete AFTER DELETE ON skills BEGIN
+             DELETE FROM skills_fts WHERE rowid = old.rowid_id;
+         END;
+         INSERT INTO skills_fts(rowid, scope_root_id, skill_id, name, description, keywords, headings, body_text, analysis)
+         SELECT rowid_id, scope_root_id, skill_id, name, description, search_keywords, search_headings, search_body, search_analysis
+         FROM skills;
+         PRAGMA user_version = 7;",
+    )
+    .map_err(sql_error)?;
+    backfill_search_analysis(db)
+}
+
+fn ensure_current_analysis(db: &Connection) -> Result<(), ApplicationError> {
+    let (analyzer_ver, glossary_ver): (String, String) = db
+        .query_row(
+            "SELECT analyzer_version, glossary_version FROM catalog_meta WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(sql_error)?;
+    if analyzer_ver == ANALYZER_VERSION && glossary_ver == GLOSSARY_VERSION {
+        return Ok(());
+    }
+    backfill_search_analysis(db)
+}
+
+struct SkillTextRow {
+    rowid_id: i64,
+    name: String,
+    description: String,
+    keywords: String,
+    headings: String,
+    body: String,
+}
+
+fn read_skill_text_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillTextRow> {
+    Ok(SkillTextRow {
+        rowid_id: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        keywords: row.get(3)?,
+        headings: row.get(4)?,
+        body: row.get(5)?,
+    })
+}
+
+fn backfill_search_analysis(db: &Connection) -> Result<(), ApplicationError> {
+    let analyzer = Phase2LexicalAnalyzer::shared()?;
+    let skills = super::rows(
+        db,
+        "SELECT rowid_id, name, description, search_keywords, search_headings, search_body FROM skills",
+        [],
+        read_skill_text_row,
+    )?;
+    let mut update = db
+        .prepare("UPDATE skills SET search_analysis = ?1 WHERE rowid_id = ?2")
+        .map_err(sql_error)?;
+    for row in &skills {
+        let encoded = analyzer
+            .analyze_document(&DocumentTextFields {
+                name: &row.name,
+                description: &row.description,
+                keywords: &row.keywords,
+                headings: &row.headings,
+                body: &row.body,
+            })
+            .encoded_analysis_text;
+        update
+            .execute(params![encoded, row.rowid_id])
+            .map_err(sql_error)?;
+    }
+    db.execute(
+        "UPDATE catalog_meta SET analyzer_version = ?1, glossary_version = ?2 WHERE singleton = 1",
+        params![ANALYZER_VERSION, GLOSSARY_VERSION],
+    )
+    .map_err(sql_error)?;
+    Ok(())
 }

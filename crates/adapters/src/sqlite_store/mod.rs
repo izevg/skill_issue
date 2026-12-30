@@ -2,6 +2,7 @@
 
 mod admission;
 mod catalog;
+mod connection;
 mod control;
 mod feed;
 mod governance;
@@ -9,25 +10,16 @@ mod migrate;
 mod replay;
 mod session;
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use rusqlite::{Connection, TransactionBehavior};
-use skill_issue_application::{
-    ApplicationError,
-    ports::{storage::StoreResult, *},
-};
+use skill_issue_application::ports::{storage::StoreResult, *};
 use skill_issue_domain::{
     breaker::BreakerState,
     governor::TouchSet,
-    session::{CommittedTurnDecision, SessionRef, SessionRegistry, TransitionOutcome},
+    retrieval::RetrievalArmConfig,
+    session::{CommittedTurnDecision, SessionRef, SessionRegistry, SkillKey, TransitionOutcome},
 };
 
-use crate::clock::SystemClock;
 pub use control::SessionSkillSettings;
 pub use control::{
     ControlAction, ControlRequest, ControlResponse, OperationJob, OperationKind, SkillToggle,
@@ -42,9 +34,9 @@ pub use session::pk as session_primary_key;
 /// Durable SQLite state. Each operation uses its own configured connection and trusted clock.
 #[derive(Clone)]
 pub struct SqliteStore {
-    path: PathBuf,
-    busy_timeout: Duration,
-    clock: Arc<dyn ClockPort + Send + Sync>,
+    pub(super) path: PathBuf,
+    pub(super) busy_timeout: Duration,
+    pub(super) clock: Arc<dyn ClockPort + Send + Sync>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -56,145 +48,7 @@ impl std::fmt::Debug for SqliteStore {
     }
 }
 
-impl SqliteStore {
-    pub fn open(path: impl Into<PathBuf>) -> Result<Self, ApplicationError> {
-        Self::open_with_timeout_and_clock(path, Duration::from_millis(2_000), Arc::new(SystemClock))
-    }
-    pub fn open_with_timeout(
-        path: impl Into<PathBuf>,
-        busy_timeout: Duration,
-    ) -> Result<Self, ApplicationError> {
-        Self::open_with_timeout_and_clock(path, busy_timeout, Arc::new(SystemClock))
-    }
-    pub fn open_with_clock(
-        path: impl Into<PathBuf>,
-        clock: Arc<dyn ClockPort + Send + Sync>,
-    ) -> Result<Self, ApplicationError> {
-        Self::open_with_timeout_and_clock(path, Duration::from_millis(2_000), clock)
-    }
-
-    pub fn open_with_timeout_and_clock(
-        path: impl Into<PathBuf>,
-        busy_timeout: Duration,
-        clock: Arc<dyn ClockPort + Send + Sync>,
-    ) -> Result<Self, ApplicationError> {
-        let path = path.into();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|error| ApplicationError::StoreUnavailable(error.to_string()))?;
-        }
-        let store = Self {
-            path,
-            busy_timeout,
-            clock,
-        };
-        store.write(|db| {
-            let now_ms = store.now_i64();
-            migrate::run(db, now_ms)?;
-            session::recover(db, now_ms)
-        })?;
-        migrate::try_finish_cleanup(&store)?;
-        Ok(store)
-    }
-
-    /// True while post-migration VACUUM/WAL-truncate cleanup is still pending (`R03`).
-    pub fn cleanup_pending(&self) -> Result<bool, ApplicationError> {
-        self.read(migrate::pending_cleanup)
-    }
-
-    /// Retries pending VACUUM/WAL-truncate cleanup, returning true once complete (`R03`).
-    pub fn finish_pending_cleanup(&self) -> Result<bool, ApplicationError> {
-        migrate::try_finish_cleanup(self)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub(super) fn now_ms(&self) -> u64 {
-        self.clock.now_ms()
-    }
-
-    pub(super) fn now_i64(&self) -> i64 {
-        i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX)
-    }
-
-    fn connect(&self) -> Result<Connection, ApplicationError> {
-        let db = Connection::open(&self.path).map_err(sql_error)?;
-        db.busy_timeout(self.busy_timeout).map_err(sql_error)?;
-        let mode: String = db
-            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-            .map_err(sql_error)?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(ApplicationError::StoreUnavailable(
-                "SQLite did not enable WAL".into(),
-            ));
-        }
-        db.execute_batch(
-            "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
-             PRAGMA temp_store = MEMORY; PRAGMA wal_autocheckpoint = 1000;",
-        )
-        .map_err(sql_error)?;
-        #[cfg(test)]
-        catalog::observe_queries(&db);
-        Ok(db)
-    }
-
-    fn transaction<T>(
-        &self,
-        behavior: TransactionBehavior,
-        op: impl FnOnce(&Connection) -> Result<T, ApplicationError>,
-    ) -> Result<T, ApplicationError> {
-        let mut conn = self.connect()?;
-        let tx = conn
-            .transaction_with_behavior(behavior)
-            .map_err(sql_error)?;
-        let result = op(&tx)?;
-        tx.commit().map_err(sql_error)?;
-        Ok(result)
-    }
-
-    fn write<T>(
-        &self,
-        op: impl FnOnce(&Connection) -> Result<T, ApplicationError>,
-    ) -> Result<T, ApplicationError> {
-        self.transaction(TransactionBehavior::Immediate, op)
-    }
-
-    fn read<T>(
-        &self,
-        op: impl FnOnce(&Connection) -> Result<T, ApplicationError>,
-    ) -> Result<T, ApplicationError> {
-        self.transaction(TransactionBehavior::Deferred, op)
-    }
-
-    fn read_at_revision<T>(
-        &self,
-        revision: u64,
-        op: impl FnOnce(&Connection) -> StoreResult<T>,
-    ) -> StoreResult<T> {
-        self.read(|db| {
-            if catalog::revision(db)? != revision {
-                return Err(ApplicationError::SessionBindingConflict(
-                    "Catalog revision changed".into(),
-                ));
-            }
-            op(db)
-        })
-    }
-}
-
 use governance::{decode, encode, rows, sql_error};
-
-impl SqliteStore {
-    fn write_at<A, R>(
-        &self,
-        arg: &A,
-        op: fn(&Connection, &A, i64) -> Result<R, ApplicationError>,
-    ) -> Result<R, ApplicationError> {
-        self.write(|db| op(db, arg, self.now_i64()))
-    }
-}
 
 impl StateStorePort for SqliteStore {
     fn record_runtime_telemetry(
@@ -367,7 +221,17 @@ impl StateStorePort for SqliteStore {
         project_root: &str,
         query: &str,
     ) -> StoreResult<Vec<LexicalCandidateHit>> {
-        self.read(|db| catalog::query_scoped(db, project_root, query, true))
+        self.query_lexical_candidates_with_arms(project_root, query, RetrievalArmConfig::default())
+    }
+
+    fn query_lexical_candidates_with_arms(
+        &self,
+        project_root: &str,
+        query: &str,
+        arms: RetrievalArmConfig,
+    ) -> StoreResult<Vec<LexicalCandidateHit>> {
+        let dual = DualLexicalQuery::plain(query, arms, false);
+        self.read(|db| catalog::query_scoped_dual(db, project_root, dual))
     }
 
     fn query_lexical_candidates_at_revision(
@@ -376,8 +240,21 @@ impl StateStorePort for SqliteStore {
         query: &str,
         expected_revision: u64,
     ) -> StoreResult<Vec<LexicalCandidateHit>> {
+        self.query_lexical_candidates_dual_at_revision(
+            project_root,
+            DualLexicalQuery::plain(query, RetrievalArmConfig::default(), false),
+            expected_revision,
+        )
+    }
+
+    fn query_lexical_candidates_dual_at_revision(
+        &self,
+        project_root: &str,
+        query: DualLexicalQuery<'_>,
+        expected_revision: u64,
+    ) -> StoreResult<Vec<LexicalCandidateHit>> {
         self.read_at_revision(expected_revision, |db| {
-            catalog::query_scoped(db, project_root, query, true)
+            catalog::query_scoped_dual(db, project_root, query)
         })
     }
 
@@ -395,9 +272,15 @@ impl StateStorePort for SqliteStore {
         query: &str,
         expected_revision: u64,
     ) -> StoreResult<Vec<LexicalCandidateHit>> {
-        self.read_at_revision(expected_revision, |db| {
-            catalog::query_scoped(db, project_root, query, false)
-        })
+        self.query_lexical_candidates_dual_at_revision(
+            project_root,
+            DualLexicalQuery::plain(query, RetrievalArmConfig::default(), true),
+            expected_revision,
+        )
+    }
+
+    fn load_analyzer_versions(&self) -> StoreResult<(String, String)> {
+        self.read(catalog::analyzer_versions)
     }
 
     fn load_skill_record(
@@ -432,7 +315,7 @@ impl StateStorePort for SqliteStore {
         &self,
         project_root: &str,
         revision: u64,
-        keys: &[skill_issue_domain::session::SkillKey],
+        keys: &[SkillKey],
     ) -> StoreResult<Vec<IndexedSkillRecord>> {
         self.read_at_revision(revision, |db| catalog::hydrate(db, project_root, keys))
     }

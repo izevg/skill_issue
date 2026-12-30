@@ -1,11 +1,113 @@
 //! Domain transition evaluation shared by session storage adapters.
 
 use skill_issue_domain::{
-    governor::SkipReason,
-    session::{EventReceipt, SessionRef, SessionRegistry, TransitionOutcome},
+    activation::PolicyParams,
+    governor::{InvocationConfig, SkipReason},
+    session::{
+        BindingStatus, DeliveryChannel, EventReceipt, FocusSnapshot, ScoreObservation, SessionRef,
+        SessionRegistry, SkillKey, TransitionOutcome,
+    },
 };
 
+use super::super::system::GlobalConfig;
 use crate::ApplicationError;
+
+/// Controls that must stay stable for acknowledgment suppression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticControls {
+    /// Effective activation thresholds and recommendation caps.
+    pub activation: PolicyParams,
+    /// Governor profile and effective limits.
+    pub invocation: InvocationConfig,
+    /// EMA smoothing weight.
+    pub ema_alpha_bps: u16,
+    /// Maximum shortlisted candidate count.
+    pub shortlist_max: usize,
+    /// Rendering budget for judge state.
+    pub state_max_chars: usize,
+}
+
+impl From<&GlobalConfig> for SemanticControls {
+    fn from(config: &GlobalConfig) -> Self {
+        Self {
+            activation: config.policy,
+            invocation: config.invocation,
+            ema_alpha_bps: config.ema_alpha_bps,
+            shortlist_max: config.shortlist_max,
+            state_max_chars: config.state_max_chars,
+        }
+    }
+}
+
+/// Persisted complete-semantic anchor governing `StableAck` eligibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticAnchor {
+    /// Context generation when the anchor was established.
+    pub generation: u64,
+    /// Catalog revision when the anchor was established.
+    pub catalog_revision: u64,
+    /// Privacy policy revision when the anchor was established.
+    pub policy_revision: u32,
+    /// Canonical endpoint identity that produced the complete semantic score.
+    pub endpoint_key: String,
+    /// Relevant product controls at the time of the complete observation.
+    pub controls: SemanticControls,
+    /// Non-empty versioned irreversible topic signature token hashes (`R02`).
+    pub topic_hashes: Vec<String>,
+    /// True when a later substantive prompt has not been resolved semantically.
+    pub unresolved_substantive: bool,
+}
+
+/// Persisted push debounce mark storing ONLY the irreversible versioned batch digest (`B02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebounceMark {
+    /// Session context generation.
+    pub generation: u64,
+    /// Irreversible versioned digest of the authorized batch identity (zero prompt text).
+    pub batch_digest: String,
+    /// Timestamp when the batch was admitted.
+    pub admitted_ms: u64,
+}
+
+/// Compact view of one binding inside a verified current session generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingSnapshot {
+    /// Versioned scoped skill key.
+    pub key: SkillKey,
+    /// Binding lifecycle status.
+    pub status: BindingStatus,
+    /// Delivery channel if verified delivered.
+    pub delivered_via: Option<DeliveryChannel>,
+    /// Latest score observation if scored.
+    pub score: Option<ScoreObservation>,
+    /// Turn sequence when last recommended.
+    pub last_recommended_turn: Option<u64>,
+    /// Armed re-entry flag.
+    pub reentry_armed: bool,
+}
+
+/// Authoritative snapshot for an exact matching `(SessionKey, ScopeKey, generation)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    /// Verified live session reference.
+    pub session: SessionRef,
+    /// Active catalog revision at read time.
+    pub catalog_revision: u64,
+    /// Highest applied turn sequence.
+    pub last_applied_turn_seq: u64,
+    /// Live unexpired strong touch snapshot.
+    pub focus: Option<FocusSnapshot>,
+    /// Exact domain material-delta flag (`pending.strong & !covered != 0`).
+    pub has_material_delta: bool,
+    /// Live weak workspace domain bitmask for Stage 1 enrichment.
+    pub weak_touch_mask: u64,
+    /// Complete semantic anchor, if any.
+    pub anchor: Option<SemanticAnchor>,
+    /// Unresolved topic drift requiring reset on the next accepted score.
+    pub reset_pending: bool,
+    /// Active bindings belonging to this exact generation.
+    pub bindings: Vec<BindingSnapshot>,
+}
 
 /// Shared metadata for session-scoped lifecycle commands.
 #[derive(Debug, Clone, PartialEq, Eq)]

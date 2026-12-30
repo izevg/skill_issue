@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 skill-issue-domain.workspace = true
 skill-issue-application.workspace = true
+aho-corasick = "1"
+rust-stemmers = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 rusqlite = { version = "0.35", features = ["bundled"] }

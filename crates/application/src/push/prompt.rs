@@ -61,10 +61,15 @@ fn select_stage1_records(
         0
     };
     let enriched = stage1_query(req, weak_used);
-    let selected = crate::scoring::key_builder::select_semantic_shortlist(
+    let selected = crate::scoring::key_builder::select_semantic_shortlist_dual(
         deps.store,
         &req.session.scope.project_root,
-        &enriched,
+        crate::scoring::key_builder::DualStage1Query {
+            raw: &req.prompt,
+            fts: &enriched,
+            pull_scope: false,
+            arms: skill_issue_domain::retrieval::RetrievalArmConfig::default(),
+        },
         env.cfg.shortlist_max,
         env.catalog_rev,
         eligible,
