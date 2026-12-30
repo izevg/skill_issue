@@ -229,6 +229,7 @@ impl CompositionEnv {
             project_key: None,
             root_path: root_dir.to_str().ok_or("Non-UTF-8 path")?.into(),
             priority: 10,
+            portable_namespace: Some("global".into()),
         };
         let lfs = ContainedLibraryFs::new(vec![root.clone()], dir.path().join("data/backups"))?
             .with_cache_dir(dir.path().join("cache"))?;

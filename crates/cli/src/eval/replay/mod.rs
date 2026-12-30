@@ -28,6 +28,7 @@ pub(super) fn run(args: Eval, carrier: Carrier) -> Result<(), Failure> {
     let local = Local::gated()?;
     let rows = load(&path, SCHEMA)?;
     let cases = replay_cases(&rows, &local, mode, args.offline, carrier)?;
+    // Each scenario runs against its own synthetic catalog. It cannot attest operator state.
     finish(mode, args.offline, &cases)
 }
 

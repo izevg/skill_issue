@@ -1,4 +1,5 @@
 mod admin;
+mod governance;
 mod host;
 mod maintenance;
 mod skills;
@@ -9,6 +10,7 @@ use crate::{
 };
 
 pub(crate) use admin::{breaker_label, doctor, index_refresh, index_status, session_status};
+pub(crate) use governance::{audit_report_json, skill_governance_fields};
 pub(crate) use host::{hook, mcp};
 pub(crate) use maintenance::ui_installer;
 pub(crate) use skills::{issue_json, load_from, repair};

@@ -59,6 +59,7 @@ pub fn test_global_config() -> GlobalConfig {
         update_auto: true,
         no_update_env: false,
         extra_roots: Vec::new(),
+        alias_overlay: Default::default(),
     }
 }
 
@@ -87,6 +88,7 @@ pub fn global_root() -> ScopedSkillRoot {
         project_key: None,
         root_path: "/home/dev/.agents".into(),
         priority: 10,
+        portable_namespace: Some("global".into()),
     }
 }
 
@@ -112,6 +114,7 @@ pub fn make_skill_record(id: &str, desc: &str) -> IndexedSkillRecord {
         token_estimate: 16,
         resource_count: 1,
         resources: Vec::new(),
+        governance: Default::default(),
     }
 }
 

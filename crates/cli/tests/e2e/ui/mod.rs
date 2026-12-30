@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::support::{Running, Sandbox, TestResult};
 
-struct Dashboard {
+pub(crate) struct Dashboard {
     child: Running,
     host: String,
     token: String,
@@ -28,7 +28,7 @@ struct Dashboard {
 }
 
 impl Dashboard {
-    fn start(sandbox: &Sandbox) -> TestResult<Self> {
+    pub(crate) fn start(sandbox: &Sandbox) -> TestResult<Self> {
         let mut command = sandbox.command();
         command.arg("ui");
         Self::from_command(command)
@@ -93,11 +93,11 @@ impl Dashboard {
         Ok(socket)
     }
 
-    fn get(&self, path: &str) -> TestResult<Http> {
+    pub(crate) fn get(&self, path: &str) -> TestResult<Http> {
         self.get_with(path, &self.token)
     }
 
-    fn get_unsigned(&self, path: &str) -> TestResult<Http> {
+    pub(crate) fn get_unsigned(&self, path: &str) -> TestResult<Http> {
         self.complete(&format!(
             "GET {path} HTTP/1.1\r\nHost: {}\r\n\r\n",
             self.host
@@ -119,7 +119,7 @@ impl Dashboard {
         Ok(BufReader::new(socket))
     }
 
-    fn wait_operation(&self, accepted: &Http) -> TestResult<Value> {
+    pub(crate) fn wait_operation(&self, accepted: &Http) -> TestResult<Value> {
         let body = accepted.json()?;
         let id = body["operation_id"]
             .as_str()
@@ -171,7 +171,7 @@ impl Dashboard {
         self.post("/api/v1/library/reindex", 1, json!({"full":full}))
     }
 
-    fn post(&self, path: &str, key: u32, body: Value) -> TestResult<Http> {
+    pub(crate) fn post(&self, path: &str, key: u32, body: Value) -> TestResult<Http> {
         self.post_json(path, key, body, "application/json")
     }
 
@@ -202,14 +202,14 @@ fn spawn_dashboard(mut command: Command) -> TestResult<(Running, BufReader<Child
     Ok((child, BufReader::new(stdout)))
 }
 
-struct Http {
-    status: u16,
+pub(crate) struct Http {
+    pub(crate) status: u16,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
 
 impl Http {
-    fn json(&self) -> TestResult<Value> {
+    pub(crate) fn json(&self) -> TestResult<Value> {
         Ok(serde_json::from_slice(&self.body)?)
     }
 }

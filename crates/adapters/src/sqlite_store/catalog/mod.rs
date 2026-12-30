@@ -39,7 +39,10 @@ pub(in crate::sqlite_store) struct ResourceData {
 #[derive(Serialize, Deserialize)]
 pub(in crate::sqlite_store) struct ResourceRow(#[serde(with = "ResourceData")] pub ResourceEntry);
 
-fn field<T: serde::de::DeserializeOwned>(row: &Row<'_>, name: &str) -> rusqlite::Result<T> {
+pub(super) fn field<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    name: &str,
+) -> rusqlite::Result<T> {
     let col = row.as_ref().column_index(name)?;
     let raw: String = row.get(col)?;
     serde_json::from_str(&raw).map_err(|err| {
@@ -56,6 +59,7 @@ fn read_record(row: &Row<'_>) -> rusqlite::Result<IndexedSkillRecord> {
         .into_iter()
         .map(|item| item.0)
         .collect::<Vec<_>>();
+    let governance = super::governance::read_governance_meta(row, metadata.priority)?;
     Ok(IndexedSkillRecord {
         key: skill_key(row)?,
         rel_path: metadata.rel_path,
@@ -77,6 +81,7 @@ fn read_record(row: &Row<'_>) -> rusqlite::Result<IndexedSkillRecord> {
         token_estimate: row.get("token_estimate")?,
         resource_count: resources.len(),
         resources,
+        governance,
     })
 }
 
@@ -140,17 +145,26 @@ pub(super) fn eligible(
     db: &Connection,
     project: &str,
 ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
+    query_winners(db, project, true)
+}
+
+pub(super) fn query_winners(
+    db: &Connection,
+    project: &str,
+    only_recommendable: bool,
+) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
     let ranked = ranked_visible_winners("s.rowid_id");
+    let filter = if only_recommendable {
+        "AND s.is_recommendable = 1"
+    } else {
+        ""
+    };
     rows(
         db,
         &format!(
-            "{ranked}
-             SELECT s.*, r.priority, r.project_key
-             FROM ranked
-             JOIN skills s USING (rowid_id)
-             JOIN skill_roots r USING (scope_root_id)
-             WHERE ranked.rank = 1 AND s.is_recommendable = 1
-             ORDER BY s.skill_id"
+            "{ranked} SELECT s.*, r.priority, r.project_key FROM ranked
+             JOIN skills s USING (rowid_id) JOIN skill_roots r USING (scope_root_id)
+             WHERE ranked.rank = 1 {filter} ORDER BY s.skill_id"
         ),
         [project],
         read_record,
@@ -227,26 +241,29 @@ fn parse_root_kind(kind: &str) -> Result<RootKind, ApplicationError> {
 
 pub(super) fn root(db: &Connection, id: &str) -> Result<Option<ScopedSkillRoot>, ApplicationError> {
     let row = db.query_row(
-        "SELECT scope_kind, project_key, root_path, priority FROM skill_roots WHERE scope_root_id = ?1", [id],
-        |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        "SELECT scope_kind, project_key, root_path, priority, portable_namespace FROM skill_roots WHERE scope_root_id = ?1", [id],
+        |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     ).optional().map_err(sql_error)?;
-    row.map(|(kind, project_key, root_path, priority)| {
-        Ok(ScopedSkillRoot {
-            scope_root_id: id.into(),
-            scope_kind: parse_root_kind(&kind)?,
-            project_key,
-            root_path,
-            priority,
-        })
-    })
+    row.map(
+        |(kind, project_key, root_path, priority, portable_namespace)| {
+            Ok(ScopedSkillRoot {
+                scope_root_id: id.into(),
+                scope_kind: parse_root_kind(&kind)?,
+                project_key,
+                root_path,
+                priority,
+                portable_namespace,
+            })
+        },
+    )
     .transpose()
 }
 
 pub(super) fn roots(db: &Connection) -> Result<Vec<ScopedSkillRoot>, ApplicationError> {
     rows(
         db,
-        "SELECT scope_root_id, scope_kind, project_key, root_path, priority FROM skill_roots
-         ORDER BY priority DESC, scope_root_id",
+        "SELECT scope_root_id, scope_kind, project_key, root_path, priority, portable_namespace
+         FROM skill_roots ORDER BY priority DESC, scope_root_id",
         [],
         |row| {
             Ok((
@@ -255,19 +272,23 @@ pub(super) fn roots(db: &Connection) -> Result<Vec<ScopedSkillRoot>, Application
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         },
     )?
     .into_iter()
-    .map(|(scope_root_id, kind, project_key, root_path, priority)| {
-        Ok(ScopedSkillRoot {
-            scope_root_id,
-            scope_kind: parse_root_kind(&kind)?,
-            project_key,
-            root_path,
-            priority,
-        })
-    })
+    .map(
+        |(scope_root_id, kind, project_key, root_path, priority, portable_namespace)| {
+            Ok(ScopedSkillRoot {
+                scope_root_id,
+                scope_kind: parse_root_kind(&kind)?,
+                project_key,
+                root_path,
+                priority,
+                portable_namespace,
+            })
+        },
+    )
     .collect()
 }
 
@@ -339,6 +360,7 @@ pub(super) fn health(db: &Connection) -> Result<StoreHealth, ApplicationError> {
         catalog_revision: revision(db)?,
         indexed_skills,
         issue_count,
+        alias_set_digest: super::governance::alias_set_digest(db)?,
     })
 }
 

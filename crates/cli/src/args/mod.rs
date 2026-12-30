@@ -1,4 +1,5 @@
 mod admin;
+mod governance;
 mod maintenance;
 mod skills;
 
@@ -6,6 +7,7 @@ use clap::{Parser, Subcommand};
 use skill_issue_harness::HarnessId;
 
 pub(crate) use admin::*;
+pub(crate) use governance::*;
 pub(crate) use maintenance::*;
 pub(crate) use skills::*;
 

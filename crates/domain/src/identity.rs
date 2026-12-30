@@ -215,6 +215,19 @@ pub fn encode_length_framed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// Validates a lowercase ASCII identifier slug (`[a-z0-9][a-z0-9._-]{0,max_len-1}`).
+pub(crate) fn is_valid_slug(text: &str, max_len: usize) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > max_len {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    first_ok
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
 /// Encodes canonical `SKILL.md` bytes and sorted `(rel_path, sha256_bytes)` manifest entries
 /// under the `skill-content-v1` framing contract. Rejects duplicate paths.
 pub fn encode_skill_content_v1(

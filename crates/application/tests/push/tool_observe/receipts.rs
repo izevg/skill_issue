@@ -52,6 +52,7 @@ fn empty_tool_id_and_configured_extra_skill_root_are_excluded_from_touch() -> Re
             project_key: None,
             root_path: "/repo/db".into(),
             priority: 50,
+            portable_namespace: None,
         });
     let (fs, clock) = (MemoryFs::default(), FixedClock::at(2_000));
     let deps = ToolObserveDeps {

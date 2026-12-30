@@ -381,6 +381,7 @@ fn m02_retire_rejects_active_session_until_idle_ttl_elapses() -> TestResult {
 fn app_paths(dir: &Path, data: &Path, cache: &Path, backups: &Path) -> AppPaths {
     AppPaths {
         config_file: dir.join("config.toml"),
+        aliases_file: dir.join("aliases.toml"),
         state_db: data.join("state.db"),
         data_dir: data.to_path_buf(),
         backups_dir: backups.to_path_buf(),

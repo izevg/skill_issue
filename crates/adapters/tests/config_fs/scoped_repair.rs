@@ -76,6 +76,7 @@ fn apply(lib: &Library, plan: &SkillRepairPlan) -> TestResult<String> {
             plan_id: Some(plan.plan_id.clone()),
             expected_sha256: Some(plan.pre_image_sha256.clone()),
             mode: RepairMode::Apply,
+            keyword_edit: None,
         },
     )?;
     match outcome {

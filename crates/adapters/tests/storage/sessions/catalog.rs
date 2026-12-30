@@ -93,6 +93,8 @@ fn sqlite_stores_and_reads_each_canonical_diagnostic_code() -> TestResult {
             entries: BTreeMap::new(),
         },
         issues_by_root: vec![("global".into(), issues.to_vec())],
+        alias_set_digest: String::new(),
+        overlay: None,
     };
 
     // Act
@@ -245,7 +247,7 @@ fn clean_v5_and_documented_ddl_match_canonically_including_predicates_and_trigge
     let doc = inspect_canonical_schema(&doc_conn)?;
     let version: u64 = clean_db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     // Assert
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert_eq!(doc, clean);
     assert!(clean.indexes["idx_one_prompt_owner"].contains("WHERE scorer_owner IS NOT NULL"));
     assert!(!clean.tables.contains_key("touch_history"));
@@ -294,6 +296,7 @@ pub(super) fn retrieval_root(
         project_key: project.map(str::to_owned),
         priority,
         root_path: dir.to_str().ok_or("Non-UTF-8 fixture path")?.into(),
+        portable_namespace: (kind == RootKind::Global).then(|| "global".into()),
     })
 }
 

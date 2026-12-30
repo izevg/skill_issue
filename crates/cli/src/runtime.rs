@@ -5,7 +5,7 @@ use std::{
 
 use skill_issue_adapters::{
     clock::SystemClock,
-    config::{AppPaths, CentralConfig},
+    config::{AppPaths, CentralAliasOverlayStore, CentralConfig},
     library_fs::ContainedLibraryFs,
     scorer_cache::SqliteScorerCache,
     sqlite_store::SqliteStore,
@@ -15,8 +15,11 @@ use skill_issue_adapters::{
 use skill_issue_application::{
     ApplicationError,
     admin::DoctorDeps,
-    library::IndexDeps,
-    ports::{ConfigPort, RootKind, ScopedSkillRoot, StateStorePort},
+    library::{AuditDeps, GovernanceAuditReport, IndexDeps, audit_library, index_library},
+    ports::{
+        AliasOverlayConfig, AliasOverlayStorePort, ConfigPort, RootKind, ScopedSkillRoot,
+        StateStorePort,
+    },
     pull::{LoadDeps, SearchDeps},
     scoring::validate_startup_config,
 };
@@ -63,15 +66,19 @@ impl Local {
         Ok(updater)
     }
 
-    fn roots(&self, global: &ScopedSkillRoot) -> Result<Vec<ScopedSkillRoot>, Failure> {
-        let mut roots = self.config.load_global_config()?.extra_roots;
+    fn roots(
+        &self,
+        global: &ScopedSkillRoot,
+    ) -> Result<(Vec<ScopedSkillRoot>, AliasOverlayConfig), Failure> {
+        let config = self.config.load_global_config()?;
+        let mut roots = config.extra_roots;
         match fs::metadata(&global.root_path) {
             Ok(metadata) if metadata.is_dir() => roots.push(global.clone()),
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        Ok(roots)
+        Ok((roots, config.alias_overlay))
     }
 }
 
@@ -82,6 +89,7 @@ pub(crate) struct Runtime {
     pub global_root: ScopedSkillRoot,
     pub roots: Vec<ScopedSkillRoot>,
     pub clock: SystemClock,
+    pub aliases: AliasOverlayConfig,
     project: String,
     cache: SqliteScorerCache,
     scorer: SystemOneClient,
@@ -95,40 +103,52 @@ impl Runtime {
             project_key: None,
             root_path: path_text(&local.paths.global_skill_root)?,
             priority: 10,
+            portable_namespace: Some("global".into()),
         };
-        let roots = local.roots(&global_root)?;
+        let store = SqliteStore::open(&local.paths.state_db)?;
+        let project = path_text(&current_project()?)?;
+        Self::compose(local, store, global_root, project)
+    }
+
+    pub fn refresh(&self) -> Result<Self, Failure> {
+        Self::compose(
+            self.local.clone(),
+            self.store.clone(),
+            self.global_root.clone(),
+            self.project.clone(),
+        )
+    }
+
+    fn compose(
+        local: Local,
+        store: SqliteStore,
+        global_root: ScopedSkillRoot,
+        project: String,
+    ) -> Result<Self, Failure> {
+        let (roots, aliases) = local.roots(&global_root)?;
         let fs = ContainedLibraryFs::new(roots.clone(), &local.paths.backups_dir)?
             .with_cache_dir(&local.paths.cache_dir)?;
-        let store = SqliteStore::open(&local.paths.state_db)?;
         let cache = SqliteScorerCache::new(local.paths.scorer_cache_db());
-        let project = path_text(&current_project()?)?;
+        if !aliases.enabled && store.has_overlay_projection()? {
+            index_library(
+                &IndexDeps {
+                    store: &store,
+                    fs: &fs,
+                },
+                &roots,
+            )?;
+        }
         Ok(Self {
             local,
             store,
             fs,
             global_root,
             roots,
+            aliases,
             cache,
             project,
             clock: SystemClock,
             scorer: SystemOneClient,
-        })
-    }
-
-    pub fn refresh(&self) -> Result<Self, Failure> {
-        let roots = self.local.roots(&self.global_root)?;
-        let fs = ContainedLibraryFs::new(roots.clone(), &self.local.paths.backups_dir)?
-            .with_cache_dir(&self.local.paths.cache_dir)?;
-        Ok(Self {
-            local: self.local.clone(),
-            store: self.store.clone(),
-            fs,
-            global_root: self.global_root.clone(),
-            roots,
-            cache: SqliteScorerCache::new(self.local.paths.scorer_cache_db()),
-            project: self.project.clone(),
-            clock: self.clock,
-            scorer: self.scorer,
         })
     }
 
@@ -159,6 +179,29 @@ impl Runtime {
             store: &self.store,
             fs: &self.fs,
         }
+    }
+
+    pub fn enabled_overlay(&self) -> Result<Option<CentralAliasOverlayStore>, Failure> {
+        Ok(self
+            .aliases
+            .enabled
+            .then(|| self.local.paths.overlay_store(&self.aliases))
+            .transpose()?)
+    }
+
+    pub fn audit(&self, project: &str) -> Result<GovernanceAuditReport, Failure> {
+        let overlay = self.enabled_overlay()?;
+        let deps = AuditDeps {
+            store: &self.store,
+            fs: &self.fs,
+            overlay: overlay.as_ref().map(|s| s as &dyn AliasOverlayStorePort),
+        };
+        Ok(audit_library(
+            &deps,
+            &self.roots,
+            project,
+            self.aliases.enabled,
+        )?)
     }
 
     pub fn doctor(&self) -> DoctorDeps<'_> {

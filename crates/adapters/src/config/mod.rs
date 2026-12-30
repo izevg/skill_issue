@@ -1,6 +1,7 @@
 //! Strict, centralized configuration and operator-local paths.
 
 mod endpoint;
+mod overlay;
 mod paths;
 mod settings;
 
@@ -12,11 +13,15 @@ use std::{
 
 use skill_issue_application::{
     ApplicationError,
-    ports::{ConfigPort, EndpointPrivacyPolicy, GlobalConfig, SystemOneEndpointConfig},
+    ports::{
+        AliasOverlayConfig, ConfigPort, EndpointPrivacyPolicy, GlobalConfig,
+        SystemOneEndpointConfig,
+    },
 };
 use skill_issue_domain::breaker::BreakerParams;
 use skill_issue_domain::governor::{InvocationConfig, ProjectInvocationOverride};
 
+pub use overlay::CentralAliasOverlayStore;
 pub use paths::{
     AppPaths, ensure_disjoint_from_cache, ensure_not_inside_cache, resolve_canonical_prefix,
 };
@@ -115,15 +120,17 @@ impl Loaded {
         let ema_alpha_bps = scorer.ema_alpha_bps.unwrap_or(7_000);
         let timeout_hook_ms = scorer.timeout_hook_ms.unwrap_or(2_500);
         let timeout_pull_ms = scorer.timeout_pull_ms.unwrap_or(3_000);
-        if state_max_chars < 1_000 || !(1..=128).contains(&shortlist_max) || ema_alpha_bps > 10_000
-        {
-            return Err(invalid(
-                "Scorer state, shortlist or EMA setting is out of range",
-            ));
-        }
-        if timeout_hook_ms < 250 || timeout_pull_ms == 0 {
-            return Err(invalid("Scorer timeouts are out of range"));
-        }
+        validate_scorer_bounds(
+            state_max_chars,
+            shortlist_max,
+            ema_alpha_bps,
+            timeout_hook_ms,
+            timeout_pull_ms,
+        )?;
+        let alias_overlay = AliasOverlayConfig {
+            enabled: settings.aliases.enabled.unwrap_or(false),
+            file: settings.aliases.file,
+        };
         Ok(Self {
             global: GlobalConfig {
                 config_path: path.display().to_string(),
@@ -141,6 +148,7 @@ impl Loaded {
                 update_auto: settings.update.auto.unwrap_or(true),
                 no_update_env: update_opt_out(),
                 extra_roots,
+                alias_overlay,
             },
             overrides,
             privacy: scorer
@@ -225,6 +233,50 @@ fn update_opt_out() -> bool {
             "" | "0" | "false" | "no" | "off"
         )
     })
+}
+
+impl AppPaths {
+    /// Resolve and validate the overlay only for explicit file operations and enabled reads.
+    pub fn overlay_store(
+        &self,
+        cfg: &AliasOverlayConfig,
+    ) -> Result<CentralAliasOverlayStore, ApplicationError> {
+        let path = match cfg.file.as_deref() {
+            Some(raw) => {
+                if Path::new(raw).file_name() != Some(raw.as_ref()) || raw.starts_with('.') {
+                    return Err(invalid(
+                        "Alias overlay file must be a single non-dotfile name beside config.toml",
+                    ));
+                }
+                self.config_file.with_file_name(raw)
+            }
+            None => self.aliases_file.clone(),
+        };
+        if path == self.config_file {
+            return Err(invalid(
+                "The alias overlay must be separate from config.toml",
+            ));
+        }
+        CentralAliasOverlayStore::new(path, &self.backups_dir, &self.cache_dir)
+    }
+}
+
+fn validate_scorer_bounds(
+    state_max_chars: usize,
+    shortlist_max: usize,
+    ema_alpha_bps: u16,
+    timeout_hook_ms: u64,
+    timeout_pull_ms: u64,
+) -> Result<(), ApplicationError> {
+    if state_max_chars < 1_000 || !(1..=128).contains(&shortlist_max) || ema_alpha_bps > 10_000 {
+        return Err(invalid(
+            "Scorer state, shortlist or EMA setting is out of range",
+        ));
+    }
+    if timeout_hook_ms < 250 || timeout_pull_ms == 0 {
+        return Err(invalid("Scorer timeouts are out of range"));
+    }
+    Ok(())
 }
 
 fn invalid(detail: impl Into<String>) -> ApplicationError {

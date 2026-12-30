@@ -181,6 +181,7 @@ fn parse_query(query: &str) -> Result<BTreeMap<String, String>, Failure> {
             key.as_str(),
             "session_pk"
                 | "project_key"
+                | "project_root"
                 | "limit"
                 | "q"
                 | "issues_only"

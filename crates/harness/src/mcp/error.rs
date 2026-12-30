@@ -6,6 +6,16 @@ use skill_issue_domain::retrieval::redact_secrets;
 pub fn error_envelope(error: &App) -> Value {
     let (code, message, retryable) = classification(error);
     let details = match error {
+        App::OverlayRecovery {
+            backup_id,
+            refresh,
+            restore,
+        } => json!({
+            "rolled_back": false,
+            "recovery_backup_id": backup_id,
+            "refresh_error": classification(refresh).0,
+            "rollback_error": classification(restore).0,
+        }),
         App::AmbiguousResource { candidates, .. } => {
             let candidates: Vec<_> = candidates
                 .iter()
@@ -78,6 +88,11 @@ fn scorer(error: &App) -> Option<(&'static str, &'static str, bool)> {
 
 fn storage(error: &App) -> (&'static str, &'static str, bool) {
     match error {
+        App::OverlayRecovery { .. } => (
+            "OVERLAY_RECOVERY_REQUIRED",
+            "Overlay recovery requires operator action",
+            false,
+        ),
         App::StoreUnavailable(_) => ("STORE_BUSY", "State store is unavailable", true),
         App::StoreCorrupt(_) => ("STORE_CORRUPT", "State store integrity check failed", false),
         App::PreImageMismatch(_) => ("PRE_IMAGE_MISMATCH", "Original content changed", false),

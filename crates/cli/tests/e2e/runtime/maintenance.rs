@@ -148,6 +148,7 @@ fn backup_revisions(sandbox: &Sandbox) -> TestResult<Vec<String>> {
             .to_string_lossy()
             .into_owned(),
         priority: 10,
+        portable_namespace: Some("global".into()),
     };
     let library = ContainedLibraryFs::new(vec![root], sandbox.path().join("data/backups"))?
         .with_cache_dir(sandbox.path().join("cache/skill-issue"))?;

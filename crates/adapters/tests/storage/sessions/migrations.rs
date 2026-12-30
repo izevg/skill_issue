@@ -4,6 +4,8 @@ mod counts;
 mod sidecar;
 #[path = "migrations/v5.rs"]
 mod v5;
+#[path = "migrations/v6/mod.rs"]
+mod v6;
 
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -205,7 +207,7 @@ fn populated_v2_upgrade_matches_the_complete_clean_v5_catalog() -> TestResult {
     let expected = inspect_canonical_schema(&Connection::open(clean.path())?)?;
     let (stored_counts, expected_counts) = stored_vs_vocab_token_counts(&db)?;
     // Assert
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert_eq!(actual, expected);
     assert_eq!(stored_counts, expected_counts);
     assert_eq!(stored_counts.values().copied().collect::<Vec<_>>(), [7]);

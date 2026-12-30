@@ -50,6 +50,7 @@ impl Fixture {
             project_key: None,
             root_path: "/library".into(),
             priority: 10,
+            portable_namespace: Some("global".into()),
         };
         Ok(Self {
             store: store::Store::new(root.clone())?,

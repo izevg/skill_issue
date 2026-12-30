@@ -280,6 +280,7 @@ fn validate_library_preserves_independent_orphans_without_duplicate_ids() -> Tes
         scope_kind: super::RootKind::Global,
         project_key: None,
         priority: 10,
+        portable_namespace: Some("global".into()),
     }];
     let fs = super::ContainedLibraryFs::new(roots.clone(), home.path().join("backups"))?;
 

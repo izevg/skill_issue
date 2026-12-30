@@ -33,6 +33,8 @@ use super::{
 struct RepairPlan {
     scope_root_id: String,
     skill_id: String,
+    #[serde(default)]
+    keywords: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +78,8 @@ struct Apply {
     plan_id: String,
     expect_sha256: String,
     confirm_maintenance: bool,
+    #[serde(default)]
+    keywords: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -90,12 +94,18 @@ struct Rollback {
 fn plan_repair(runtime: &Runtime, request: &Request) -> Result<Response, Failure> {
     let input: RepairPlan = request.json()?;
     let fresh = runtime.refresh()?;
-    let plan = repair(&fresh, plan_args(input.scope_root_id, input.skill_id))?;
+    let plan = repair(
+        &fresh,
+        Repair::plan_for(input.scope_root_id, input.skill_id, input.keywords),
+    )?;
     Ok(Response::json(200, plan))
 }
 
 pub(super) fn submit(server: &Server, request: &Request) -> Result<Response, Failure> {
-    if request.path == "/api/v1/library/repair/plan" {
+    if matches!(
+        request.path.as_str(),
+        "/api/v1/library/repair/plan" | "/api/v1/skills/repair/plan"
+    ) {
         return plan_repair(&server.runtime, request);
     }
     let action = match action(request)? {
@@ -227,8 +237,12 @@ fn job(request: &Request) -> Result<Option<OperationKind>, Failure> {
             .map(|input| OperationKind::Doctor {
                 probe_scorer: input.probe_scorer,
             }),
-        "/api/v1/library/repair/apply" => request.json().and_then(apply_job),
-        "/api/v1/library/repair/rollback" => request.json().and_then(rollback_job),
+        "/api/v1/library/repair/apply" | "/api/v1/skills/repair/apply" => {
+            request.json().and_then(apply_job)
+        }
+        "/api/v1/library/repair/rollback" | "/api/v1/skills/repair/rollback" => {
+            request.json().and_then(rollback_job)
+        }
         _ => return Ok(None),
     };
     job.map(Some)
@@ -260,6 +274,7 @@ fn apply_job(value: Apply) -> Result<OperationKind, Failure> {
         plan_id: value.plan_id,
         expect_sha256: value.expect_sha256,
         confirm_maintenance: value.confirm_maintenance,
+        keywords: value.keywords,
     })
 }
 
@@ -360,21 +375,6 @@ fn work_one(runtime: &Runtime, principal: &str) -> Result<bool, Failure> {
     Ok(true)
 }
 
-fn plan_args(root: String, skill: String) -> Repair {
-    Repair {
-        json: true,
-        root,
-        skill,
-        plan: true,
-        apply: false,
-        rollback: false,
-        plan_id: None,
-        expect_sha256: None,
-        backup_id: None,
-        confirm_maintenance: false,
-    }
-}
-
 fn execute(runtime: &Runtime, job: OperationKind) -> Result<Value, Failure> {
     match job {
         OperationKind::Reindex { full } => index_refresh(runtime, full),
@@ -391,16 +391,16 @@ fn execute(runtime: &Runtime, job: OperationKind) -> Result<Value, Failure> {
             plan_id,
             expect_sha256,
             confirm_maintenance,
+            keywords,
         } => repair(
             runtime,
             Repair {
-                json: true,
                 plan: false,
                 apply: true,
                 plan_id: Some(plan_id),
                 expect_sha256: Some(expect_sha256),
                 confirm_maintenance,
-                ..plan_args(scope_root_id, skill_id)
+                ..Repair::plan_for(scope_root_id, skill_id, keywords)
             },
         ),
         OperationKind::RepairRollback {
@@ -411,12 +411,11 @@ fn execute(runtime: &Runtime, job: OperationKind) -> Result<Value, Failure> {
         } => repair(
             runtime,
             Repair {
-                json: true,
                 plan: false,
                 rollback: true,
                 backup_id,
                 confirm_maintenance,
-                ..plan_args(scope_root_id, skill_id)
+                ..Repair::plan_for(scope_root_id, skill_id, None)
             },
         ),
     }

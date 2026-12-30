@@ -14,7 +14,7 @@ use skill_issue_domain::{
 
 use super::text::SearchText;
 use super::{ResourceRow, revision};
-use crate::sqlite_store::{encode, feed, session, sql_error};
+use crate::sqlite_store::{encode, feed, governance::projection, session, sql_error};
 
 pub(in crate::sqlite_store) fn persist_publication(
     db: &Connection,
@@ -49,6 +49,16 @@ pub(in crate::sqlite_store) fn publish(
         ));
     }
     replace_index(db, request, search, now)?;
+    let overlay = request
+        .overlay
+        .as_ref()
+        .map(projection::write)
+        .transpose()?;
+    db.execute(
+        "UPDATE catalog_meta SET alias_set_digest = ?1, overlay_json = ?2 WHERE singleton = 1",
+        params![request.alias_set_digest, overlay],
+    )
+    .map_err(sql_error)?;
     persist_publication(db, &registry, now)?;
     let next = request.catalog.revision;
     Ok(CatalogPublishOutcome::Published { revision: next })
@@ -155,15 +165,20 @@ fn insert_root(db: &Connection, root: &ScopedSkillRoot, now: u64) -> Result<(), 
         RootKind::Extra => "extra",
         RootKind::Project => "project",
     };
+    let namespace = root
+        .portable_namespace
+        .as_deref()
+        .or_else(|| (root.scope_kind == RootKind::Global).then_some("global"));
     db.execute(
-        "INSERT INTO skill_roots VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO skill_roots VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             root.scope_root_id,
             kind,
             root.project_key,
             root.root_path,
             root.priority,
-            now
+            now,
+            namespace
         ],
     )
     .map_err(sql_error)?;
@@ -180,6 +195,7 @@ fn insert_skill(
         .keywords
         .iter()
         .chain(&row.tags)
+        .chain(&row.governance.effective_aliases)
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(" ");
@@ -189,14 +205,21 @@ fn insert_skill(
         .cloned()
         .map(ResourceRow)
         .collect::<Vec<_>>();
+    let text_digest = if row.governance.text_digest.is_empty() {
+        row.digest.as_str()
+    } else {
+        row.governance.text_digest.as_str()
+    };
+    let evidence_status = row.governance.evidence_status.map(|s| s.as_str());
     db.execute(
         "INSERT INTO skills (scope_root_id, skill_id, rel_path, canonical_dir, name, description,
             keywords_json, tags_json, requires_json, conflicts_json, version, is_workflow_skill,
             is_active, is_recommendable, content_fingerprint, file_sha256, body_bytes,
             search_keywords, token_estimate, resources_json, is_pinned, is_muted, mtime_ns,
-            indexed_at_ms, search_headings, search_body, heading_index_json)
+            indexed_at_ms, search_headings, search_body, heading_index_json,
+            text_digest, roles_json, domain, aliases_json, overlay_status, evidence_status)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20, ?21, ?22, 0, ?23, ?24, ?25, ?26)",
+            ?17, ?18, ?19, ?20, ?21, ?22, 0, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
         params![
             row.key.scope_root_id,
             row.key.skill_id,
@@ -223,7 +246,13 @@ fn insert_skill(
             now,
             text.headings.join(" "),
             text.body,
-            encode(&text.headings)?
+            encode(&text.headings)?,
+            text_digest,
+            encode(&row.governance.roles)?,
+            row.governance.domain,
+            encode(&row.governance.effective_aliases)?,
+            row.governance.overlay_status.as_str(),
+            evidence_status
         ],
     )
     .map_err(sql_error)?;

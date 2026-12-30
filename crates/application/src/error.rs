@@ -69,6 +69,15 @@ pub enum ApplicationError {
     /// Target post-image failed verification after write.
     #[error("post-image mismatch: {0}")]
     PostImageMismatch(String),
+    /// A failed catalog refresh could not be compensated using the durable overlay backup.
+    #[error(
+        "overlay publication failed ({refresh}); restore failed ({restore}); recovery backup {backup_id}"
+    )]
+    OverlayRecovery {
+        backup_id: String,
+        refresh: Box<Self>,
+        restore: Box<Self>,
+    },
     /// Durable state store is unavailable or locked.
     #[error("store unavailable: {0}")]
     StoreUnavailable(String),

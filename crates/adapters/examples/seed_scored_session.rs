@@ -155,6 +155,7 @@ fn open_fs(paths: &AppPaths) -> Result<ContainedLibraryFs> {
             .ok_or("Invalid global root path")?
             .to_owned(),
         priority: 10,
+        portable_namespace: Some("global".into()),
     };
     Ok(ContainedLibraryFs::new([global_root], &paths.backups_dir)?
         .with_cache_dir(&paths.cache_dir)?)

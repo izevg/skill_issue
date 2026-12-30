@@ -169,6 +169,7 @@ fn library() -> TestResult<Library> {
         project_key: None,
         priority: 10,
         root_path: agents.to_str().ok_or("Non-UTF-8 fixture path")?.into(),
+        portable_namespace: Some("global".into()),
     };
     let adapter = ContainedLibraryFs::new([root.clone()], home.path().join("data/backups"))?
         .with_cache_dir(home.path().join("cache"))?;

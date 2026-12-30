@@ -8,6 +8,7 @@ use skill_issue_domain::safety::{
 };
 use skill_issue_domain::update::{Event as UpdateEvent, Target, UpdateState, Version};
 
+use super::governance::AliasOverlayConfig;
 use super::scorer::{EndpointPrivacyPolicy, SystemOneEndpointConfig};
 use super::storage::{ResourceEntry, SkillIssueRecord};
 use crate::ApplicationError;
@@ -42,6 +43,8 @@ pub struct ScopedSkillRoot {
     pub root_path: String,
     /// Shadowing priority (`project=100`, `extra=50`, `global=10`).
     pub priority: u16,
+    /// Optional explicit portable namespace mapped uniquely 1-to-1 to this root.
+    pub portable_namespace: Option<String>,
 }
 
 /// Loaded central user configuration (`~/.config/skill-issue/config.toml`).
@@ -77,6 +80,8 @@ pub struct GlobalConfig {
     pub no_update_env: bool,
     /// Additive scoped roots declared in central config.
     pub extra_roots: Vec<ScopedSkillRoot>,
+    /// Central third-party alias overlay configuration beside `config.toml`.
+    pub alias_overlay: AliasOverlayConfig,
 }
 
 /// Centralized config loader port (never reads dotfiles inside project repos).
@@ -185,6 +190,15 @@ pub struct SkillFileTarget {
     pub skill_id: String,
     /// Relative path to `SKILL.md`.
     pub target_rel_path: String,
+}
+
+/// Paired pre-image and post-image SHA-256 hex digests for guarded file transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageDigests {
+    /// Pre-image SHA-256 hex digest.
+    pub pre_image_sha256: String,
+    /// Expected post-image SHA-256 hex digest.
+    pub post_image_sha256: String,
 }
 
 /// Request to persist a durable backup outside cache BEFORE any file replacement.

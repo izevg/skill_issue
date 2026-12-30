@@ -382,6 +382,7 @@ impl StateStorePort for MemoryStore {
             catalog_revision: self.registry.borrow().catalog.revision,
             indexed_skills: self.skills.borrow().len(),
             issue_count: 0,
+            alias_set_digest: String::new(),
         })
     }
 }

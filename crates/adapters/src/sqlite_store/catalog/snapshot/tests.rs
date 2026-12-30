@@ -35,7 +35,7 @@ pub(in crate::sqlite_store) fn record_decode() {
 fn seed_winners(dir: &tempfile::TempDir) -> Result<SqliteStore, Box<dyn std::error::Error>> {
     let store = SqliteStore::open(dir.path().join("cost.db"))?;
     store.write(|db| {
-        db.execute_batch("INSERT INTO skill_roots VALUES ('global','global',NULL,'/root',10,1);
+        db.execute_batch("INSERT INTO skill_roots VALUES ('global','global',NULL,'/root',10,1,'global');
             WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<1000)
             INSERT INTO skills(scope_root_id,skill_id,rel_path,canonical_dir,name,description,
               search_body,content_fingerprint,file_sha256,body_bytes,token_estimate,mtime_ns,indexed_at_ms)

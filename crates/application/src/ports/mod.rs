@@ -1,8 +1,15 @@
 //! Driven Hexagonal port traits and shared transport/storage DTOs.
 
+pub mod governance;
 pub mod scorer;
 pub mod storage;
 pub mod system;
+
+pub use governance::{
+    AliasOverlayConfig, AliasOverlayStorePort, GovernanceAuditSnapshot, GovernanceScopeObservation,
+    LocalReplayAttestation, OverlayBackupRequest, OverlayReplaceRequest, OverlayRollbackResult,
+    SkillGovernanceMeta, StoredOverlaySnapshot,
+};
 
 pub use scorer::{
     ChoiceGroupRequest, DoctorProbeRequest, EndpointPrivacyPolicy, NoulChunkRequest, ProbeMode,
@@ -23,7 +30,7 @@ pub use storage::{
 };
 pub use system::{
     ArtifactStat, BackupCreateRequest, ClockPort, ConfigPort, GlobalConfig, GuardedReplaceRequest,
-    LibraryFsPort, RawSkillFile, ReadFileResult, RepairPlanId, RootKind, ScopedSkillRoot,
-    SkillFileTarget, SkillResourceReadRequest, SmokeCheckRequest, UpdateInstallRequest,
-    UpdateLockedOps, UpdatePort,
+    ImageDigests, LibraryFsPort, RawSkillFile, ReadFileResult, RepairPlanId, RootKind,
+    ScopedSkillRoot, SkillFileTarget, SkillResourceReadRequest, SmokeCheckRequest,
+    UpdateInstallRequest, UpdateLockedOps, UpdatePort,
 };

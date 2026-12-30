@@ -1,13 +1,24 @@
-//! Library indexing, read-only validation, and opt-in backup-first surgical repair.
+//! Library indexing, read-only validation, opt-in backup-first surgical repair, and governance.
 
+pub mod governance;
 pub mod index;
 pub mod repair;
 pub mod validate;
 
-pub use index::{IndexDeps, IndexSummary, index_library};
+pub use governance::{
+    AliasApplyGuard, AliasApplyOutcome, AliasPlanReport, AliasStatusReport, AliasUpsertInput,
+    AliasesDeps, AuditDeps, AuditFacetsReport, AuditOverlayReport, EvidenceBreakdown,
+    GovernanceAuditReport, GovernanceBlocker, GovernanceObservationsReport, apply_alias_import,
+    apply_alias_upsert, audit_library, compile_library_overlay, empty_alias_set_digest,
+    export_alias_overlay, namespace_bindings_for_roots, overlay_status, plan_alias_import,
+    plan_alias_upsert, rollback_alias_overlay, scope_tier_for_kind,
+};
+pub use index::{
+    IndexDeps, IndexSummary, IndexWithOverlaySummary, index_library, index_library_with_overlay,
+};
 pub use repair::{
     RepairDeps, RepairMode, RepairOutcome, RepairRequest, SkillRepairPlan, plan_skill_repair,
-    repair_skill, resolve_repair_skill,
+    plan_skill_repair_with_keywords, repair_skill, resolve_repair_skill,
 };
 pub use validate::{ValidateDeps, ValidateSummary, validate_library};
 

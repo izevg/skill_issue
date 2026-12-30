@@ -42,6 +42,12 @@
       "THM-GOV-01-DEBIT",
       "THM-GOV-01-CEILING",
       "THM-GOV-02-CACHE"
+    ],
+    "governance/governance.smt2": [
+      "THM-OVL-01-DELIVERY",
+      "THM-OVL-02-QUARANTINE",
+      "THM-OVL-03-FACET-INV",
+      "THM-OVL-04-EVIDENCE-STALE"
     ]
   },
   "py_obligations": {
@@ -123,6 +129,18 @@
       {"id": "NEG-RG-03: naive pending=0 clear drops concurrent distinct touch", "expected": "sat"},
       {"id": "WIT-RG-02a: pending full candidate reaches delivered with MCP/CLI parity", "expected": "sat"},
       {"id": "WIT-RG-02b: unsolicited full candidate reaches delivered with MCP/CLI parity", "expected": "sat"}
+    ],
+    "governance/governance_proofs.py": [
+      {"id": "THM-OVL-01: alias-only update preserves delivery_identity", "expected": "unsat"},
+      {"id": "THM-OVL-02: stale or ambiguous overlay entry is quarantined", "expected": "unsat"},
+      {"id": "THM-OVL-03: advisory facets preserve Stage 1 eligibility and TF", "expected": "unsat"},
+      {"id": "THM-OVL-04: digest mismatch invalidates local_replay_verified", "expected": "unsat"},
+      {"id": "NEG-OVL-01: alias in delivery_identity breaks delivered suppression", "expected": "sat"},
+      {"id": "NEG-OVL-02: missing text_digest check admits stale alias", "expected": "sat"},
+      {"id": "NEG-OVL-03: missing namespace uniqueness admits ambiguous binding", "expected": "sat"},
+      {"id": "NEG-OVL-04: role mapped to workflow_only alters Stage 1 eligibility", "expected": "sat"},
+      {"id": "WIT-OVL-01: valid overlay activates while preserving delivery_identity", "expected": "sat"},
+      {"id": "WIT-OVL-02: resource-only update preserves text_digest alias binding", "expected": "sat"}
     ]
   }
 }

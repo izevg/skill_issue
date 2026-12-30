@@ -1,9 +1,9 @@
 //! Opt-in backup-first surgical `SKILL.md` repair with immutable plan ID and exact image hashes.
 
 use skill_issue_domain::safety::{
-    FileImage, GuardedTargetSnapshot, PatchOutcome, PatchPlan, SkillIssueCode, SkillIssueSeverity,
-    WalkOutcome, frontmatter_text, parse_and_validate_skill_md, verify_guarded_replace,
-    walk_observations,
+    FileImage, GuardedTargetSnapshot, KeywordEdit, PatchOutcome, PatchPlan, SkillIssueCode,
+    SkillIssueSeverity, WalkOutcome, frontmatter_text, parse_and_validate_skill_md,
+    plan_frontmatter_repair, verify_guarded_replace, walk_observations,
 };
 
 use crate::ApplicationError;
@@ -44,6 +44,8 @@ pub struct RepairRequest {
     pub expected_sha256: Option<String>,
     /// Dry-run vs opt-in `--apply`.
     pub mode: RepairMode,
+    /// Optional explicit operator-supplied frontmatter `keywords` edit.
+    pub keyword_edit: Option<KeywordEdit>,
 }
 
 /// Outcome returned by `repair_skill`.
@@ -117,6 +119,16 @@ pub fn plan_skill_repair(
     root: &ScopedSkillRoot,
     skill_id: &str,
 ) -> Result<Option<SkillRepairPlan>, ApplicationError> {
+    plan_skill_repair_with_keywords(deps, root, skill_id, None)
+}
+
+/// Plans a repair selected by canonical scoped ID with optional operator `keywords` edits.
+pub fn plan_skill_repair_with_keywords(
+    deps: &RepairDeps<'_>,
+    root: &ScopedSkillRoot,
+    skill_id: &str,
+    keyword_edit: Option<KeywordEdit>,
+) -> Result<Option<SkillRepairPlan>, ApplicationError> {
     let raw = resolve_repair_skill(deps.fs, root, skill_id)?
         .ok_or_else(|| ApplicationError::SkillNotFound(skill_id.into()))?;
     let req = RepairRequest {
@@ -127,6 +139,7 @@ pub fn plan_skill_repair(
         plan_id: None,
         expected_sha256: None,
         mode: RepairMode::DryRun,
+        keyword_edit,
     };
     let Some(prepared) = prepare(deps, &req)? else {
         return Ok(None);
@@ -369,14 +382,24 @@ fn prepare(
     req: &RepairRequest,
 ) -> Result<Option<PreparedRepair>, ApplicationError> {
     let read = verify_walk(&req.root, &req.rel_path, deps.fs)?;
-    let report = parse_and_validate_skill_md(&read.content, &req.dir_slug);
-    if report.resolved_id != req.skill_id {
-        return Err(ApplicationError::PreImageMismatch(req.rel_path.clone()));
-    }
+    let report = plan_frontmatter_repair(&read.content, &req.dir_slug, req.keyword_edit.as_ref());
     if report.manual_resolution_required {
         return Err(ApplicationError::InvalidArgs(
             "mixed line endings require manual resolution".into(),
         ));
+    }
+    if req.keyword_edit.is_some()
+        && report
+            .diagnostics
+            .iter()
+            .any(|d| d.message == "invalid operator keyword edit")
+    {
+        return Err(ApplicationError::InvalidArgs(
+            "invalid operator frontmatter keywords".into(),
+        ));
+    }
+    if report.resolved_id != req.skill_id {
+        return Err(ApplicationError::PreImageMismatch(req.rel_path.clone()));
     }
     let Some(proposed) = report.proposed_repair else {
         return Ok(None);

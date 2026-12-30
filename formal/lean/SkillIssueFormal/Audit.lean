@@ -42,6 +42,10 @@ elab "#audit" decl:ident : command => do
 #audit SkillIssueFormal.Governor.read_guard_rejects_stale_catalog
 #audit SkillIssueFormal.Governor.read_guard_retains_pending_origin
 #audit SkillIssueFormal.Governor.terminal_delivery_suppression
+#audit SkillIssueFormal.Governance.THM_GOV_OVERLAY_01_DELIVERY_IDENTITY_PRESERVED
+#audit SkillIssueFormal.Governance.THM_GOV_OVERLAY_02_QUARANTINE_EXCLUSION
+#audit SkillIssueFormal.Governance.THM_GOV_OVERLAY_03_EVIDENCE_PIN_INVALIDATION
+#audit SkillIssueFormal.Governance.THM_GOV_FACET_04_STAGE1_INVARIANCE
 #audit SkillIssueFormal.Safety.THM_PATCH_01
 #audit SkillIssueFormal.Safety.THM_PATCH_02
 #audit SkillIssueFormal.Safety.THM_PATCH_03

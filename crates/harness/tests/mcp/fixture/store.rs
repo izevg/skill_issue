@@ -227,6 +227,7 @@ impl StateStorePort for Store {
             catalog_revision: 2,
             indexed_skills: self.records.len(),
             issue_count: 0,
+            alias_set_digest: String::new(),
         })
     }
 
@@ -394,5 +395,6 @@ fn record() -> IndexedSkillRecord {
         token_estimate: 9,
         resource_count: 2,
         resources: fs::resources(),
+        governance: Default::default(),
     }
 }

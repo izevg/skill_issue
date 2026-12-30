@@ -1,4 +1,5 @@
 mod catalog;
+mod governance;
 
 use serde_json::{Value, json};
 use skill_issue_adapters::sqlite_store::LatencyPercentiles;
@@ -21,6 +22,9 @@ use super::{
 
 pub(super) fn read(server: &Server, request: &Request) -> Result<Response, Failure> {
     let runtime = &server.runtime;
+    if let Some(value) = governance::try_read(runtime, request) {
+        return value.map(|value| Response::json(200, value));
+    }
     let value = match request.path.as_str() {
         "/api/v1/health" => health(runtime),
         "/api/v1/sessions" => sessions(runtime, request),
@@ -29,8 +33,6 @@ pub(super) fn read(server: &Server, request: &Request) -> Result<Response, Failu
         }
         "/api/v1/skills" => catalog::read(&runtime.refresh()?, request),
         "/api/v1/doctor" => doctor(&runtime.refresh()?, Doctor::default()),
-        "/api/v1/setup/t3" => t3_config(),
-        "/api/v1/metrics/summary" => metrics(runtime, request),
         _ => return targeted(server, request),
     };
     value.map(|value| Response::json(200, value))
@@ -38,6 +40,12 @@ pub(super) fn read(server: &Server, request: &Request) -> Result<Response, Failu
 
 fn targeted(server: &Server, request: &Request) -> Result<Response, Failure> {
     let runtime = &server.runtime;
+    if request.path == "/api/v1/setup/t3" {
+        return t3_config().map(|value| Response::json(200, value));
+    }
+    if request.path == "/api/v1/metrics/summary" {
+        return metrics(runtime, request).map(|value| Response::json(200, value));
+    }
     let parts: Vec<_> = request.path.split('/').collect();
     let value = match parts.as_slice() {
         ["", "api", "v1", "sessions", id] => session_detail(runtime, id),
@@ -143,10 +151,19 @@ fn snapshot(runtime: &Runtime, pk: Option<&str>) -> Result<Value, Failure> {
         .iter()
         .map(|state| session_status(state, &snapshot))
         .collect();
-    let catalog: Vec<_> = dashboard.records.iter().map(|record| json!({
-        "scope_root_id":record.key.scope_root_id,"skill_id":record.key.skill_id,"name":record.name,
-        "description":record.description,"content_fingerprint":record.key.version_hash,
-    })).collect();
+    let catalog: Vec<_> = dashboard
+        .records
+        .iter()
+        .map(|record| {
+            governance::attach_governance(
+                json!({
+                    "scope_root_id":record.key.scope_root_id,"skill_id":record.key.skill_id,"name":record.name,
+                    "description":record.description,"content_fingerprint":record.key.version_hash,
+                }),
+                record,
+            )
+        })
+        .collect();
     Ok(json!({
         "sessions":sessions,"snapshot_event_seq":snapshot.snapshot_event_seq,
         "pruned_through":snapshot.pruned_through,"catalog_revision":snapshot.catalog_revision,

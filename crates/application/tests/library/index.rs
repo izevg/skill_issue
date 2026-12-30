@@ -1,20 +1,33 @@
+use std::collections::BTreeMap;
+
 use skill_issue_application::library::{IndexDeps, ValidateDeps, index_library, validate_library};
 use skill_issue_application::ports::{RootKind, ScopedSkillRoot};
+use skill_issue_domain::governance::canonical_alias_set_payload;
 
 use crate::fixtures::memory_store::MemoryStore;
 use crate::fixtures::system_fakes::MemoryFs;
 use crate::fixtures::{global_root, make_raw_skill, make_raw_skill_at};
 
+fn index_fs() -> MemoryFs {
+    let fs = MemoryFs::default();
+    fs.set_digest(
+        canonical_alias_set_payload(&BTreeMap::new()),
+        "0".repeat(64),
+    );
+    fs
+}
+
 #[test]
 fn project_override_retains_the_global_fallback_for_other_projects() -> Result<(), String> {
     let store = MemoryStore::publisher();
-    let fs = MemoryFs::default();
+    let fs = index_fs();
     let project = ScopedSkillRoot {
         scope_root_id: "project:one".into(),
         scope_kind: RootKind::Project,
         project_key: Some("/one".into()),
         root_path: "/trusted/project-one".into(),
         priority: 100,
+        portable_namespace: None,
     };
     let body = "---\nname: duplicate\ndescription: scope\n---\nBody\n";
     let global = make_raw_skill_at("shared", "duplicate", body, 10);
@@ -51,7 +64,7 @@ fn index_and_validate_report_the_same_final_same_root_winner() -> Result<(), Str
     use skill_issue_domain::safety::{SkillIssueCode, SkillIssueSeverity};
 
     let store = MemoryStore::publisher();
-    let fs = MemoryFs::default();
+    let fs = index_fs();
     let body = "---\nname: duplicate\ndescription: valid\n---\nBody\n";
     fs.scanned.borrow_mut().extend([
         make_raw_skill_at("c", "duplicate", body, 12),
@@ -100,7 +113,7 @@ fn index_and_validate_report_the_same_final_same_root_winner() -> Result<(), Str
 #[test]
 fn index_library_commits_valid_skills_and_advances_revision() -> Result<(), String> {
     let store = MemoryStore::publisher();
-    let fs = MemoryFs::default();
+    let fs = index_fs();
     fs.scanned.borrow_mut().push(make_raw_skill(
         "rust-core",
         "---\nname: rust-core\ndescription: Rust engineering\n---\nBody\n",
@@ -122,7 +135,7 @@ fn index_library_commits_valid_skills_and_advances_revision() -> Result<(), Stri
 #[test]
 fn index_resolves_duplicate_skill_ids_deterministically_with_diagnostic() -> Result<(), String> {
     let store = MemoryStore::publisher();
-    let fs = MemoryFs::default();
+    let fs = index_fs();
     let first = make_raw_skill_at(
         "b-dup",
         "dup-skill",

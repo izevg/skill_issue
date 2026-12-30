@@ -172,6 +172,7 @@ fn scoped_root(
         project_key: project.map(str::to_owned),
         priority,
         root_path: root.to_str().ok_or("Non-UTF-8 fixture path")?.into(),
+        portable_namespace: (kind == RootKind::Global).then(|| "global".into()),
     })
 }
 

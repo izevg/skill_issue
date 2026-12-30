@@ -309,6 +309,7 @@ fn shadow_with_project_root(env: &CompositionEnv) -> TestResult {
         project_key: Some("/project".into()),
         root_path: proj_dir.to_str().ok_or("Non-UTF-8 path")?.into(),
         priority: 100,
+        portable_namespace: None,
     };
     let roots = vec![env.root.clone(), proj_root];
     let lfs = ContainedLibraryFs::new(roots.clone(), env.dir.path().join("data/backups"))?

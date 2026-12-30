@@ -44,6 +44,7 @@ fn seed_skill(store: &SqliteStore, dir: &Path) -> TestResult<ScoredCandidateInpu
         project_key: None,
         priority: 10,
         root_path: root_dir.to_str().ok_or("Non-UTF-8 fixture path")?.into(),
+        portable_namespace: Some("global".into()),
     };
     let lfs = ContainedLibraryFs::new(vec![root.clone()], dir.join("backups"))?;
     index_library(&IndexDeps { store, fs: &lfs }, std::slice::from_ref(&root))?;

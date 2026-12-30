@@ -2,8 +2,8 @@ use serde_json::{Value, json};
 use skill_issue_application::{
     ApplicationError,
     library::{
-        RepairDeps, RepairMode, RepairOutcome, RepairRequest, SkillRepairPlan, plan_skill_repair,
-        repair_skill, resolve_repair_skill,
+        RepairDeps, RepairMode, RepairOutcome, RepairRequest, SkillRepairPlan,
+        plan_skill_repair_with_keywords, repair_skill, resolve_repair_skill,
     },
     ports::{ScopedSkillRoot, SkillFileTarget},
     pull::{
@@ -11,7 +11,7 @@ use skill_issue_application::{
         stage_skill_load,
     },
 };
-use skill_issue_domain::{activation::Tier, session::DeliveryChannel};
+use skill_issue_domain::{activation::Tier, safety::KeywordEdit, session::DeliveryChannel};
 
 use crate::{
     args::{Binding, Repair, Skills, Window},
@@ -222,6 +222,14 @@ pub(crate) fn issue_json(issue: &skill_issue_application::ports::SkillIssueRecor
     })
 }
 
+fn keyword_edit_from_args(args: &Repair) -> Option<KeywordEdit> {
+    if !args.add_keyword.is_empty() {
+        Some(KeywordEdit::Add(args.add_keyword.clone()))
+    } else {
+        args.set_keywords.clone().map(KeywordEdit::Set)
+    }
+}
+
 pub(crate) fn repair(runtime: &Runtime, args: Repair) -> Result<Value, Failure> {
     let root = runtime
         .roots
@@ -230,32 +238,35 @@ pub(crate) fn repair(runtime: &Runtime, args: Repair) -> Result<Value, Failure> 
         .cloned()
         .ok_or_else(|| ApplicationError::SkillNotFound(args.skill.clone()))?;
     let deps = RepairDeps { fs: &runtime.fs };
+    let keyword_edit = keyword_edit_from_args(&args);
     if args.plan || (args.apply && !args.confirm_maintenance) {
-        let plan = plan_skill_repair(&deps, &root, &args.skill)?;
+        let plan = plan_skill_repair_with_keywords(&deps, &root, &args.skill, keyword_edit)?;
         if args.apply {
             return Err(unconfirmed_repair(plan.as_ref()));
         }
         return Ok(plan.map_or_else(no_repair, plan_report));
     }
-    execute_repair(runtime, root, args)
+    execute_repair(runtime, root, args, keyword_edit)
 }
 
 fn execute_repair(
     runtime: &Runtime,
     root: ScopedSkillRoot,
     args: Repair,
+    keyword_edit: Option<KeywordEdit>,
 ) -> Result<Value, Failure> {
     let deps = RepairDeps { fs: &runtime.fs };
     let file = resolve_repair_skill(deps.fs, &root, &args.skill)?
         .ok_or_else(|| ApplicationError::SkillNotFound(args.skill.clone()))?;
+    let target = SkillFileTarget {
+        scope_root_id: args.root.clone(),
+        skill_id: args.skill.clone(),
+        target_rel_path: file.rel_path.clone(),
+    };
     if args.rollback {
-        let target = SkillFileTarget {
-            scope_root_id: args.root.clone(),
-            skill_id: args.skill.clone(),
-            target_rel_path: file.rel_path,
-        };
         return rollback(runtime, &args, &target);
     }
+    super::governance::preflight_repair_refresh(runtime)?;
     let result = repair_skill(
         &deps,
         &RepairRequest {
@@ -266,9 +277,10 @@ fn execute_repair(
             plan_id: args.plan_id.map(Into::into),
             expected_sha256: args.expect_sha256,
             mode: RepairMode::Apply,
+            keyword_edit,
         },
     )?;
-    repair_report(runtime, result)
+    repair_report(runtime, &target, result)
 }
 
 fn plan_report(plan: SkillRepairPlan) -> Value {
@@ -347,7 +359,11 @@ fn rollback(runtime: &Runtime, args: &Repair, target: &SkillFileTarget) -> Resul
     Err(failure)
 }
 
-fn repair_report(runtime: &Runtime, result: RepairOutcome) -> Result<Value, Failure> {
+fn repair_report(
+    runtime: &Runtime,
+    target: &SkillFileTarget,
+    result: RepairOutcome,
+) -> Result<Value, Failure> {
     Ok(match result {
         RepairOutcome::NoRepairNeeded => no_repair(),
         RepairOutcome::Planned { .. } => {
@@ -359,7 +375,14 @@ fn repair_report(runtime: &Runtime, result: RepairOutcome) -> Result<Value, Fail
             pre_image_sha256,
             post_image_sha256,
         } => {
-            super::index_refresh(runtime, false)?;
+            if let Err(refresh_err) = super::index_refresh(runtime, false) {
+                return super::governance::compensate_failed_refresh(
+                    runtime,
+                    target,
+                    &backup_id,
+                    refresh_err,
+                );
+            }
             json!({
                 "schema_version":"1","status":"applied","plan_id":plan_id.as_str(),"backup_id":backup_id,
                 "pre_image_sha256":pre_image_sha256,"post_image_sha256":post_image_sha256,

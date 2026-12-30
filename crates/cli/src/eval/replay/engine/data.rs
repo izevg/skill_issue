@@ -309,6 +309,7 @@ fn fixture_root(base: &Path, path: &Path) -> Result<ScopedSkillRoot, Failure> {
         project_key: None,
         root_path: root_path.to_string_lossy().into_owned(),
         priority: if is_global { 10 } else { 50 },
+        portable_namespace: is_global.then(|| "global".into()),
     };
     Ok(root)
 }

@@ -152,6 +152,7 @@ fn supports_json(command: &str, action: &str) -> bool {
         (command, action),
         ("setup" | "uninstall" | "doctor", _)
             | ("index", "refresh" | "status")
+            | ("library", "audit" | "aliases" | "overlay")
             | (
                 "skills",
                 "lookup" | "load" | "resource" | "validate" | "repair"

@@ -292,5 +292,6 @@ fn repair_request(engine: &Engine<'_>, event: &Value) -> Result<RepairRequest, F
         mode: RepairMode::DryRun,
         plan_id: None,
         expected_sha256: None,
+        keyword_edit: None,
     })
 }

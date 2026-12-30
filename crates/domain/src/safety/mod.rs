@@ -14,8 +14,9 @@ pub use path_walk::{
     WalkStepObservation, is_path_under, validate_relative_path, walk_observations,
 };
 pub use skill_doc::{
-    MAX_DESCRIPTION_CHARS, MAX_INDEXED_BODY_BYTES, ParsedFrontmatter, SkillDiagnostic,
-    SkillFrontmatter, SkillIssueCode, SkillIssueSeverity, SkillValidationReport, YamlValue,
-    find_missing_resource_refs, frontmatter_text, parse_and_validate_skill_md,
+    KeywordEdit, MAX_DESCRIPTION_CHARS, MAX_INDEXED_BODY_BYTES, MAX_KEYWORD_CHARS, MAX_KEYWORDS,
+    ParsedFrontmatter, SkillDiagnostic, SkillFrontmatter, SkillIssueCode, SkillIssueSeverity,
+    SkillValidationReport, YamlValue, find_missing_resource_refs, frontmatter_text,
+    is_valid_skill_id, normalize_keywords, parse_and_validate_skill_md, plan_frontmatter_repair,
     validate_parsed_frontmatter,
 };

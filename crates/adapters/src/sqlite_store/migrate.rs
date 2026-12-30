@@ -1,4 +1,4 @@
-//! Versioned SQLite schema migrations (v1 -> v2 -> v3 -> v4 -> v5) and verified WAL/VACUUM cleanup (`R03`, `R04`, `R05`).
+//! Versioned SQLite schema migrations (v1 -> v2 -> v3 -> v4 -> v5 -> v6) and verified WAL/VACUUM cleanup (`R03`, `R04`, `R05`).
 
 use rusqlite::{Connection, ErrorCode};
 use skill_issue_application::ApplicationError;
@@ -9,18 +9,34 @@ pub(super) fn run(db: &Connection, now_ms: i64) -> Result<(), ApplicationError> 
     let version = db
         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
         .map_err(sql_error)?;
-    if version > 5 {
+    if version > 6 {
         return Err(ApplicationError::StoreUnavailable(format!(
             "Unsupported SQLite schema version {version}"
         )));
     }
     if version == 0 {
-        return init_v5_schema(db);
+        return init_v6_schema(db);
     }
     upgrade(db, version, now_ms)
 }
 
 fn upgrade(db: &Connection, version: u32, now_ms: i64) -> Result<(), ApplicationError> {
+    upgrade_legacy(db, version, now_ms)?;
+    if version < 5 {
+        migrate_v5(db, now_ms.cast_unsigned())?;
+    }
+    if version < 6 {
+        migrate_v6(db)?;
+    } else if db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('catalog_meta') WHERE name = 'overlay_json')",
+        [], |row| row.get::<_, bool>(0),
+    ).map_err(sql_error)? {
+        migrate_preview_overlay(db)?;
+    }
+    Ok(())
+}
+
+fn upgrade_legacy(db: &Connection, version: u32, now_ms: i64) -> Result<(), ApplicationError> {
     if version < 2 {
         migrate_v2(db)?;
     }
@@ -29,9 +45,6 @@ fn upgrade(db: &Connection, version: u32, now_ms: i64) -> Result<(), Application
     }
     if version < 4 {
         migrate_v4(db, now_ms)?;
-    }
-    if version < 5 {
-        migrate_v5(db, now_ms.cast_unsigned())?;
     }
     Ok(())
 }
@@ -95,10 +108,10 @@ pub(super) fn try_finish_cleanup(store: &SqliteStore) -> Result<bool, Applicatio
     Ok(true)
 }
 
-fn init_v5_schema(db: &Connection) -> Result<(), ApplicationError> {
+fn init_v6_schema(db: &Connection) -> Result<(), ApplicationError> {
     db.execute_batch(include_str!("schema.sql"))
         .map_err(sql_error)?;
-    db.execute_batch("PRAGMA user_version = 5;")
+    db.execute_batch("PRAGMA user_version = 6;")
         .map_err(sql_error)
 }
 
@@ -217,4 +230,43 @@ fn restore_availability(db: &Connection) -> Result<(), ApplicationError> {
         }
     }
     Ok(())
+}
+
+fn migrate_preview_overlay(db: &Connection) -> Result<(), ApplicationError> {
+    // Early v6 builds recorded synthetic fixture runs against an unrelated live catalog.
+    db.execute_batch(
+        "ALTER TABLE catalog_meta ADD COLUMN overlay_json TEXT;
+         DELETE FROM local_replay_attestations;
+         UPDATE skills SET evidence_status = 'stale_unverified'
+         WHERE evidence_status = 'local_replay_verified';",
+    )
+    .map_err(sql_error)
+}
+
+fn migrate_v6(db: &Connection) -> Result<(), ApplicationError> {
+    db.execute_batch(
+        "ALTER TABLE skill_roots ADD COLUMN portable_namespace TEXT;
+         UPDATE skill_roots SET portable_namespace = 'global'
+          WHERE scope_kind = 'global' AND portable_namespace IS NULL;
+         ALTER TABLE catalog_meta ADD COLUMN alias_set_digest TEXT NOT NULL DEFAULT '';
+         ALTER TABLE catalog_meta ADD COLUMN overlay_json TEXT;
+         ALTER TABLE skills ADD COLUMN text_digest TEXT NOT NULL DEFAULT '';
+         UPDATE skills SET text_digest = file_sha256 WHERE text_digest = '';
+         ALTER TABLE skills ADD COLUMN roles_json TEXT NOT NULL DEFAULT '[]';
+         ALTER TABLE skills ADD COLUMN domain TEXT;
+         ALTER TABLE skills ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]';
+         ALTER TABLE skills ADD COLUMN overlay_status TEXT NOT NULL DEFAULT 'none'
+            CHECK (overlay_status IN ('none', 'active', 'quarantined'));
+         ALTER TABLE skills ADD COLUMN evidence_status TEXT;
+         CREATE TABLE local_replay_attestations (
+            singleton       INTEGER PRIMARY KEY CHECK (singleton = 1),
+            corpus_digest   TEXT NOT NULL,
+            rules_digest    TEXT NOT NULL,
+            alias_digest    TEXT NOT NULL,
+            test_set_digest TEXT NOT NULL,
+            attested_at_ms  INTEGER NOT NULL CHECK (attested_at_ms >= 0)
+         );
+         PRAGMA user_version = 6;",
+    )
+    .map_err(sql_error)
 }

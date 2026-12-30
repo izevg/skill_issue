@@ -5,6 +5,7 @@ use skill_issue_application::{
     ApplicationError,
     ports::{EndpointPrivacyPolicy, RootKind, ScopedSkillRoot},
 };
+use skill_issue_domain::governance::is_valid_namespace;
 use skill_issue_domain::governor::{
     InvocationConfig, InvocationProfile, PostLimit, ProjectInvocationOverride,
 };
@@ -17,11 +18,19 @@ use crate::digest::sha256_hex;
 pub(super) struct Settings {
     pub scorer: ScorerSettings,
     pub update: UpdateSettings,
+    pub aliases: AliasOverlaySettings,
     pub roots: Vec<RootSetting>,
     pub projects: BTreeMap<String, ProjectSettings>,
     pub compat_tool_aliases: Option<bool>,
     pub compat_extended_fields: Option<bool>,
     pub expose_ranker: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct AliasOverlaySettings {
+    pub enabled: Option<bool>,
+    pub file: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -63,6 +72,8 @@ pub(super) struct ProjectScorerSettings {
 pub(super) struct RootSetting {
     path: String,
     scope_kind: RootSettingKind,
+    #[serde(default)]
+    portable_namespace: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +96,13 @@ impl RootSetting {
             }
         };
         let root = canonical(Path::new(&self.path))?;
+        if let Some(ns) = &self.portable_namespace
+            && !is_valid_namespace(ns)
+        {
+            return Err(invalid(format!(
+                "Invalid portable_namespace '{ns}' in central config"
+            )));
+        }
         let project = project.map(str::to_owned);
         let root_key = format!("{:?}", (project.as_deref(), root.as_str()));
         Ok(ScopedSkillRoot {
@@ -93,6 +111,7 @@ impl RootSetting {
             project_key: project,
             root_path: root,
             priority,
+            portable_namespace: self.portable_namespace.clone(),
         })
     }
 }

@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 use skill_issue_adapters::sqlite_store::{
     SessionSkillSettings, UiSessionSummary, UiSkillMetadata, UiSnapshot, session_primary_key,
 };
-use skill_issue_application::{library::index_library, ports::StateStorePort};
+use skill_issue_application::{
+    library::index_library_with_overlay,
+    ports::{AliasOverlayStorePort, StateStorePort},
+};
 use skill_issue_domain::{
     breaker::BreakerMode,
     session::{BindingStatus, HostIdentity, SessionState},
@@ -35,11 +38,24 @@ pub(super) fn index(action: Index) -> Result<ResultOutput, Failure> {
 }
 
 pub(crate) fn index_refresh(runtime: &Runtime, full: bool) -> Result<Value, Failure> {
-    let result = index_library(&runtime.index(), &runtime.roots)?;
+    let overlay_file = runtime
+        .enabled_overlay()?
+        .map(|store| store.read_overlay().map(|s| s.parsed))
+        .transpose()?;
+    let attestation = runtime.store.load_local_replay_attestation()?;
+    let result = index_library_with_overlay(
+        &runtime.index(),
+        &runtime.roots,
+        overlay_file.as_ref(),
+        attestation.as_ref(),
+    )?;
     Ok(json!({
         "schema_version":"1", "full":full, "indexed_skills":result.indexed_skills,
         "issue_count":result.issue_count, "rejected_paths":result.rejected_paths,
         "catalog_revision":result.catalog_revision,
+        "alias_set_digest":result.alias_set_digest,
+        "active_aliases":result.active_aliases,
+        "quarantined_aliases":result.quarantined_aliases.len(),
     }))
 }
 
@@ -48,7 +64,8 @@ pub(crate) fn index_status(runtime: &Runtime) -> Result<Value, Failure> {
     let roots = runtime.store.list_skill_roots()?;
     Ok(json!({
         "schema_version":"1", "indexed_skills":health.indexed_skills, "issue_count":health.issue_count,
-        "catalog_revision":health.catalog_revision, "root_count":roots.len(),
+        "catalog_revision":health.catalog_revision, "alias_set_digest":health.alias_set_digest,
+        "root_count":roots.len(),
         "wal_and_fts_ok":health.wal_and_fts_ok,
         "db_size_bytes":fs::metadata(runtime.store.path())?.len(),
     }))

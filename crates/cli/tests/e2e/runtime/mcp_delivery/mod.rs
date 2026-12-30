@@ -135,6 +135,7 @@ fn shared_unbound_mcp_isolates_competing_projects_from_launch_cwd() -> TestResul
         project_key: Some(proj_a_canon.to_string_lossy().into_owned()),
         root_path: proj_a_skill_root.to_string_lossy().into_owned(),
         priority: 100,
+        portable_namespace: None,
     };
     let fs_port = ContainedLibraryFs::new(
         [global_root.clone(), proj_a_root.clone()],

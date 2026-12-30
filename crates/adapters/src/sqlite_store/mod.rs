@@ -4,6 +4,7 @@ mod admission;
 mod catalog;
 mod control;
 mod feed;
+mod governance;
 mod migrate;
 mod replay;
 mod session;
@@ -16,7 +17,6 @@ use std::{
 };
 
 use rusqlite::{Connection, TransactionBehavior};
-use serde::{Serialize, de::DeserializeOwned};
 use skill_issue_application::{
     ApplicationError,
     ports::{storage::StoreResult, *},
@@ -60,14 +60,12 @@ impl SqliteStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, ApplicationError> {
         Self::open_with_timeout_and_clock(path, Duration::from_millis(2_000), Arc::new(SystemClock))
     }
-
     pub fn open_with_timeout(
         path: impl Into<PathBuf>,
         busy_timeout: Duration,
     ) -> Result<Self, ApplicationError> {
         Self::open_with_timeout_and_clock(path, busy_timeout, Arc::new(SystemClock))
     }
-
     pub fn open_with_clock(
         path: impl Into<PathBuf>,
         clock: Arc<dyn ClockPort + Send + Sync>,
@@ -186,39 +184,7 @@ impl SqliteStore {
     }
 }
 
-fn sql_error(error: rusqlite::Error) -> ApplicationError {
-    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
-    if matches!(
-        error.sqlite_error_code(),
-        Some(DatabaseCorrupt | NotADatabase)
-    ) {
-        return ApplicationError::StoreCorrupt(error.to_string());
-    }
-    ApplicationError::StoreUnavailable(error.to_string())
-}
-
-fn encode(value: &impl Serialize) -> Result<String, ApplicationError> {
-    serde_json::to_string(value)
-        .map_err(|error| ApplicationError::StoreUnavailable(error.to_string()))
-}
-
-fn decode<T: DeserializeOwned>(json: &str) -> Result<T, ApplicationError> {
-    serde_json::from_str(json).map_err(|error| ApplicationError::StoreCorrupt(error.to_string()))
-}
-
-fn rows<T>(
-    db: &Connection,
-    sql: &str,
-    params: impl rusqlite::Params,
-    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
-) -> Result<Vec<T>, ApplicationError> {
-    db.prepare(sql)
-        .map_err(sql_error)?
-        .query_map(params, map)
-        .map_err(sql_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sql_error)
-}
+use governance::{decode, encode, rows, sql_error};
 
 impl SqliteStore {
     fn write_at<A, R>(
@@ -253,18 +219,15 @@ impl StateStorePort for SqliteStore {
     fn load_breaker(&self, endpoint_key: &str) -> StoreResult<BreakerState> {
         self.read(|db| admission::breaker(db, endpoint_key))
     }
-
     fn claim_breaker_probe(&self, req: &ClaimProbeRequest) -> StoreResult<Option<ClaimedProbe>> {
         self.write(|db| admission::claim(db, req, self.clock.as_ref()))
     }
-
     fn finalize_breaker_outcome(
         &self,
         req: &BreakerFinalizeRequest,
     ) -> StoreResult<FenceResult<BreakerState>> {
         self.write(|db| admission::complete(db, req, self.clock.as_ref()))
     }
-
     fn load_registry(&self) -> StoreResult<SessionRegistry> {
         self.read(session::registry)
     }
@@ -346,6 +309,35 @@ impl StateStorePort for SqliteStore {
 
     fn list_eligible_skills(&self, project_root: &str) -> StoreResult<Vec<IndexedSkillRecord>> {
         self.read(|db| catalog::eligible(db, project_root))
+    }
+
+    fn list_visible_winners(&self, project_root: &str) -> StoreResult<Vec<IndexedSkillRecord>> {
+        self.read(|db| governance::visible_winners(db, project_root))
+    }
+
+    fn load_governance_observations(
+        &self,
+        project_root: Option<&str>,
+    ) -> StoreResult<Vec<GovernanceScopeObservation>> {
+        self.read(|db| governance::observations(db, project_root))
+    }
+
+    fn load_local_replay_attestation(&self) -> StoreResult<Option<LocalReplayAttestation>> {
+        self.read(governance::load_replay_attestation)
+    }
+
+    fn save_local_replay_attestation(
+        &self,
+        attestation: &LocalReplayAttestation,
+    ) -> StoreResult<()> {
+        self.write(|db| governance::save_replay_attestation(db, attestation))
+    }
+
+    fn load_governance_audit_snapshot(
+        &self,
+        project_root: &str,
+    ) -> StoreResult<GovernanceAuditSnapshot> {
+        self.read(|db| governance::audit_snapshot(db, project_root))
     }
 
     fn list_eligible_skills_with_revision(

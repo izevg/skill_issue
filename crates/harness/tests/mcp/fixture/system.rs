@@ -83,6 +83,7 @@ impl ConfigPort for Runtime {
             update_auto: false,
             no_update_env: false,
             extra_roots: vec![],
+            alias_overlay: Default::default(),
         })
     }
 

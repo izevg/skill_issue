@@ -12,6 +12,7 @@ use skill_issue_application::ApplicationError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     pub config_file: PathBuf,
+    pub aliases_file: PathBuf,
     pub state_db: PathBuf,
     pub data_dir: PathBuf,
     pub backups_dir: PathBuf,
@@ -29,6 +30,7 @@ impl AppPaths {
         let cache_dir = absolute_env("SKILL_ISSUE_CACHE_DIR").unwrap_or(cache);
         let paths = Self {
             config_file: config.join("config.toml"),
+            aliases_file: config.join("aliases.toml"),
             state_db: absolute_env("SKILL_ISSUE_DB").unwrap_or_else(|| data_dir.join("state.db")),
             backups_dir: data_dir.join("backups"),
             data_dir,

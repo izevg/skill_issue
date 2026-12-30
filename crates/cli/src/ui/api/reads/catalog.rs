@@ -5,7 +5,7 @@ use skill_issue_application::ports::{IndexedSkillRecord, RootKind, StateStorePor
 
 use crate::{commands::issue_json, output::Failure, runtime::Runtime};
 
-use super::Request;
+use super::{Request, governance::attach_governance};
 
 type Issues = BTreeMap<(String, String), Vec<Value>>;
 
@@ -133,13 +133,16 @@ fn take_issues(record: &IndexedSkillRecord, issues: &mut Issues) -> Option<Vec<V
 
 fn skill_json(record: &IndexedSkillRecord, diagnostics: Vec<Value>) -> Value {
     let repairable = is_repairable(&diagnostics);
-    json!({
-        "scope_root_id":record.key.scope_root_id,"path":record.rel_path,
-        "skill_id":record.key.skill_id,"name":record.name,"available":record.available && record.recommendable,
-        "description":record.description,"version":record.version,"token_estimate":record.token_estimate,
-        "keywords":record.keywords,"content_fingerprint":record.key.version_hash,"resource_count":record.resource_count,
-        "repairable":repairable,"validation_issues":diagnostics,
-    })
+    attach_governance(
+        json!({
+            "scope_root_id":record.key.scope_root_id,"path":record.rel_path,
+            "skill_id":record.key.skill_id,"name":record.name,"available":record.available && record.recommendable,
+            "description":record.description,"version":record.version,"token_estimate":record.token_estimate,
+            "keywords":record.keywords,"content_fingerprint":record.key.version_hash,"resource_count":record.resource_count,
+            "repairable":repairable,"validation_issues":diagnostics,
+        }),
+        record,
+    )
 }
 
 fn is_repairable(diagnostics: &[Value]) -> bool {

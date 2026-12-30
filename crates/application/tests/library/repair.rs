@@ -66,6 +66,7 @@ fn repair_req(
         plan_id,
         expected_sha256,
         mode,
+        keyword_edit: None,
     }
 }
 

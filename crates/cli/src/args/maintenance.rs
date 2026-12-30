@@ -4,7 +4,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use skill_issue_harness::HarnessId;
 use skill_issue_setup::Scope;
 
-use super::harness;
+use super::{AliasesAction, harness};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum ScopeArg {
@@ -84,6 +84,17 @@ pub(crate) enum Library {
         backup_id: String,
         #[arg(long)]
         confirm_maintenance: bool,
+    },
+    Audit {
+        #[arg(long)]
+        project_root: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(visible_alias = "overlay")]
+    Aliases {
+        #[command(subcommand)]
+        action: AliasesAction,
     },
 }
 

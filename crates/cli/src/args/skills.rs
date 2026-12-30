@@ -114,6 +114,33 @@ pub(crate) struct Repair {
     pub backup_id: Option<String>,
     #[arg(long)]
     pub confirm_maintenance: bool,
+    #[arg(long = "add-keyword", conflicts_with = "set_keywords")]
+    pub add_keyword: Vec<String>,
+    #[arg(
+        long = "set-keywords",
+        value_delimiter = ',',
+        conflicts_with = "add_keyword"
+    )]
+    pub set_keywords: Option<Vec<String>>,
+}
+
+impl Repair {
+    pub(crate) fn plan_for(root: String, skill: String, keywords: Option<Vec<String>>) -> Self {
+        Self {
+            json: true,
+            root,
+            skill,
+            plan: true,
+            apply: false,
+            rollback: false,
+            plan_id: None,
+            expect_sha256: None,
+            backup_id: None,
+            confirm_maintenance: false,
+            add_keyword: Vec::new(),
+            set_keywords: keywords,
+        }
+    }
 }
 
 #[derive(Subcommand)]

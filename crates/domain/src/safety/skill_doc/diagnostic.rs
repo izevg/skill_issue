@@ -8,7 +8,7 @@ pub enum SkillIssueSeverity {
 }
 
 /// Canonical diagnostic codes from `skill-library-governance.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SkillIssueCode {
     /// Missing/invalid delimiters, unclosed quote, bad indentation, or type mismatch.
     InvalidFrontmatter,
@@ -34,6 +34,8 @@ pub enum SkillIssueCode {
     MissingSkillMd,
     /// Relative markdown link in `SKILL.md` targets a missing local resource.
     ResourceMissingRef,
+    /// Optional advisory facet (`role`, `roles`, `domain`) is invalid or oversized and ignored.
+    InvalidFacet,
 }
 
 macro_rules! wire_codes {
@@ -70,6 +72,7 @@ wire_codes! {
     MixedLineEndings => "MIXED_LINE_ENDINGS",
     MissingSkillMd => "MISSING_SKILL_MD",
     ResourceMissingRef => "RESOURCE_MISSING_REF",
+    InvalidFacet => "INVALID_FACET",
 }
 
 /// Single structured validation diagnostic.

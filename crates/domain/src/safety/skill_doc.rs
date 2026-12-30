@@ -1,14 +1,24 @@
 //! Strict `SKILL.md` YAML frontmatter parser, validator, and surgical span repair.
 
 mod diagnostic;
+mod keywords;
 mod refs;
+mod repair;
 mod yaml;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use crate::identity::is_valid_slug;
+
 pub use diagnostic::{SkillDiagnostic, SkillIssueCode, SkillIssueSeverity};
+pub use keywords::{
+    KeywordEdit, MAX_DOMAIN_CHARS, MAX_KEYWORD_CHARS, MAX_KEYWORDS, MAX_ROLE_CHARS,
+    MAX_ROLES_PER_ENTRY, format_keywords_value, merge_keywords, normalize_domain,
+    normalize_keywords, normalize_roles, parse_advisory_facets,
+};
 pub use refs::find_missing_resource_refs;
+use repair::{missing_frontmatter, offer_repair, surgical_repair};
 pub use yaml::YamlValue;
 
 /// Typed top-level mapping from a YAML parser.
@@ -50,6 +60,10 @@ pub struct SkillFrontmatter {
     pub requires: Vec<String>,
     /// Mutually exclusive skill IDs.
     pub conflicts_with: Vec<String>,
+    /// Optional multi-valued advisory roles (never written into `workflow` tag).
+    pub roles: Vec<String>,
+    /// Optional advisory domain label (open vocabulary).
+    pub domain: Option<String>,
 }
 
 /// Validation result including an optional surgical frontmatter repair patch.
@@ -84,15 +98,7 @@ fn push_diag(
 
 /// Validates a `skill_id` against `[a-z0-9][a-z0-9._-]{0,127}`.
 pub fn is_valid_skill_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 {
-        return false;
-    }
-    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
-    first_ok
-        && bytes.iter().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-        })
+    is_valid_slug(id, 128)
 }
 
 fn string_field(value: &YamlValue) -> Result<String, SkillIssueCode> {
@@ -142,8 +148,15 @@ fn extend_conflicts<'a>(conflicts: &mut Vec<String>, values: impl Iterator<Item 
 pub fn validate_parsed_frontmatter(
     parsed: &ParsedFrontmatter,
 ) -> Result<SkillFrontmatter, SkillIssueCode> {
+    validate_parsed_with_facet_warnings(parsed).map(|(fm, _)| fm)
+}
+
+fn validate_parsed_with_facet_warnings(
+    parsed: &ParsedFrontmatter,
+) -> Result<(SkillFrontmatter, Vec<String>), SkillIssueCode> {
     let field = |key| parsed.fields.get(key).map(string_field).transpose();
-    Ok(SkillFrontmatter {
+    let (roles, domain, facet_warnings) = parse_advisory_facets(parsed);
+    let fm = SkillFrontmatter {
         id: field("id")?,
         name: field("name")?,
         description: field("description")?,
@@ -152,7 +165,10 @@ pub fn validate_parsed_frontmatter(
         tags: list_field(parsed, "tags")?,
         requires: list_field(parsed, "requires")?,
         conflicts_with: read_conflicts(parsed)?,
-    })
+        roles,
+        domain,
+    };
+    Ok((fm, facet_warnings))
 }
 
 fn list_field(parsed: &ParsedFrontmatter, key: &str) -> Result<Vec<String>, SkillIssueCode> {
@@ -169,14 +185,14 @@ fn read_conflicts(parsed: &ParsedFrontmatter) -> Result<Vec<String>, SkillIssueC
     Ok(conflicts)
 }
 
-struct FrontmatterSpan<'a> {
-    fm_text: &'a str,
-    close_and_body: &'a str,
-    nl: &'a str,
-    mixed_nl: bool,
+pub(super) struct FrontmatterSpan<'a> {
+    pub(super) fm_text: &'a str,
+    pub(super) close_and_body: &'a str,
+    pub(super) nl: &'a str,
+    pub(super) mixed_nl: bool,
 }
 
-fn split_frontmatter(raw: &str) -> Option<FrontmatterSpan<'_>> {
+pub(super) fn split_frontmatter(raw: &str) -> Option<FrontmatterSpan<'_>> {
     let (after_open, nl) = raw
         .strip_prefix("---\r\n")
         .map(|rest| (rest, "\r\n"))
@@ -229,56 +245,12 @@ fn yaml_quote(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-type ValueSpans = BTreeMap<String, Range<usize>>;
-
-fn surgical_repair(
-    span: &FrontmatterSpan<'_>,
-    fm: &SkillFrontmatter,
-    dir_slug: &str,
-    spans: &ValueSpans,
-) -> String {
-    let mut frontmatter = span.fm_text.to_string();
-    let mut replacements = Vec::new();
-    for (key, old, replacement) in [
-        ("name", fm.name.as_deref(), yaml_quote(dir_slug)),
-        ("description", fm.description.as_deref(), yaml_quote("")),
-    ] {
-        if old.is_none_or(|text| text.trim().is_empty()) {
-            if let Some(range) = spans.get(key) {
-                replacements.push((range.clone(), replacement));
-            } else {
-                frontmatter.push_str(&format!("{key}: {replacement}{}", span.nl));
-            }
-        }
-    }
-    replacements.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
-    for (range, value) in replacements {
-        frontmatter.replace_range(range, &value);
-    }
-    format!("---{}{frontmatter}{}", span.nl, span.close_and_body)
+pub(super) enum FieldSpan {
+    Inline(Range<usize>),
+    WholeLine(Range<usize>),
 }
 
-fn check_repair(repair: &str) -> Result<(), ParseError> {
-    let span = split_frontmatter(repair)
-        .filter(|span| !span.mixed_nl)
-        .ok_or(INVALID_YAML)?;
-    let (parsed, _) = yaml::parse(span.fm_text)?;
-    validate_parsed_frontmatter(&parsed)
-        .map_err(|code| (code, "proposed repair has an invalid field type"))?;
-    Ok(())
-}
-
-fn offer_repair(report: &mut SkillValidationReport, repair: String) {
-    match check_repair(&repair) {
-        Ok(()) => report.proposed_repair = Some(repair),
-        Err((code, message)) => push_diag(
-            &mut report.diagnostics,
-            code,
-            SkillIssueSeverity::Warning,
-            message,
-        ),
-    }
-}
+pub(super) type ValueSpans = BTreeMap<String, FieldSpan>;
 
 fn validate_fields(
     fm: &SkillFrontmatter,
@@ -340,7 +312,7 @@ fn validate_fields(
     (needs_repair, !desc.is_empty())
 }
 
-fn error_report(
+pub(super) fn error_report(
     dir_slug: &str,
     code: SkillIssueCode,
     msg: &str,
@@ -360,29 +332,74 @@ fn error_report(
     }
 }
 
-fn missing_frontmatter(raw: &str, dir_slug: &str) -> SkillValidationReport {
-    let nl = raw
-        .find('\n')
-        .filter(|&i| raw[..i].ends_with('\r'))
-        .map_or("\n", |_| "\r\n");
-    let repair = format!(
-        "---{nl}name: {}{nl}description: \"\"{nl}---{nl}{raw}",
-        yaml_quote(dir_slug)
-    );
-    let mut report = error_report(
-        dir_slug,
-        SkillIssueCode::InvalidFrontmatter,
-        "missing or unterminated YAML frontmatter delimiters",
-        false,
-    );
-    offer_repair(&mut report, repair);
-    report
-}
-
 /// Strictly parses and validates `SKILL.md` contents without mutating any files.
 pub fn parse_and_validate_skill_md(raw: &str, dir_slug: &str) -> SkillValidationReport {
+    plan_frontmatter_repair(raw, dir_slug, None)
+}
+
+struct CheckedFrontmatter {
+    fm: SkillFrontmatter,
+    spans: ValueSpans,
+    target_keywords: Option<Vec<String>>,
+    facet_warnings: Vec<String>,
+}
+
+fn parse_frontmatter_checked(
+    span: &FrontmatterSpan<'_>,
+    keyword_edit: Option<&KeywordEdit>,
+) -> Result<CheckedFrontmatter, ParseError> {
+    let (parsed, spans) = yaml::parse(span.fm_text)?;
+    let (fm, facet_warnings) = validate_parsed_with_facet_warnings(&parsed)
+        .map_err(|code| (code, "invalid type for skill field"))?;
+    let target_keywords = keyword_edit
+        .map(|edit| {
+            merge_keywords(&fm.keywords, edit)
+                .map_err(|code| (code, "invalid operator keyword edit"))
+        })
+        .transpose()?;
+    Ok(CheckedFrontmatter {
+        fm,
+        spans,
+        target_keywords,
+        facet_warnings,
+    })
+}
+
+fn attach_surgical_repair(
+    report: &mut SkillValidationReport,
+    raw: &str,
+    dir_slug: &str,
+    span: &FrontmatterSpan<'_>,
+    checked: &CheckedFrontmatter,
+    keyword_edit: Option<&KeywordEdit>,
+) {
+    let keyword_plan = keyword_edit.zip(checked.target_keywords.as_deref());
+    match surgical_repair(span, &checked.fm, dir_slug, &checked.spans, keyword_plan) {
+        Some(repair) if repair != raw => offer_repair(report, repair),
+        Some(_) => {}
+        None => {
+            report.manual_resolution_required = true;
+            push_diag(
+                &mut report.diagnostics,
+                SkillIssueCode::InvalidFrontmatter,
+                SkillIssueSeverity::Warning,
+                "keywords block cannot be edited without discarding YAML comments; manual resolution required",
+            );
+        }
+    }
+}
+
+/// Parses, validates, and optionally plans a surgical `keywords` frontmatter repair.
+///
+/// Preserves existing keys, comments, line endings, and body bytes. Mixed line endings
+/// or destructive comment removals return `manual_resolution_required = true` with no proposal.
+pub fn plan_frontmatter_repair(
+    raw: &str,
+    dir_slug: &str,
+    keyword_edit: Option<&KeywordEdit>,
+) -> SkillValidationReport {
     let Some(span) = split_frontmatter(raw) else {
-        return missing_frontmatter(raw, dir_slug);
+        return missing_frontmatter(raw, dir_slug, keyword_edit);
     };
     if span.mixed_nl {
         return error_report(
@@ -392,25 +409,28 @@ pub fn parse_and_validate_skill_md(raw: &str, dir_slug: &str) -> SkillValidation
             true,
         );
     }
-    let (parsed, spans) = match yaml::parse(span.fm_text) {
+    let checked = match parse_frontmatter_checked(&span, keyword_edit) {
         Ok(parsed) => parsed,
         Err((code, msg)) => return error_report(dir_slug, code, msg, false),
     };
-    let fm = match validate_parsed_frontmatter(&parsed) {
-        Ok(fields) => fields,
-        Err(code) => {
-            return error_report(dir_slug, code, "invalid type for skill field", false);
-        }
-    };
-    let resolved_id = fm
+    let resolved_id = checked
+        .fm
         .id
         .as_deref()
         .filter(|id| is_valid_skill_id(id))
         .unwrap_or(dir_slug)
         .to_owned();
-    let mut diagnostics = Vec::new();
+    let mut diagnostics: Vec<SkillDiagnostic> = checked
+        .facet_warnings
+        .iter()
+        .map(|msg| SkillDiagnostic {
+            code: SkillIssueCode::InvalidFacet,
+            severity: SkillIssueSeverity::Warning,
+            message: msg.clone(),
+        })
+        .collect();
     let (needs_repair, desc_present) =
-        validate_fields(&fm, &resolved_id, raw.len(), &mut diagnostics);
+        validate_fields(&checked.fm, &resolved_id, raw.len(), &mut diagnostics);
     let has_error = diagnostics
         .iter()
         .any(|d| d.severity == SkillIssueSeverity::Error);
@@ -422,12 +442,9 @@ pub fn parse_and_validate_skill_md(raw: &str, dir_slug: &str) -> SkillValidation
         manual_resolution_required: false,
         recommendable: !has_error && desc_present,
     };
-    if needs_repair {
-        let repair = surgical_repair(&span, &fm, dir_slug, &spans);
-        if repair != raw {
-            offer_repair(&mut report, repair);
-        }
+    if needs_repair || keyword_edit.is_some() {
+        attach_surgical_repair(&mut report, raw, dir_slug, &span, &checked, keyword_edit);
     }
-    report.frontmatter = Some(fm);
+    report.frontmatter = Some(checked.fm);
     report
 }

@@ -65,7 +65,15 @@ PRAGMA wal_autocheckpoint = 1000;
 
 ## Relational & FTS5 Schema
 
-The canonical schema lives in `crates/adapters/src/sqlite_store/schema.sql` at `PRAGMA user_version = 5`. The migrations in `crates/adapters/src/sqlite_store/migrate.rs` follow `v1 -> v2 -> v3 -> v4 -> v5`. Adapter tests compare the canonical SQLite catalog from a clean database with the SQL listing below and with independent upgrades from populated v1 and v2 databases. The comparisons require exact agreement on tables, constraints, foreign key actions, virtual tables, indexes including partial-index predicates, and triggers.
+The canonical schema lives in `crates/adapters/src/sqlite_store/schema.sql` at `PRAGMA user_version = 6`. The migrations in `crates/adapters/src/sqlite_store/migrate.rs` follow `v1 -> v2 -> v3 -> v4 -> v5 -> v6`. Adapter tests compare the canonical SQLite catalog from a clean database with the SQL listing below and with independent upgrades from populated v1, v2, v4, and v5 databases. The comparisons require exact agreement on tables, constraints, foreign key actions, virtual tables, indexes including partial-index predicates, and triggers.
+
+Catalog publication commits `catalog_meta.overlay_json`, the alias-set digest, skill facets and
+FTS5 rows in one transaction. The projection contains the compiled decisions, including
+quarantine diagnostics. Audit compares pending decisions with this snapshot and reports
+`overlay.refresh_required` when they differ. A disabled overlay has a null projection.
+Opening a preview v6 database without this column invalidates fixture-derived attestations.
+An enabled catalog with legacy aliases requires an index refresh before audit. Fixture replay
+uses synthetic catalogs and never certifies operator aliases.
 
 A v4 upgrade classifies each stored description with Rust `trim().is_empty()`, just like a fresh scan. A blank entry remains active for pull and can shadow a lower-priority entry. If the active catalog changes, the migration advances the revision and updates session bindings and native origins in the same transaction. A count-only upgrade preserves the revision.
 
@@ -86,6 +94,7 @@ CREATE TABLE skill_roots (
     root_path           TEXT NOT NULL UNIQUE,
     priority            INTEGER NOT NULL,
     created_at_ms       INTEGER NOT NULL,
+    portable_namespace  TEXT,
     CHECK ((scope_kind = 'global' AND project_key IS NULL AND priority = 10)
         OR (scope_kind = 'extra' AND priority = 50)
         OR (scope_kind = 'project' AND project_key IS NOT NULL AND priority = 100))
@@ -96,7 +105,9 @@ CREATE UNIQUE INDEX idx_only_global_root ON skill_roots(scope_kind)
 CREATE TABLE catalog_meta (
     singleton           INTEGER PRIMARY KEY CHECK (singleton = 1),
     revision            INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    pending_cleanup     INTEGER NOT NULL DEFAULT 0 CHECK (pending_cleanup IN (0, 1))
+    pending_cleanup     INTEGER NOT NULL DEFAULT 0 CHECK (pending_cleanup IN (0, 1)),
+    alias_set_digest    TEXT NOT NULL DEFAULT '',
+    overlay_json        TEXT
 );
 INSERT INTO catalog_meta(singleton) VALUES (1);
 
@@ -130,6 +141,12 @@ CREATE TABLE skills (
     indexed_at_ms       INTEGER NOT NULL,
     indexed_token_count INTEGER NOT NULL DEFAULT 0,
     is_recommendable    INTEGER NOT NULL DEFAULT 1,
+    text_digest         TEXT NOT NULL DEFAULT '',
+    roles_json          TEXT NOT NULL DEFAULT '[]',
+    domain              TEXT,
+    aliases_json        TEXT NOT NULL DEFAULT '[]',
+    overlay_status      TEXT NOT NULL DEFAULT 'none' CHECK (overlay_status IN ('none', 'active', 'quarantined')),
+    evidence_status     TEXT,
     UNIQUE (scope_root_id, skill_id),
     UNIQUE (scope_root_id, canonical_dir)
 );
@@ -424,6 +441,15 @@ INSERT INTO permit_clock VALUES (1, 1);
 CREATE TABLE endpoint_clocks (
     endpoint_key TEXT PRIMARY KEY,
     last_clock_ms INTEGER NOT NULL CHECK (last_clock_ms >= 0)
+);
+
+CREATE TABLE local_replay_attestations (
+    singleton       INTEGER PRIMARY KEY CHECK (singleton = 1),
+    corpus_digest   TEXT NOT NULL,
+    rules_digest    TEXT NOT NULL,
+    alias_digest    TEXT NOT NULL,
+    test_set_digest TEXT NOT NULL,
+    attested_at_ms  INTEGER NOT NULL CHECK (attested_at_ms >= 0)
 );
 ```
 

@@ -175,6 +175,7 @@ MODELS=(
   "patch:GuardedPatch:GuardedPatch.cfg:GuardedPatchFault.cfg:MutualExclusionUnderLock"
   "governor:InvocationGovernor:InvocationGovernor.cfg:InvocationGovernorStaleDebitFault.cfg:BudgetNeverOvershoots"
   "retrieval:CatalogSnapshotFence:CatalogSnapshotFence.cfg:CatalogSnapshotFenceFault.cfg:SnapshotConsistent"
+  "governance:AliasOverlayGovernance:AliasOverlayGovernance.cfg:AliasOverlayGovernanceFault.cfg:StaleOrAmbiguousNeverActive"
 )
 
 for entry in "${MODELS[@]}"; do
@@ -189,5 +190,6 @@ run_tlc_fault "$SCRIPT_DIR/retrieval" CatalogSnapshotFence CatalogSnapshotLexica
 run_tlc_positive "$SCRIPT_DIR/session" SessionDelivery SessionDeliveryVersions.cfg
 run_tlc_fault "$SCRIPT_DIR/breaker" CircuitBreakerLease CircuitBreakerLeaseStaleSend.cfg ProbeSendHasCurrentOwner
 run_tlc_fault "$SCRIPT_DIR/governor" InvocationGovernor InvocationGovernorFilteredReadFault.cfg FilteredReadNeverDelivers
+run_tlc_fault "$SCRIPT_DIR/governance" AliasOverlayGovernance AliasOverlayGovernanceDeliveryFault.cfg DeliveryIdentityPreservedOnAliasOnly
 
 echo "All Specular TLA+ models passed SANY, positive TLC, and negative-control fault checks."

@@ -33,6 +33,7 @@ fn populate(env: &CompositionEnv) -> TestResult {
         priority: 100,
         project_key: Some("/project".into()),
         root_path: local.to_str().ok_or("invalid path")?.into(),
+        portable_namespace: None,
     };
     let roots = [env.root.clone(), project];
     let library = ContainedLibraryFs::new(roots.clone(), env.dir.path().join("backups"))?;

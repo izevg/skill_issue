@@ -158,14 +158,16 @@ fn uninstall_plans(plans: &[&Plan], guard: &Guard) -> Result<ResultOutput, Failu
 }
 
 pub(super) fn library(action: Library) -> Result<ResultOutput, Failure> {
-    let env = setup_env()?;
-    let project = current_project()?;
     match action {
+        Library::Audit { project_root, .. } => super::governance::audit(project_root),
+        Library::Aliases { action } => super::governance::aliases(action),
         Library::Isolate {
             harness,
             scope,
             guard,
         } => {
+            let env = setup_env()?;
+            let project = current_project()?;
             let scope = scope.map_or_else(|| Scope::default_for(harness), Scope::from);
             let plan = plan_library_isolate(&env, &project, harness, scope)?;
             finish(&plan, &guard, apply_library_isolate)
@@ -174,6 +176,8 @@ pub(super) fn library(action: Library) -> Result<ResultOutput, Failure> {
             backup_id,
             confirm_maintenance,
         } => {
+            let env = setup_env()?;
+            let project = current_project()?;
             restore_library_isolate(&env, &project, &backup_id, confirm_maintenance)?;
             Ok(json!({"schema_version":"1","restored":true,"backup_id":backup_id}).into())
         }

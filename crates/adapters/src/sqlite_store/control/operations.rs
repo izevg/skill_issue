@@ -20,6 +20,8 @@ pub enum OperationKind {
         plan_id: String,
         expect_sha256: String,
         confirm_maintenance: bool,
+        #[serde(default)]
+        keywords: Option<Vec<String>>,
     },
     RepairRollback {
         scope_root_id: String,

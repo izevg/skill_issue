@@ -2,14 +2,19 @@
 
 use std::collections::BTreeMap;
 
+use skill_issue_domain::governance::{AliasOverlayFile, OverlayStatus, QuarantinedAliasEntry};
 use skill_issue_domain::safety::{SkillFrontmatter, SkillIssueCode, SkillIssueSeverity};
 use skill_issue_domain::session::{ActiveCatalog, CatalogEntry, SkillKey};
 
+use super::governance::{
+    apply_overlay_to_records, compile_library_overlay, empty_alias_set_digest, scope_tier_for_kind,
+};
 use super::{duplicate_indices, duplicate_message, validate_raw_skill};
 use crate::ApplicationError;
 use crate::ports::{
-    CatalogPublishOutcome, CatalogPublishRequest, IndexedSkillRecord, LibraryFsPort, RawSkillFile,
-    ScopedSkillRoot, SkillIssueRecord, StateStorePort,
+    CatalogPublishOutcome, CatalogPublishRequest, IndexedSkillRecord, LibraryFsPort,
+    LocalReplayAttestation, RawSkillFile, ScopedSkillRoot, SkillGovernanceMeta, SkillIssueRecord,
+    StateStorePort,
 };
 
 /// Injected ports required to index configured trusted roots.
@@ -20,9 +25,9 @@ pub struct IndexDeps<'a> {
     pub fs: &'a dyn LibraryFsPort,
 }
 
-/// Summary returned after committing an atomic catalog update.
+/// Summary returned after committing an atomic catalog update with optional alias overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexSummary {
+pub struct IndexWithOverlaySummary {
     /// New catalog revision number.
     pub catalog_revision: u64,
     /// Total active winning skill records committed.
@@ -31,6 +36,12 @@ pub struct IndexSummary {
     pub issue_count: usize,
     /// Number of candidate files rejected by containment checks.
     pub rejected_paths: usize,
+    /// Active compiled `alias_set_digest`.
+    pub alias_set_digest: String,
+    /// Number of active overlay entries compiled into FTS5.
+    pub active_aliases: usize,
+    /// Overlay entries quarantined and excluded from FTS5.
+    pub quarantined_aliases: Vec<QuarantinedAliasEntry>,
 }
 
 fn record_from_raw(
@@ -68,6 +79,16 @@ fn record_from_raw(
         project_key: root.project_key.clone(),
         rel_path: raw.rel_path.clone(),
     };
+    let text_digest = raw.file_sha256.clone();
+    let governance = SkillGovernanceMeta {
+        text_digest,
+        roles: fm.roles,
+        domain: fm.domain,
+        scope_tier: scope_tier_for_kind(root.scope_kind),
+        effective_aliases: Vec::new(),
+        overlay_status: OverlayStatus::None,
+        evidence_status: None,
+    };
     let record = IndexedSkillRecord {
         key,
         rel_path: raw.rel_path,
@@ -89,6 +110,7 @@ fn record_from_raw(
         token_estimate: raw.bytes.div_ceil(4),
         resource_count: raw.resources.len(),
         resources: raw.resources,
+        governance,
     };
     (record, entry)
 }
@@ -148,18 +170,34 @@ fn scan_one_root(
     Ok(rejected)
 }
 
-/// Scans configured trusted roots read-only, resolves duplicates deterministically,
-/// and publishes catalog revision, winning rows, diagnostics, and registry update atomically.
-pub fn index_library(
-    deps: &IndexDeps<'_>,
+/// Summary returned after committing an atomic catalog update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSummary {
+    /// New catalog revision number.
+    pub catalog_revision: u64,
+    /// Total active winning skill records committed.
+    pub indexed_skills: usize,
+    /// Total validation diagnostics recorded (including duplicates).
+    pub issue_count: usize,
+    /// Number of candidate files rejected by containment checks.
+    pub rejected_paths: usize,
+}
+
+pub(super) type ScannedLibrary = (
+    Vec<IndexedSkillRecord>,
+    BTreeMap<(String, String), CatalogEntry>,
+    (BTreeMap<String, Vec<SkillIssueRecord>>, usize),
+);
+
+pub(super) fn scan_winning_records(
+    fs: &dyn LibraryFsPort,
     roots: &[ScopedSkillRoot],
-) -> Result<IndexSummary, ApplicationError> {
-    let expected_revision = deps.store.health_check()?.catalog_revision;
+) -> Result<ScannedLibrary, ApplicationError> {
     let mut scanned = Vec::new();
     let mut issues_map = BTreeMap::new();
     let mut total_rejected = 0_usize;
     for root in roots {
-        total_rejected += scan_one_root(deps.fs, root, &mut scanned, &mut issues_map)?;
+        total_rejected += scan_one_root(fs, root, &mut scanned, &mut issues_map)?;
     }
     let duplicates: BTreeMap<_, _> =
         duplicate_indices(scanned.iter().enumerate().map(|(i, (rec, _))| {
@@ -189,11 +227,52 @@ pub fn index_library(
         entries.insert(rec.key.slot_id(), entry);
         records.push(rec);
     }
+    Ok((records, entries, (issues_map, total_rejected)))
+}
+
+/// Scans configured trusted roots read-only, resolves duplicates deterministically,
+/// and publishes catalog revision, winning rows, diagnostics, and registry update atomically.
+pub fn index_library(
+    deps: &IndexDeps<'_>,
+    roots: &[ScopedSkillRoot],
+) -> Result<IndexSummary, ApplicationError> {
+    let summary = index_library_with_overlay(deps, roots, None, None)?;
+    Ok(IndexSummary {
+        catalog_revision: summary.catalog_revision,
+        indexed_skills: summary.indexed_skills,
+        issue_count: summary.issue_count,
+        rejected_paths: summary.rejected_paths,
+    })
+}
+
+/// Scans configured trusted roots, compiles an optional central alias overlay, and publishes
+/// atomically while preserving `delivery_identity` (`content_fingerprint`) on alias-only updates.
+pub fn index_library_with_overlay(
+    deps: &IndexDeps<'_>,
+    roots: &[ScopedSkillRoot],
+    overlay: Option<&AliasOverlayFile>,
+    attestation: Option<&LocalReplayAttestation>,
+) -> Result<IndexWithOverlaySummary, ApplicationError> {
+    let expected_revision = deps.store.health_check()?.catalog_revision;
+    let (mut records, entries, (issues_map, total_rejected)) =
+        scan_winning_records(deps.fs, roots)?;
+    let compiled = overlay.map(|file| {
+        compile_library_overlay(file, roots, &records, attestation, |b| {
+            deps.fs.sha256_hex(b)
+        })
+    });
+    let alias_set_digest = match &compiled {
+        Some(result) => {
+            apply_overlay_to_records(&mut records, result);
+            result.alias_set_digest.clone()
+        }
+        None => empty_alias_set_digest(|b| deps.fs.sha256_hex(b)),
+    };
     let indexed_skills = records.len();
     let issue_count: usize = issues_map.values().map(Vec::len).sum();
     let issues_by_root: Vec<(String, Vec<SkillIssueRecord>)> = issues_map.into_iter().collect();
     let next_rev = expected_revision.saturating_add(1);
-    let outcome = deps.store.publish_catalog_atomic(&CatalogPublishRequest {
+    let request = CatalogPublishRequest {
         expected_revision,
         records,
         roots: roots.to_vec(),
@@ -202,13 +281,23 @@ pub fn index_library(
             entries,
         },
         issues_by_root,
-    })?;
+        alias_set_digest,
+        overlay: compiled,
+    };
+    let outcome = deps.store.publish_catalog_atomic(&request)?;
+    let (active_aliases, quarantined_aliases) = request
+        .overlay
+        .map(|overlay| (overlay.active.len(), overlay.quarantined))
+        .unwrap_or_default();
     match outcome {
-        CatalogPublishOutcome::Published { revision } => Ok(IndexSummary {
+        CatalogPublishOutcome::Published { revision } => Ok(IndexWithOverlaySummary {
             catalog_revision: revision,
             indexed_skills,
             issue_count,
             rejected_paths: total_rejected,
+            alias_set_digest: request.alias_set_digest,
+            active_aliases,
+            quarantined_aliases,
         }),
         CatalogPublishOutcome::RevisionConflict => Err(ApplicationError::PreImageMismatch(
             "catalog revision changed during indexing".into(),

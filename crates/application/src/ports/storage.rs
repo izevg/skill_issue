@@ -8,13 +8,19 @@ use skill_issue_domain::governor::{
 use skill_issue_domain::retrieval::LexicalEvidence;
 use skill_issue_domain::safety::{SkillIssueCode, SkillIssueSeverity};
 use skill_issue_domain::session::{
-    ActiveCatalog, BindingStatus, CommittedTurnDecision, DeliveryChannel, FocusSnapshot,
-    ScoreObservation, ScoredCandidateInput, SessionRef, SessionRegistry, SkillKey, TerminalPayload,
+    BindingStatus, CommittedTurnDecision, DeliveryChannel, FocusSnapshot, ScoreObservation,
+    ScoredCandidateInput, SessionRef, SessionRegistry, SkillKey, TerminalPayload,
     TransitionOutcome,
 };
 
+use super::governance::{
+    GovernanceAuditSnapshot, GovernanceScopeObservation, LocalReplayAttestation,
+    SkillGovernanceMeta,
+};
 use super::system::ScopedSkillRoot;
 use crate::ApplicationError;
+
+pub use super::governance::{CatalogPublishOutcome, CatalogPublishRequest};
 
 mod admission;
 mod lifecycle;
@@ -29,7 +35,7 @@ pub use lifecycle::{
     LifecycleCommitOutcome, LifecycleTransition, SessionEventMeta, SkippedTurnCommit,
 };
 pub use load::{LoadStageCommit, LoadStageOutcome};
-pub use telemetry::RuntimeTelemetry;
+pub use telemetry::{CacheLookupError, FenceResult, RuntimeTelemetry, StoreHealth};
 
 /// Indexed skill metadata row returned by `StateStorePort`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +80,8 @@ pub struct IndexedSkillRecord {
     pub resource_count: usize,
     /// Sorted resource manifest used to verify the canonical skill fingerprint.
     pub resources: Vec<ResourceEntry>,
+    /// Advisory facets, `text_digest`, and compiled overlay metadata.
+    pub governance: SkillGovernanceMeta,
 }
 
 /// Stage 1 winner identity and controls. Payloads are fetched only after selection.
@@ -160,35 +168,6 @@ pub struct SkillIssueRecord {
     pub message: String,
     /// Pre-image SHA-256 digest of the inspected file.
     pub pre_image_sha256: String,
-}
-
-/// Summary health report for the durable SQLite store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreHealth {
-    /// True when SQLite opened in WAL mode with FTS5 available.
-    pub wal_and_fts_ok: bool,
-    /// Current catalog revision.
-    pub catalog_revision: u64,
-    /// Total active indexed skill rows.
-    pub indexed_skills: usize,
-    /// Total recorded validation issues.
-    pub issue_count: usize,
-}
-
-/// Error returned by the disposable scorer cache (treated as a cache miss on reads).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CacheLookupError {
-    /// Short diagnostic message describing cache read/write failure.
-    pub detail: String,
-}
-
-/// Explicit outcome of a fenced durable mutation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FenceResult<T> {
-    /// Live fence matched and the mutation committed atomically.
-    Accepted(T),
-    /// Fence check failed (stale owner, epoch, generation, or revision); state untouched.
-    StaleFence,
 }
 
 /// Controls that must stay stable for acknowledgment suppression.
@@ -444,33 +423,6 @@ pub struct NativeReadCommit {
     pub event_ts_ms: i64,
 }
 
-/// Atomic catalog publish bundle (revision + rows + diagnostics + registry update).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CatalogPublishRequest {
-    /// Expected current catalog revision.
-    pub expected_revision: u64,
-    /// Winning deduplicated skill metadata rows.
-    pub records: Vec<IndexedSkillRecord>,
-    /// Trusted root descriptors associated with the published catalog.
-    pub roots: Vec<ScopedSkillRoot>,
-    /// Authoritative next `ActiveCatalog` snapshot.
-    pub catalog: ActiveCatalog,
-    /// Validation diagnostics grouped by `scope_root_id`.
-    pub issues_by_root: Vec<(String, Vec<SkillIssueRecord>)>,
-}
-
-/// Result of atomic catalog publication.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CatalogPublishOutcome {
-    /// Published cleanly under the new monotonic revision.
-    Published {
-        /// Newly committed catalog revision.
-        revision: u64,
-    },
-    /// Current revision did not match `expected_revision`; caller must re-scan.
-    RevisionConflict,
-}
-
 /// Result of a durable state-store operation.
 pub type StoreResult<T> = Result<T, ApplicationError>;
 
@@ -553,6 +505,32 @@ pub trait StateStorePort {
     fn apply_lifecycle(&self, event: &LifecycleTransition) -> StoreResult<LifecycleCommitOutcome>;
     /// Lists all active eligible skill records visible to `project_root`.
     fn list_eligible_skills(&self, project_root: &str) -> StoreResult<Vec<IndexedSkillRecord>>;
+    /// Lists all active visible winners `V` (including non-recommendable) for governance audit.
+    fn list_visible_winners(&self, project_root: &str) -> StoreResult<Vec<IndexedSkillRecord>> {
+        self.list_eligible_skills(project_root)
+    }
+    /// Reads advisory session observation denominators scoped to `project_root` (or all scopes).
+    fn load_governance_observations(
+        &self,
+        _project_root: Option<&str>,
+    ) -> StoreResult<Vec<GovernanceScopeObservation>> {
+        Ok(Vec::new())
+    }
+    /// Loads the independently established local replay attestation, if one has been recorded.
+    fn load_local_replay_attestation(&self) -> StoreResult<Option<LocalReplayAttestation>> {
+        Ok(None)
+    }
+    /// Persists an independently established passing local replay attestation.
+    fn save_local_replay_attestation(&self, _att: &LocalReplayAttestation) -> StoreResult<()> {
+        Ok(())
+    }
+    /// Atomically loads one published revision snapshot for offline governance audit.
+    fn load_governance_audit_snapshot(
+        &self,
+        project: &str,
+    ) -> StoreResult<GovernanceAuditSnapshot> {
+        super::governance::default_audit_snapshot(self, project)
+    }
     /// Atomically reads the current catalog revision together with eligible skills (`M11`).
     fn list_eligible_skills_with_revision(
         &self,
