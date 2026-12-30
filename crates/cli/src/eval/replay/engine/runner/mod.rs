@@ -313,6 +313,7 @@ impl Engine<'_> {
             payload: TerminalPayload::Failed {
                 reason: "fixture load failure".into(),
             },
+            mcp_tool_id: None,
             native_witness: None,
             event_ts_ms: self.time(),
         })?;

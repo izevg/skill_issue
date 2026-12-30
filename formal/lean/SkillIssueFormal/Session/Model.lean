@@ -163,11 +163,11 @@ structure SessionState where
   latestPromptTsMs : Int := -1
   nextTurnSeq : TurnSeq := 1
   lastAppliedTurnSeq : TurnSeq := 0
-  seenInvocations : List Nat := []
+  loadFloorMs : Int := 0
   bindings : ScopedKey → Option BindingState := fun _ => none
 
-def initSession (identity : SessionRef) (role : SessionRole) : SessionState :=
-  { identity := identity, role := role }
+def initSession (identity : SessionRef) (role : SessionRole) (loadFloorMs : Int := 0) : SessionState :=
+  { identity, role, loadFloorMs }
 
 structure CatalogEntry where
   activeKey : ScopedKey
@@ -365,7 +365,7 @@ inductive EventId where
   | contextInvalidated (gen : Nat) (source : SourceIdentity)
   | reserveTurn (gen : Nat) (prompt : PromptIdentity)
   | turnScored (gen : Nat) (seq : TurnSeq)
-  | requestLoad (gen : Nat) (invocation : Nat)
+  | requestLoad (invocation : Nat)
   | loadTerminal (gen : Nat) (invocation : Nat) (kind : TerminalClass)
   | nativeRead (gen : Nat) (toolUseId : String)
   | setControl (gen sequence : Nat)

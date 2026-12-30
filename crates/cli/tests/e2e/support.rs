@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -108,9 +108,77 @@ pub(crate) fn loopback_response(
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let url = format!("http://{}/api/v1/decisions", listener.local_addr()?);
     let server = thread::spawn(move || {
-        let (socket, _) = listener.accept()?;
-        socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+        let socket = accept_probe(&listener)?;
         answer_probe(socket, status, body)
+    });
+    Ok((url, server))
+}
+
+fn accept_probe(listener: &TcpListener) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    listener.set_nonblocking(true)?;
+    while Instant::now() < deadline {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(false)?;
+                socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+                socket.set_write_timeout(Some(Duration::from_secs(4)))?;
+                return Ok(socket);
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(2))
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "missing loopback request",
+    ))
+}
+
+pub(crate) type ScoringKey = (String, Vec<String>);
+
+fn scoring_key(body: &[u8]) -> io::Result<ScoringKey> {
+    let wire: Value = serde_json::from_slice(body)?;
+    let prompt = wire["state"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("CURRENT REQUEST:\n"))
+        .ok_or_else(|| io::Error::other("missing prompt"))?;
+    let questions = wire["questions"]
+        .as_object()
+        .ok_or_else(|| io::Error::other("missing questions"))?;
+    let names = questions
+        .values()
+        .map(|q| {
+            q["instructions"]
+                .as_str()
+                .and_then(|s| s.split('`').nth(1))
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::other("missing candidate"))
+        })
+        .collect::<io::Result<_>>()?;
+    Ok((prompt.to_owned(), names))
+}
+
+pub(crate) fn loopback_scores(
+    mut replies: std::collections::BTreeMap<ScoringKey, Vec<u8>>,
+) -> TestResult<(String, thread::JoinHandle<io::Result<Vec<ScoringKey>>>)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let url = format!("http://{}/api/v1/decisions", listener.local_addr()?);
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        while !replies.is_empty() {
+            let mut socket = accept_probe(&listener)?;
+            let (_, body) = read_probe(&mut socket)?;
+            let key = scoring_key(&body)?;
+            let reply = replies
+                .remove(&key)
+                .ok_or_else(|| io::Error::other(format!("unexpected request {key:?}")))?;
+            write_probe(&mut socket, "200 OK", &reply)?;
+            requests.push(key);
+        }
+        Ok(requests)
     });
     Ok((url, server))
 }
@@ -120,7 +188,13 @@ pub(crate) fn answer_probe(
     status: &str,
     reply: &[u8],
 ) -> io::Result<String> {
-    let mut reader = BufReader::new(&mut socket);
+    let (request, _) = read_probe(&mut socket)?;
+    write_probe(&mut socket, status, reply)?;
+    Ok(request)
+}
+
+fn read_probe(socket: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
+    let mut reader = BufReader::new(socket);
     let mut request = String::new();
     reader.read_line(&mut request)?;
     let headers = reader
@@ -136,13 +210,16 @@ pub(crate) fn answer_probe(
     let size = length.1.trim().parse().map_err(io::Error::other)?;
     let mut body = vec![0; size];
     reader.read_exact(&mut body)?;
+    Ok((request, body))
+}
+
+fn write_probe(socket: &mut TcpStream, status: &str, reply: &[u8]) -> io::Result<()> {
     write!(
         socket,
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         reply.len()
     )?;
-    socket.write_all(reply)?;
-    Ok(request)
+    socket.write_all(reply)
 }
 
 pub(crate) struct Running(pub Child);

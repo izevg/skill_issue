@@ -1,6 +1,7 @@
 //! Unified invocation governor, read guard, and deferred workspace touch-set masks.
 
 pub mod decision;
+pub mod mcp_guard;
 pub mod read_guard;
 pub mod touch_set;
 
@@ -12,6 +13,10 @@ pub use decision::{
     ProjectInvocationOverride, ScoredObservations, SkipReason, UsageSnapshot,
     batch_complete_and_valid, cache_is_fresh, decide, is_stable_ack, resolve_observations,
     worst_case_posts,
+};
+pub use mcp_guard::{
+    McpDegradedDisposition, McpDegradedFacts, McpLoadFacts, VerifiedMcpLoadWitness,
+    classify_mcp_degraded, classify_mcp_load, derive_mcp_invocation_id, verify_mcp_load_promotion,
 };
 pub use read_guard::{
     MAX_SCAN_BYTES, MAX_TOKENS, NativeOrigin, NativePromotionInput, NativePromotionOutcome,

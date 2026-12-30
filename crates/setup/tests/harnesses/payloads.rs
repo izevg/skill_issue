@@ -13,7 +13,11 @@ type Event = (&'static str, i64, &'static str);
 const CODEX: &[Event] = &[
     ("SessionStart", 30, "startup|resume|clear|compact|fork"),
     ("UserPromptSubmit", 10, ""),
-    ("PostToolUse", 30, "^(apply_patch|Bash|shell|exec_command)$"),
+    (
+        "PostToolUse",
+        30,
+        "^(apply_patch|Bash|shell|exec_command|load_skill|mcp_skill[_-]issue_load_skill|.+(__|[.:/])load_skill)$",
+    ),
     ("Stop", 120, ""),
 ];
 const QODER: &[Event] = &[
@@ -124,7 +128,7 @@ fn cursor_installs_flat_hooks_with_timeouts() -> TestResult {
         payload,
         json!({"version": 1, "hooks": {
             "sessionStart": [{"command": command, "timeout": 30}],
-            "postToolUse": [{"command": command, "matcher": "^Shell$", "timeout": 30}],
+            "postToolUse": [{"command": command, "matcher": "^(Shell|load_skill|mcp_skill[_-]issue_load_skill|.+(__|[.:/])load_skill)$", "timeout": 30}],
             "afterShellExecution": [{"command": command, "timeout": 30}],
             "stop": [{"command": command, "timeout": 120}]
         }})
@@ -172,7 +176,7 @@ fn kimi_installs_only_the_four_supported_hook_fields() -> TestResult {
         payload,
         json!({"hooks": [
             {"event": "SessionStart", "matcher": "startup|resume", "command": command, "timeout": 30},
-            {"event": "PostToolUse", "matcher": "Write|Edit|Shell", "command": command, "timeout": 30}
+            {"event": "PostToolUse", "matcher": "Write|Edit|Shell|load_skill|mcp_skill[_-]issue_load_skill|.+(__|[.:/])load_skill", "command": command, "timeout": 30}
         ]})
     );
     Ok(())

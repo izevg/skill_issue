@@ -116,6 +116,7 @@ impl Input {
             is_error: self.is_error,
             truncated: self.truncated,
             ranged_or_partial: self.ranged_or_partial,
+            mcp_load: None,
         })
     }
 }

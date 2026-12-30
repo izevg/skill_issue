@@ -344,6 +344,7 @@ pub fn confirm_skill_load_terminal(
             receipt_ts_ms: req.receipt_ts_ms,
             whole_untransformed: req.whole_untransformed,
         },
+        mcp_tool_id: None,
         native_witness: None,
         event_ts_ms: req.event_ts_ms,
     })?;
@@ -356,4 +357,51 @@ pub fn confirm_skill_load_terminal(
         transition,
         delivery_state,
     })
+}
+
+/// Deterministic skill resolution shared by pull `load_skill` and `PostToolUse` observation:
+/// exact trimmed `skill_id`, then unique casefolded `skill_id`, unique casefolded display `name`,
+/// or unique `<stem>-agent` suffix.
+pub fn resolve_skill_record(
+    store: &dyn StateStorePort,
+    project: &str,
+    raw_id: &str,
+) -> Result<Option<IndexedSkillRecord>, ApplicationError> {
+    let id = raw_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    if let Some(exact) = store
+        .load_skill_record(project, id)?
+        .filter(|record| record.available)
+    {
+        return Ok(Some(exact));
+    }
+    let mut records = store.list_eligible_skills(project)?;
+    let folded = id.to_lowercase();
+    let suffix = format!("{folded}-agent");
+    for predicate in [
+        |record: &IndexedSkillRecord, key: &str| record.key.skill_id.to_lowercase() == key,
+        |record: &IndexedSkillRecord, key: &str| record.name.to_lowercase() == key,
+    ] {
+        if let Some(index) = unique_skill_index(&records, |record| predicate(record, &folded)) {
+            return Ok(Some(records.swap_remove(index)));
+        }
+    }
+    Ok(unique_skill_index(&records, |record| {
+        record.key.skill_id.to_lowercase() == suffix
+    })
+    .map(|index| records.swap_remove(index)))
+}
+
+fn unique_skill_index(
+    records: &[IndexedSkillRecord],
+    matches: impl Fn(&IndexedSkillRecord) -> bool,
+) -> Option<usize> {
+    let mut candidates = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.available && matches(record));
+    let (index, _) = candidates.next()?;
+    candidates.next().is_none().then_some(index)
 }

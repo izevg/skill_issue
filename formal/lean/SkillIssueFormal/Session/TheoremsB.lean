@@ -319,8 +319,8 @@ theorem THM_SM_08 (trusted : TrustedInputs) (r : Registry) (ev : SourceEnvelope)
     let out := step trusted r ev
     child.parent = parent ∧ child.identity.scope = parent.scope ∧
     child.identity.key.harnessId = parent.key.harnessId ∧
-    out.1.sessions child.identity.key = some (initSession child.identity (.child parent.key)) ∧
-    (∀ k, (initSession child.identity (.child parent.key)).bindings k = none) ∧
+    out.1.sessions child.identity.key = some (initSession child.identity (.child parent.key) ev.stampMs) ∧
+    (∀ k, (initSession child.identity (.child parent.key) ev.stampMs).bindings k = none) ∧
     out.1.sessions parent.key = some s ∧
     (∀ k, k ≠ child.identity.key → out.1.sessions k = r.sessions k) ∧
     out.1.receipts ⟨parent.key, .forkOp gen child.identity.key⟩ = some ev.stampMs ∧
@@ -520,5 +520,28 @@ theorem session_reachability_fresh_to_delivered :
   unfold replayReserved at hscore
   rw [hscore]
   refine ⟨⟨replayFrame, rfl⟩, rfl, rfl, rfl, _, _, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- An authenticated first arrival retains its source generation through invalidation.
+A retained request identity blocks any generation until the inclusive prune boundary. -/
+theorem gateway_request_replay (r : Registry) (t : SessionRef) (s : SessionState)
+    (inv gen : Nat) (stamp now : Int) (hs : r.sessions t.key = some s)
+    (hr : r.receipts ⟨t.key, .requestLoad inv⟩ = some stamp)
+    (cut : stamp ≤ cutoffMs now) :
+    let advanced := {r with sessions := updateFn r.sessions t.key ((r.sessions t.key).map (fun state => invalidateSession state now))}
+    let pruned := pruneRegistry advanced now
+    admittedSession advanced t s.gen stamp (.requestLoad (inv + 1)) = none ∧
+    admittedSession advanced t gen stamp (.requestLoad inv) = none ∧
+    pruned.receipts ⟨t.key, .requestLoad inv⟩ = none ∧
+    admittedSession pruned t gen stamp (.requestLoad inv) = none := by
+  dsimp only
+  rw [hs, Option.map_some]
+  have floor : stamp ≤ max (cutoffMs now) s.watermarkMs := by omega
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simp [admittedSession, liveSession, invalidateSession]
+  · simp [admittedSession, unseen, hr]
+  · simp [pruneRegistry, hr, invalidateSession, floor]
+  · simp [admittedSession, liveSession, pruneRegistry, writable, invalidateSession]
+    intro _ _ _ h
+    omega
 
 end SkillIssueFormal.Session

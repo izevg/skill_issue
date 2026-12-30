@@ -620,7 +620,7 @@ private theorem stage_keeps_origin (r : Session.Registry) (w : Session.SessionWr
       split
       · exact hrow
       · rename_i hguard
-        have hok : Session.loadRequestOk r s b pending w.nowMs = true := by simpa using hguard
+        have hok : Session.loadRequestOk r s b pending w.stampMs w.nowMs = true := by simpa using hguard
         have hne : pending.tuple.channel = .nativeRead → key ≠ pending.tuple.nativeOriginKey := by
           intro hch he
           subst key
@@ -942,7 +942,7 @@ private def witnessDispatch (r : Session.Registry) (origin : ReadOrigin) (rec : 
 private theorem witnessTerminalSuppression (channel : Session.DeliveryChannel) :
     PresentAndSuppresses (witnessTerminal channel).1 witnessTarget witnessKey := by
   let b := { witnessBinding with state := .loadRequested, pending := some (witnessPending channel) }
-  let s := { Session.setBinding witnessSession witnessKey b with seenInvocations := [11] }
+  let s := Session.setBinding witnessSession witnessKey b
   let ev := witnessEnvelope "terminal" 5 (.loadTerminal (witnessReport channel))
   refine terminal_delivery_suppression (witnessTrust ev) (witnessStaged channel) ev
     (witnessReport channel) ⟨witnessTuple channel, true, true, 5⟩ s b rfl rfl ?_ ?_ ?_ ?_ ?_

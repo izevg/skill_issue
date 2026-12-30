@@ -18,4 +18,4 @@ pub use scoring_types::{
     SkippedTurn,
 };
 pub use suppression::{is_present, should_suppress, should_suppress_reentry};
-pub use transitions::{NativeReadReport, SessionRegistry, TerminalReport};
+pub use transitions::{LoadStageOutcome, NativeReadReport, SessionRegistry, TerminalReport};

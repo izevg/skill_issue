@@ -306,7 +306,7 @@ private theorem progress_prune (r : Registry) (time : Int) :
   exact ⟨Nat.le_refl _, fun _ _ _ hb _ _ => hb⟩
 
 private theorem requested_not_delivered {r : Registry} {s : SessionState} {b : BindingState}
-    {p : PendingLoad} {time : Int} (h : ¬(!loadRequestOk r s b p time) = true) :
+    {p : PendingLoad} {stamp time : Int} (h : ¬(!loadRequestOk r s b p stamp time) = true) :
     b.state ≠ .delivered := by
   intro hd
   simp [loadRequestOk, hd] at h
@@ -451,7 +451,7 @@ theorem THM_SM_06 (trusted : TrustedInputs) (r : Registry) (ev : SourceEnvelope)
   constructor
   · intro other h
     simp [storeSession, h]
-  · refine ⟨invalidateSession s, by simp [storeSession], rfl, ?_⟩
+  · refine ⟨invalidateSession s ev.stampMs, by simp [storeSession], rfl, ?_⟩
     intro k b hb
     refine ⟨invalidateBindingForGen (s.gen + 1) b, by simp [invalidateSession, hb], rfl, ?_, ?_, rfl, rfl⟩
     · intro h; simp [invalidateBindingForGen, h]

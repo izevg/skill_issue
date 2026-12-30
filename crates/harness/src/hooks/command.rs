@@ -3,7 +3,8 @@ use serde_json::Value;
 
 use crate::protocol::{HarnessId, PayloadError, SessionHint, SkillEvent, nonblank, parse_json};
 
-use super::tool::fields;
+use super::mcp_tool::{self, OuterFlags};
+use super::tool::{ToolData, fields};
 
 #[derive(Deserialize)]
 pub(super) struct Payload {
@@ -30,9 +31,9 @@ pub(super) struct Payload {
     tool_id: Option<String>,
     #[serde(default)]
     tool_input: Value,
-    #[serde(default)]
+    #[serde(default, alias = "toolResponse")]
     tool_response: Value,
-    #[serde(default)]
+    #[serde(default, alias = "toolResult")]
     tool_result: Value,
     #[serde(default)]
     is_error: bool,
@@ -46,6 +47,8 @@ pub(super) struct Payload {
     #[serde(default)]
     loop_count: u32,
     status: Option<String>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 pub(super) fn parse(id: HarnessId, stdin: &str) -> Result<SkillEvent, PayloadError> {
@@ -174,6 +177,29 @@ impl Payload {
             .tool_name
             .clone()
             .ok_or(PayloadError::InvalidField("tool_name"))?;
+        let flags = OuterFlags {
+            extra: Value::Object(self.extra.clone()),
+            call: Value::Null,
+            is_error: self.is_error || self.exit_code.is_some_and(|code| code != 0),
+            truncated: self.truncated,
+            ranged_or_partial: self.ranged_or_partial,
+        };
+        if let Some(mcp_load) = mcp_tool::try_parse(
+            &name,
+            &self.tool_input,
+            [&self.tool_response, &self.tool_result],
+            flags,
+        ) {
+            return ToolData {
+                tool_id: Some(verified_tool_id(self.tool_use_id, self.tool_id)?),
+                is_error: mcp_load.is_error,
+                truncated: mcp_load.truncated,
+                ranged: mcp_load.ranged_or_partial,
+                mcp_load: Some(Box::new(mcp_load)),
+                ..ToolData::default()
+            }
+            .into_event(hint, name);
+        }
         if supported(hint.harness_id, &name) {
             self.observation(hint, name)
         } else {
@@ -226,4 +252,16 @@ fn supported(id: HarnessId, name: &str) -> bool {
         ),
         _ => false,
     }
+}
+
+fn verified_tool_id(
+    primary: Option<String>,
+    alias: Option<String>,
+) -> Result<String, PayloadError> {
+    if let (Some(left), Some(right)) = (&primary, &alias)
+        && left != right
+    {
+        return Err(PayloadError::InvalidField("conflicting_tool_ids"));
+    }
+    nonblank(primary.or(alias)).ok_or(PayloadError::InvalidField("missing_or_conflicting_tool_id"))
 }

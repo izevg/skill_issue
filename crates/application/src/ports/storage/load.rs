@@ -23,19 +23,4 @@ pub struct LoadStageCommit {
     pub event_ts_ms: i64,
 }
 
-/// Transaction result for a bound canonical file read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoadStageOutcome {
-    /// A new pending slot was committed.
-    Staged,
-    /// The active binding was already delivered.
-    AlreadyDelivered,
-    /// Another invocation owns the pending slot.
-    PendingConflict,
-    /// The verified scope or generation changed before commit.
-    StaleScope,
-    /// The canonical file, manifest fingerprint, or scoped winner changed.
-    CatalogMismatch,
-    /// The request receipt was already committed.
-    DuplicateReceipt,
-}
+pub use skill_issue_domain::session::LoadStageOutcome;

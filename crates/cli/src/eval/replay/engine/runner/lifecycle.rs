@@ -51,6 +51,7 @@ impl Engine<'_> {
             event_id: field(event, "event_id")?.into(),
             host_turn_id: None,
             event_ts_ms: self.time(),
+            mcp_insertion: None,
         };
         let response = run_hook(
             adapter_for(HarnessId::Codex).as_ref(),

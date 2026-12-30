@@ -47,4 +47,5 @@ SkillIssueFormal.Session.THM_SM_09
 SkillIssueFormal.Session.THM_SM_10
 SkillIssueFormal.Session.THM_SM_11
 SkillIssueFormal.Session.THM_SM_12
+SkillIssueFormal.Session.gateway_request_replay
 SkillIssueFormal.Session.session_reachability_fresh_to_delivered

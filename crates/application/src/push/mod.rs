@@ -21,7 +21,8 @@ pub use crate::scoring::ScorerRuntimeDeps as PushDeps;
 pub use lifecycle::{LifecycleDeps, LifecycleEvent, LifecycleOutcome, handle_lifecycle_event};
 pub use prompt::handle_user_prompt;
 pub use tool_observe::{
-    HostReceiptEvidence, ToolInput, ToolObserveDeps, ToolObserveOutcome, ToolObserveRequest,
+    HostReceiptEvidence, McpInvocation, McpLoadPayload, McpLoadSkillObservation,
+    McpVisibilityReceipt, ToolInput, ToolObserveDeps, ToolObserveOutcome, ToolObserveRequest,
     handle_tool_observed,
 };
 

@@ -263,3 +263,151 @@ fn changing_only_the_invoked_program_preserves_exact_uninstall_provenance() -> T
     assert_eq!(fs::read_to_string(path)?, original);
     Ok(())
 }
+
+#[test]
+fn codex_upgrade_migrates_owned_post_tool_matcher_and_preserves_foreign_hooks() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let old_json = json!({"hooks": {"PostToolUse": [
+        {"matcher": "^(apply_patch|Bash|shell|exec_command)$", "hooks": [{"type": "command", "command": "skill-issue hook codex", "timeout": 30}]},
+        {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "hookah hook codex", "timeout": 30}]}
+    ]}});
+    let old_toml = "[[hooks.PostToolUse]]\nmatcher = \"^(apply_patch|Bash|shell|exec_command)$\"\n[[hooks.PostToolUse.hooks]]\ntype = \"command\"\ncommand = \"skill-issue hook codex\"\ntimeout = 30\n\n[[hooks.PostToolUse]]\nmatcher = \"^Bash$\"\n[[hooks.PostToolUse.hooks]]\ntype = \"command\"\ncommand = \"hookah hook codex\"\ntimeout = 30\n";
+    let json_path = sandbox.write("project/.codex/hooks.json", serde_json::to_vec(&old_json)?)?;
+    let toml_path = sandbox.write("project/.codex/config.toml", old_toml)?;
+
+    // Act
+    sandbox.install(HarnessId::Codex)?;
+    let upgraded_json = read_json(&json_path)?;
+    let upgraded_toml: Value = toml_edit::de::from_str(&fs::read_to_string(&toml_path)?)?;
+
+    // Assert
+    let expected = "^(apply_patch|Bash|shell|exec_command|load_skill|mcp_skill[_-]issue_load_skill|.+(__|[.:/])load_skill)$";
+    assert_eq!(
+        upgraded_json["hooks"]["PostToolUse"][0]["matcher"],
+        expected
+    );
+    assert_eq!(
+        upgraded_json["hooks"]["PostToolUse"][1]["matcher"],
+        "^Bash$"
+    );
+    assert_eq!(
+        upgraded_toml["hooks"]["PostToolUse"][0]["matcher"],
+        expected
+    );
+    assert_eq!(
+        upgraded_toml["hooks"]["PostToolUse"][1]["matcher"],
+        "^Bash$"
+    );
+    Ok(())
+}
+
+#[test]
+fn cursor_upgrade_migrates_owned_post_tool_matcher_and_preserves_foreign_hooks() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let old = json!({"version": 1, "hooks": {"postToolUse": [
+        {"command": "skill-issue hook cursor", "matcher": "^Shell$", "timeout": 30},
+        {"command": "hookah hook cursor", "matcher": "^Shell$", "timeout": 30}
+    ]}});
+    let path = sandbox.write("project/.cursor/hooks.json", serde_json::to_vec(&old)?)?;
+
+    // Act
+    sandbox.install(HarnessId::Cursor)?;
+    let upgraded = read_json(&path)?;
+
+    let repeat = sandbox.setup_plan(HarnessId::Cursor)?.changes().len();
+    sandbox.uninstall(HarnessId::Cursor, false)?;
+    let remaining = read_json(&path)?;
+
+    // Assert
+    assert_eq!(repeat, 0);
+    assert_eq!(
+        remaining["hooks"]["postToolUse"],
+        json!([old["hooks"]["postToolUse"][1]])
+    );
+    assert_eq!(
+        upgraded["hooks"]["postToolUse"][0]["matcher"],
+        "^(Shell|load_skill|mcp_skill[_-]issue_load_skill|.+(__|[.:/])load_skill)$"
+    );
+    assert_eq!(upgraded["hooks"]["postToolUse"][1]["matcher"], "^Shell$");
+    Ok(())
+}
+
+#[test]
+fn kimi_upgrade_migrates_owned_post_tool_matcher_and_preserves_foreign_hooks() -> TestResult {
+    // Arrange
+    let sandbox = Sandbox::new()?;
+    let old = "[[hooks]]\nevent = \"PostToolUse\"\nmatcher = \"Write|Edit|Shell\"\ncommand = \"skill-issue hook kimi\"\ntimeout = 30\n\n[[hooks]]\nevent = \"PostToolUse\"\nmatcher = \"Write\"\ncommand = \"hookah hook kimi\"\ntimeout = 30\n";
+    let path = sandbox.write("home/.kimi-code/config.toml", old)?;
+
+    // Act
+    sandbox.install(HarnessId::Kimi)?;
+    let upgraded: Value = toml_edit::de::from_str(&fs::read_to_string(&path)?)?;
+
+    let repeat = sandbox.setup_plan(HarnessId::Kimi)?.changes().len();
+    sandbox.uninstall(HarnessId::Kimi, false)?;
+    let remaining: Value = toml_edit::de::from_str(&fs::read_to_string(&path)?)?;
+
+    // Assert
+    assert_eq!(repeat, 0);
+    assert_eq!(remaining["hooks"], json!([upgraded["hooks"][1]]));
+    assert_eq!(
+        upgraded["hooks"][0]["matcher"],
+        "Write|Edit|Shell|load_skill|mcp_skill[_-]issue_load_skill|.+(__|[.:/])load_skill"
+    );
+    assert_eq!(upgraded["hooks"][1]["matcher"], "Write");
+    Ok(())
+}
+
+#[test]
+fn mixed_codex_group_keeps_foreign_matcher_through_upgrade_and_removal() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let foreign = json!({"type":"command","command":"hookah hook codex","timeout":15});
+    let original = json!({"matcher":"^Bash$","tag":"keep","hooks":[foreign]});
+    let mut mixed = original.clone();
+    mixed["hooks"]
+        .as_array_mut()
+        .ok_or("missing group")?
+        .push(json!({"type":"command","command":"skill-issue hook codex","timeout":30}));
+    let config = json!({"hooks":{"PostToolUse":[mixed]}});
+    let json_path = sandbox.write("project/.codex/hooks.json", serde_json::to_vec(&config)?)?;
+    let toml_path = sandbox.write(
+        "project/.codex/config.toml",
+        r#"
+[[hooks.PostToolUse]]
+matcher = "^Bash$"
+tag = "keep"
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "hookah hook codex"
+timeout = 15
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "skill-issue hook codex"
+timeout = 30
+"#,
+    )?;
+
+    sandbox.install(HarnessId::Codex)?;
+    let json = read_json(&json_path)?;
+    let toml: Value = toml_edit::de::from_str(&fs::read_to_string(&toml_path)?)?;
+    let repeat = sandbox.setup_plan(HarnessId::Codex)?.changes().len();
+    sandbox.uninstall(HarnessId::Codex, false)?;
+    let remaining = read_json(&json_path)?;
+    let remaining_toml: Value = toml_edit::de::from_str(&fs::read_to_string(toml_path)?)?;
+
+    let groups = &json["hooks"]["PostToolUse"];
+    assert_eq!(groups[0], original);
+    assert_eq!(groups[1]["hooks"][0]["command"], "skill-issue hook codex");
+    assert!(
+        groups[1]["matcher"]
+            .as_str()
+            .is_some_and(|text| text.contains("mcp_skill[_-]issue_load_skill"))
+    );
+    assert_eq!(toml["hooks"]["PostToolUse"], *groups);
+    assert_eq!(repeat, 0);
+    assert_eq!(remaining["hooks"]["PostToolUse"], json!([original]));
+    assert_eq!(remaining_toml["hooks"]["PostToolUse"], json!([original]));
+    Ok(())
+}

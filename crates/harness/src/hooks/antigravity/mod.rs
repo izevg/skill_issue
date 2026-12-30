@@ -6,7 +6,8 @@ use crate::protocol::{
     nonblank, parse_json,
 };
 
-use super::tool::{fields, merge_flag};
+use super::mcp_tool::{self, OuterFlags};
+use super::tool::{ToolData, fields, merge_flag};
 
 pub(crate) struct Antigravity;
 
@@ -31,7 +32,9 @@ struct Payload {
     invocation_num: Option<u64>,
     #[serde(alias = "tool_call")]
     tool_call: Option<ToolCall>,
-    #[serde(default)]
+    #[serde(default, alias = "tool_response")]
+    tool_response: Value,
+    #[serde(default, alias = "tool_result")]
     tool_result: Value,
     fully_idle: Option<bool>,
     termination_reason: Option<String>,
@@ -42,14 +45,18 @@ struct Payload {
     error: Option<String>,
     truncated: Option<bool>,
     ranged_or_partial: Option<bool>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize)]
 struct ToolCall {
     name: String,
     id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "arguments", alias = "input")]
     args: Value,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 impl Payload {
@@ -124,6 +131,29 @@ impl Payload {
         let tool = self
             .tool_call
             .ok_or(PayloadError::InvalidField("toolCall"))?;
+        let flags = OuterFlags {
+            extra: Value::Object(self.extra),
+            call: Value::Object(tool.extra),
+            is_error: errored,
+            truncated: self.truncated,
+            ranged_or_partial: self.ranged_or_partial,
+        };
+        if let Some(mcp_load) = mcp_tool::try_parse(
+            &tool.name,
+            &tool.args,
+            [&self.tool_response, &self.tool_result],
+            flags,
+        ) {
+            return ToolData {
+                tool_id: nonblank(tool.id),
+                is_error: mcp_load.is_error,
+                truncated: mcp_load.truncated,
+                ranged: mcp_load.ranged_or_partial,
+                mcp_load: Some(Box::new(mcp_load)),
+                ..ToolData::default()
+            }
+            .into_event(hint, tool.name);
+        }
         if !matches!(
             tool.name.as_str(),
             "read_file"
@@ -140,7 +170,11 @@ impl Payload {
         if is_artifact(&tool.args) {
             return Ok(SkillEvent::ignored("artifact"));
         }
-        let mut data = fields(&tool.name, &tool.args, [&self.tool_result, &Value::Null]);
+        let mut data = fields(
+            &tool.name,
+            &tool.args,
+            [&self.tool_result, &self.tool_response],
+        );
         data.tool_id = nonblank(tool.id);
         data.is_error |= errored;
         data.truncated = merge_flag(data.truncated, self.truncated);

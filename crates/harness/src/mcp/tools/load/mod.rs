@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use skill_issue_application::{
     ApplicationError,
     ports::{IndexedSkillRecord, ScopedSkillRoot},
-    pull::{LoadSkillRequest, list_skills, stage_skill_load},
+    pull::{LoadSkillRequest, resolve_skill_record, stage_skill_load},
 };
 use skill_issue_domain::session::DeliveryChannel;
 
@@ -80,55 +80,42 @@ fn target(scope: &Scope<'_>, id: &str) -> Result<Target, ApplicationError> {
     nonblank(id)?;
     let store = scope.server.deps.load.store;
     let id = id.trim();
-    let record = match store
-        .load_skill_record(scope.project(), id)?
-        .filter(|record| record.available)
-    {
-        Some(record) => record,
-        None => resolve_compat(scope, id)?,
-    };
+    let record = resolve_skill_record(store, scope.project(), id)?
+        .ok_or_else(|| ApplicationError::SkillNotFound(id.into()))?;
     let root = store
         .load_skill_root(&record.key.scope_root_id)?
         .ok_or_else(|| ApplicationError::FingerprintMismatch(record.key.skill_id.clone()))?;
     Ok(Target { root, record })
 }
 
-fn resolve_compat(scope: &Scope<'_>, id: &str) -> Result<IndexedSkillRecord, ApplicationError> {
-    let mut records = list_skills(scope.server.deps.load.store, scope.project())?;
-    let folded = id.to_lowercase();
-    let suffix = format!("{folded}-agent");
-    for predicate in [
-        |record: &IndexedSkillRecord, key: &str| record.key.skill_id.to_lowercase() == key,
-        |record: &IndexedSkillRecord, key: &str| record.name.to_lowercase() == key,
-    ] {
-        if let Some(index) = unique_index(&records, |record| predicate(record, &folded)) {
-            return Ok(records.swap_remove(index));
-        }
+impl LoadArgs {
+    fn validate(&self, aliases: bool) -> Result<&str, ApplicationError> {
+        self.window.validate(LOAD_CAP)?;
+        let id = input_key(self, aliases)?;
+        nonblank(id)?;
+        Ok(id.trim())
     }
-    unique_index(&records, |record| {
-        record.key.skill_id.to_lowercase() == suffix
-    })
-    .map(|index| records.swap_remove(index))
-    .ok_or_else(|| ApplicationError::SkillNotFound(id.into()))
 }
 
-fn unique_index(
-    records: &[IndexedSkillRecord],
-    matches: impl Fn(&IndexedSkillRecord) -> bool,
-) -> Option<usize> {
-    let mut candidates = records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| record.available && matches(record));
-    let (index, _) = candidates.next()?;
-    candidates.next().is_none().then_some(index)
+pub(crate) struct ObservedSelector {
+    pub id: String,
+    pub expected_fingerprint: Option<String>,
+    pub has_range: bool,
+}
+
+pub(crate) fn observed_selector(value: Value) -> Result<ObservedSelector, ApplicationError> {
+    let input: LoadArgs = super::args(value)?;
+    Ok(ObservedSelector {
+        id: input.validate(true)?.to_owned(),
+        expected_fingerprint: input.window.expected_fingerprint,
+        has_range: input.window.offset_bytes.is_some() || input.window.max_bytes.is_some(),
+    })
 }
 
 pub(super) fn load(scope: &Scope<'_>, input: LoadArgs) -> Result<Value, ApplicationError> {
-    input.window.validate(LOAD_CAP)?;
     let target = target(
         scope,
-        input_key(&input, scope.server.options.compat_tool_aliases)?,
+        input.validate(scope.server.options.compat_tool_aliases)?,
     )?;
     let request = stage_request(scope, &target, &input.window);
     if request.session.is_none() {

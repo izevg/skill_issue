@@ -82,6 +82,7 @@ struct Position {
     watermark: i64,
     pinned: bool,
     updated_at_ms: i64,
+    created_at_ms: i64,
 }
 
 impl Position {
@@ -92,6 +93,7 @@ impl Position {
             applied_seq: row.get("last_applied_turn_seq")?,
             watermark: row.get("watermark_ms")?,
             pinned: row.get("is_pinned")?,
+            created_at_ms: row.get("created_at_ms")?,
             updated_at_ms: row.get("updated_at_ms")?,
         })
     }
@@ -124,6 +126,7 @@ impl SessionRow {
             .zip(self.parent_host)
             .map(|(harness, host)| decode_key(&harness, &host))
             .transpose()?;
+        state.created_at_ms = self.position.created_at_ms;
         state.watermark_ms = self.position.watermark;
         state.latest_prompt_ts_ms = self.position.last_prompt;
         state.next_turn_seq = self.position.next_seq;
@@ -144,15 +147,15 @@ pub(super) fn selected_registry(
         db,
         "SELECT s.session_pk, s.harness_id, s.host_session_id, s.project_key, s.worktree_path,
         s.context_generation, s.last_prompt_event_ts_ms, s.next_turn_seq, s.last_applied_turn_seq,
-        s.watermark_ms, s.is_pinned, s.updated_at_ms, parent.harness_id, parent.host_session_id
+        s.watermark_ms, s.is_pinned, s.updated_at_ms, parent.harness_id, parent.host_session_id, s.created_at_ms
         FROM sessions s LEFT JOIN sessions parent ON parent.session_pk = s.parent_session_pk
         WHERE (?1 IS NULL OR s.session_pk = ?1)",
         [id],
         SessionRow::read,
     )?;
     for row in listed {
-        let state = row.hydrate(db)?;
-        receipts::hydrate(db, &mut result, state.session_ref())?;
+        let mut state = row.hydrate(db)?;
+        receipts::hydrate(db, &mut result, &mut state)?;
         result
             .sessions
             .insert(state.session_ref().key.clone(), state);
@@ -206,7 +209,7 @@ pub(super) fn save_state(
             state.latest_prompt_ts_ms,
             state.last_applied_turn_seq,
             state.watermark_ms,
-            at,
+            state.created_at_ms,
             updated
         ],
     )

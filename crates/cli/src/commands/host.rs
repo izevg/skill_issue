@@ -17,7 +17,7 @@ use skill_issue_domain::{
     update::UpdateInvocationMode,
 };
 use skill_issue_harness::{
-    HarnessAdapter, HarnessId, SessionHint, SkillEvent, adapter_for,
+    HarnessId, Response, SessionHint, SkillEvent, SkillOutcome, adapter_for,
     mcp::{McpContext, McpDeps, McpOptions, McpServeError, serve},
     protocol::{HookBinding, HookDeps, HookEventEvidence, run_hook},
 };
@@ -51,15 +51,8 @@ pub(super) fn update(args: Update) -> Result<ResultOutput, Failure> {
     Ok(json!({"schema_version":"1","outcome":format!("{result:?}")}).into())
 }
 
-fn schedule_update(
-    runtime: &Runtime,
-    adapter: &dyn HarnessAdapter,
-    payload: &str,
-) -> Result<(), Failure> {
-    if !matches!(
-        adapter.parse_event(payload),
-        Ok(SkillEvent::SessionStart { .. })
-    ) {
+fn schedule_update(runtime: &Runtime, event: &SkillEvent) -> Result<(), Failure> {
+    if !matches!(event, SkillEvent::SessionStart { .. }) {
         return Ok(());
     }
     let cfg = runtime.local.config.load_global_config()?;
@@ -88,7 +81,7 @@ fn schedule_update(
 
 pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
     const MAX_PAYLOAD: u64 = 4 * 1024 * 1024;
-    let runtime = Runtime::open(Local::gated()?)?;
+    let local = Local::gated()?;
     let mut payload = String::new();
     io::stdin()
         .lock()
@@ -98,7 +91,17 @@ pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
         return Err(Failure::usage("Hook payload exceeds its size limit"));
     }
     let adapter = adapter_for(harness);
-    if let Err(error) = schedule_update(&runtime, adapter.as_ref(), &payload) {
+    // Plain tool observations carry no trusted invocation. Even opening the store can
+    // run recovery, so acknowledge them before constructing the stateful runtime.
+    let event = match adapter.parse_event(&payload) {
+        Err(error) => return emit_hook(adapter.fail_open(None, &error.to_string())),
+        Ok(tool @ (SkillEvent::ToolObserved { .. } | SkillEvent::Ignore { .. })) => {
+            return emit_hook(adapter.render(&tool, &SkillOutcome::Silent));
+        }
+        Ok(event) => event,
+    };
+    let runtime = Runtime::open(local)?;
+    if let Err(error) = schedule_update(&runtime, &event) {
         diagnostic(
             error.envelope["error"]["message"]
                 .as_str()
@@ -117,18 +120,12 @@ pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
             update: None,
         },
     };
-    let parsed_event = match adapter.parse_event(&payload) {
-        Ok(event) => Some(event),
-        Err(error) => {
-            diagnostic(&format!(
-                "skill-issue: hook payload pre-parse failed: {error}"
-            ));
-            None
-        }
-    };
-    let response = run_hook(adapter.as_ref(), &payload, &deps, |hint| {
-        resolve_hook_evidence(&runtime, &deps.lifecycle, parsed_event.as_ref(), hint)
-    });
+    emit_hook(run_hook(adapter.as_ref(), &payload, &deps, |hint| {
+        resolve_hook_evidence(&runtime, &deps.lifecycle, &event, hint)
+    }))
+}
+
+fn emit_hook(response: Response) -> Result<(), Failure> {
     if write(io::stdout().lock(), &response.stdout).is_err() {
         diagnostic("skill-issue: could not write hook response");
     }
@@ -141,9 +138,13 @@ pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
 fn resolve_hook_evidence(
     runtime: &Runtime,
     lifecycle: &LifecycleDeps<'_>,
-    event: Option<&SkillEvent>,
+    event: &SkillEvent,
     hint: &SessionHint,
 ) -> Option<HookEventEvidence> {
+    // Stdin alone provides neither a verified invocation nor a replay-stable timestamp.
+    if matches!(event, SkillEvent::ToolObserved { .. }) {
+        return None;
+    }
     let (host_id, key, scope) = build_hook_scope(hint)?;
     let sessions = match runtime.store.list_sessions() {
         Ok(sessions) => sessions,
@@ -187,6 +188,7 @@ fn resolve_hook_evidence(
         event_id,
         host_turn_id,
         event_ts_ms: now_ms,
+        mcp_insertion: None,
     })
 }
 
@@ -211,14 +213,10 @@ fn build_hook_scope(hint: &SessionHint) -> Option<(&str, SessionKey, ScopeKey)> 
     Some((host_id, key, ScopeKey::new(project_root, worktree_id)))
 }
 
-fn should_autostart(event: Option<&SkillEvent>) -> bool {
+fn should_autostart(event: &SkillEvent) -> bool {
     matches!(
         event,
-        Some(
-            SkillEvent::PromptSubmit { .. }
-                | SkillEvent::ToolObserved { .. }
-                | SkillEvent::Compact { .. }
-        )
+        SkillEvent::PromptSubmit { .. } | SkillEvent::Compact { .. }
     )
 }
 
@@ -267,16 +265,16 @@ fn resolve_parent(
 
 fn hook_event_identity(
     runtime: &Runtime,
-    event: Option<&SkillEvent>,
+    event: &SkillEvent,
     now_ms: i64,
 ) -> (String, Option<String>) {
     match event {
-        Some(SkillEvent::PromptSubmit {
+        SkillEvent::PromptSubmit {
             prompt,
             prompt_id,
             turn_id,
             ..
-        }) => {
+        } => {
             let id = prompt_id.clone().unwrap_or_else(|| {
                 let digest = runtime.fs.sha256_hex(prompt.as_bytes());
                 let short = &digest[..digest.len().min(12)];
@@ -287,14 +285,6 @@ fn hook_event_identity(
             });
             (id, turn_id.clone())
         }
-        Some(SkillEvent::ToolObserved {
-            tool_id, tool_name, ..
-        }) => (
-            tool_id
-                .clone()
-                .unwrap_or_else(|| format!("tool:{tool_name}:{now_ms}")),
-            None,
-        ),
         _ => (format!("lifecycle:{now_ms}"), None),
     }
 }
@@ -382,10 +372,16 @@ pub(crate) fn mcp() -> Result<(), Failure> {
     let runtime = Runtime::open(Local::gated()?)?;
     verify_unbound()?;
     let counter = AtomicU64::new(id()?);
+    let shared_roots: Vec<_> = runtime
+        .roots
+        .iter()
+        .filter(|root| root.project_key.is_none())
+        .cloned()
+        .collect();
     let context = McpContext {
         project_root: runtime.project(),
         library_root: &runtime.global_root,
-        scoped_roots: &runtime.roots,
+        scoped_roots: &shared_roots,
         verify_binding: &|| verify_unbound().map(|()| None),
         next_invocation_id: &|| counter.fetch_add(1, Ordering::Relaxed),
         load_receipt_timeout_ms: 30_000,

@@ -4,14 +4,26 @@ import SkillIssueFormal.Session.Model
 
 namespace SkillIssueFormal.Session
 
-def validTerminalEvidence (nowMs : Int) (p : PendingLoad) (rep : TerminalReport) : Bool :=
+/-- MCP confirmations retain the original request stamp through the replay horizon. -/
+def mcpOriginOk (r : Registry) (s : SessionState) (t : LoadTuple)
+    (time : Int) (visible : Option Int) : Bool :=
+  if t.channel ≠ .mcp then true else
+    match r.receipts ⟨t.target.key, .requestLoad t.invocation⟩ with
+    | none => false
+    | some ts => decide (s.loadFloorMs ≤ ts ∧ s.watermarkMs < ts ∧ cutoffMs time < ts ∧
+        ts ≤ time + futureSkewMs) &&
+        visible.all (fun atMs => decide (0 < atMs ∧ ts ≤ atMs))
+
+def validTerminalEvidence (r : Registry) (s : SessionState) (nowMs : Int) (p : PendingLoad) (rep : TerminalReport) : Bool :=
   decide (rep.tuple = p.tuple) &&
   match rep.outcome with
   | .fullSuccess receipt =>
+      mcpOriginOk r s p.tuple nowMs (some receipt.receiptTsMs) &&
       p.wholeFile && receipt.wholeFile && receipt.untransformed &&
       decide (receipt.tuple = p.tuple ∧
         0 ≤ receipt.receiptTsMs ∧ receipt.receiptTsMs ≤ min p.deadlineMs nowMs)
-  | .partialResult reason | .failed reason => nonEmptyStr reason
+  | .partialResult reason | .failed reason =>
+      nonEmptyStr reason && mcpOriginOk r s p.tuple nowMs none && decide (nowMs ≤ p.deadlineMs)
   | .timedOut => decide (p.deadlineMs < nowMs)
 
 def terminalOk (r : Registry) (s : SessionState) (b : BindingState) (rep : TerminalReport)
@@ -25,7 +37,7 @@ def terminalOk (r : Registry) (s : SessionState) (b : BindingState) (rep : Termi
         rep.tuple.scopedKey = b.key ∧ row.activeKey = b.key ∧ b.gen = s.gen ∧
         rep.tuple.gen = s.gen ∧ rep.tuple.fp = b.fp ∧ row.fp = b.fp ∧
         rep.tuple.digest = row.digest ∧ rep.tuple.bytes = row.bytes) &&
-      row.available && validTerminalEvidence nowMs p rep
+      row.available && validTerminalEvidence r s nowMs p rep
   | _, _ => false
 
 def applyTerminalOutcome (b : BindingState) (rep : TerminalReport) : BindingState :=
@@ -51,11 +63,11 @@ def nativeReadOk (r : Registry) (s : SessionState) (b : BindingState) (rep : Nat
   | none => false
 
 def loadRequestOk (r : Registry) (s : SessionState) (b : BindingState) (p : PendingLoad)
-    (nowMs : Int) : Bool :=
+    (stampMs nowMs : Int) : Bool :=
   let t := p.tuple
   decide (b.key = t.scopedKey ∧ b.fp = t.fp ∧ b.gen = s.gen ∧
     b.state ≠ .loadRequested ∧ b.state ≠ .delivered ∧
-    t.invocation ∉ s.seenInvocations ∧ nowMs ≤ p.deadlineMs ∧
+    (s.loadFloorMs ≤ stampMs ∧ t.gen = s.gen) ∧ nowMs ≤ p.deadlineMs ∧
     (t.channel = .nativeRead → r.pendingNativeOrigins t.nativeOriginKey = none)) &&
   match activeEntry r s b.key.skillId with
   | some e => e.available && decide (e.activeKey = b.key ∧ e.fp = b.fp ∧

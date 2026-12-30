@@ -153,8 +153,8 @@ pub enum EventReceipt {
     TurnSkipped { generation: u64, turn_seq: u64 },
     /// Turn scored commit.
     TurnScored { generation: u64, turn_seq: u64 },
-    /// Correlated load request.
-    RequestLoad { generation: u64, invocation_id: u64 },
+    /// Invocation first so the ordered ledger can seek across retained generations.
+    RequestLoad { invocation_id: u64, generation: u64 },
     /// Correlated terminal load result.
     LoadTerminal {
         generation: u64,
@@ -364,6 +364,10 @@ pub struct SessionState {
     pub pinned: bool,
     /// Most recent trusted activity timestamp in milliseconds.
     pub last_activity_ms: i64,
+    /// Immutable authenticated creation time of this session.
+    pub created_at_ms: i64,
+    /// Latest authenticated compact or resume timestamp retained for this session.
+    pub(super) generation_floor_ms: i64,
     /// Inclusive replay watermark timestamp (`event_ts <= watermark` rejected).
     pub watermark_ms: i64,
     /// Latest reserved prompt timestamp.
@@ -387,12 +391,24 @@ impl SessionState {
             bindings: BTreeMap::new(),
             pinned: false,
             last_activity_ms: 0,
+            created_at_ms: 0,
+            generation_floor_ms: 0,
             watermark_ms: -1,
             latest_prompt_ts_ms: -1,
             next_turn_seq: 1,
             last_applied_turn_seq: 0,
             cooldown_turns: 2,
         })
+    }
+
+    /// Restore the lower bound while rehydrating the retained ledger. Pruned entries
+    /// are already covered by the inclusive watermark.
+    pub fn restore_generation_floor(&mut self, receipt: &EventReceipt, stamp: i64) {
+        if matches!(receipt, EventReceipt::Invalidate {generation, ..} | EventReceipt::Resume {generation, ..}
+            if *generation < self.session_ref.generation)
+        {
+            self.generation_floor_ms = self.generation_floor_ms.max(stamp);
+        }
     }
 
     /// Returns the validated reference for this live generation.

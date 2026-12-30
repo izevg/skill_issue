@@ -285,6 +285,7 @@ impl Fixture {
                 event_id,
                 host_turn_id: None,
                 event_ts_ms: 1000,
+                mcp_insertion: None,
             })
         })
     }

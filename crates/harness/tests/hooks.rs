@@ -2,6 +2,8 @@
 mod commands;
 #[path = "hooks/identity.rs"]
 mod identity;
+#[path = "hooks/mcp_load/mod.rs"]
+mod mcp_load;
 #[path = "hooks/native.rs"]
 mod native;
 #[path = "hooks/path_fixture.rs"]

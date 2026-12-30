@@ -12,6 +12,7 @@ use crate::fixtures::{ROOT_ID, make_skill_record, root_session, started_store};
 
 const SKILL_PATH: &str = "/home/dev/.agents/skills/sql-opt/SKILL.md";
 
+mod mcp_load;
 mod receipts;
 
 fn receipt_with_digest(digest: &str, ts: i64) -> HostReceiptEvidence {

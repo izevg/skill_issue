@@ -17,14 +17,15 @@ pub(super) type CatalogRoutes = BTreeMap<(String, u64, Mode), Vec<IndexedSkillRe
 
 impl Store {
     pub(super) fn refresh_routes(&mut self) {
+        // The fixture indexes only the global library. It is visible through both the
+        // project projection and the global-only projection used by unbound MCP calls.
+        let global: Vec<_> = self.records.values().cloned().collect();
         self.routes = [Mode::Semantic, Mode::Pull, Mode::Session, Mode::Payload]
-            .map(|mode| {
-                (
-                    (PROJECT.to_owned(), 2, mode),
-                    self.records.values().cloned().collect(),
-                )
+            .into_iter()
+            .flat_map(|mode| {
+                [PROJECT, ""].map(|scope| ((scope.to_owned(), 2, mode), global.clone()))
             })
-            .into();
+            .collect();
     }
 
     pub(super) fn route(

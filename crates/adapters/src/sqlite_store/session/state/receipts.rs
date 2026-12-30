@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use skill_issue_application::ApplicationError;
 use skill_issue_domain::session::{
     EventReceipt, NativeOriginKey, PendingNativeOrigin, SessionKey, SessionRef, SessionRegistry,
-    TerminalClass, TurnReservation,
+    SessionState, TerminalClass, TurnReservation,
 };
 
 use super::{KeyData, decode, encode, pk, rows, sql_error};
@@ -125,9 +125,9 @@ pub(in crate::sqlite_store) fn save_native_origins(
 pub(super) fn hydrate(
     db: &Connection,
     reg: &mut SessionRegistry,
-    target: &SessionRef,
+    state: &mut SessionState,
 ) -> Result<(), ApplicationError> {
-    let id = pk(&target.key);
+    let id = pk(&state.session_ref().key);
     for (receipt, timestamp) in rows(
         db,
         "SELECT event_id, event_ts_ms FROM processed_events
@@ -135,11 +135,12 @@ pub(super) fn hydrate(
         [&id],
         |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
     )? {
-        reg.receipts.insert(
-            (target.key.clone(), decode::<ReceiptRow>(&receipt)?.0),
-            timestamp,
-        );
+        let event = decode::<ReceiptRow>(&receipt)?.0;
+        state.restore_generation_floor(&event, timestamp);
+        reg.receipts
+            .insert((state.session_ref().key.clone(), event), timestamp);
     }
+    let target = state.session_ref();
     for (id, value) in reservations(db, &id, target)? {
         reg.reservations
             .insert((target.key.clone(), target.generation, id), value);

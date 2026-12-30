@@ -1,4 +1,10 @@
-//! Tool observation use case: strict `ReadGuard` touch gating and catalog-bound native delivery.
+//! Tool observation use case: strict `ReadGuard` touch gating and catalog-bound delivery.
+
+mod mcp_commit;
+mod mcp_load;
+mod mcp_types;
+
+pub use mcp_types::{McpInvocation, McpLoadPayload, McpLoadSkillObservation, McpVisibilityReceipt};
 
 use skill_issue_domain::governor::{
     NativeOrigin, NativePromotionInput, ReadClass, ReadFileFacts, Visibility, classify_read_file,
@@ -46,6 +52,13 @@ pub enum ToolInput {
         success: Option<bool>,
         /// Host-reported visibility completeness.
         visible: Visibility,
+    },
+    /// Host-authenticated `PostToolUse` observation of an MCP `load_skill` call.
+    McpLoadSkill {
+        /// Parsed hook observation (never carries model-visibility proof by itself).
+        observation: Box<McpLoadSkillObservation>,
+        /// Independently verified host/bridge model-visibility receipt (`None` for plain CLI hooks).
+        visibility_receipt: Option<Box<McpVisibilityReceipt>>,
     },
 }
 
@@ -98,6 +111,12 @@ pub enum ToolObserveOutcome {
     DeliveredPending,
     /// Promoted unsolicited full native read to `Delivered`.
     DeliveredUnsolicited,
+    /// Promoted cryptographically verified MCP `load_skill` observation to `Delivered`.
+    DeliveredMcp,
+    /// Recorded honest non-delivered `load_requested` state when response bytes were absent.
+    LoadRequested,
+    /// Recorded honest non-delivered `unknown` state for failed, truncated, or unverified MCP load.
+    LoadUnknown,
     /// Recorded strong/weak workspace domain bits in `TouchFocus` (zero HTTP).
     TouchRecorded {
         /// Strong bits OR-set.
@@ -131,6 +150,7 @@ fn classify_input(input: &ToolInput) -> ReadClass<&str> {
             success,
             visible,
         } => classify_shell_command(command, *success, *visible),
+        ToolInput::McpLoadSkill { .. } => ReadClass::UnverifiableRead,
     }
 }
 
@@ -230,6 +250,7 @@ fn apply_verified_witness(
                 receipt_ts_ms: receipt.receipt_ts_ms,
                 whole_untransformed: true,
             },
+            mcp_tool_id: None,
             native_witness: Some(witness),
             event_ts_ms: req.event_ts_ms,
         }),
@@ -251,7 +272,7 @@ fn apply_verified_witness(
     }
 }
 
-fn stat_active_artifact(
+pub(super) fn stat_active_artifact(
     fs: &dyn LibraryFsPort,
     store: &dyn StateStorePort,
     record: &crate::ports::IndexedSkillRecord,
@@ -307,6 +328,7 @@ fn verify_receipt(
 ) -> Option<skill_issue_domain::governor::VerifiedNativeReadWitness> {
     let visible = match req.input {
         ToolInput::ReadFile { visible, .. } | ToolInput::ShellCommand { visible, .. } => visible,
+        ToolInput::McpLoadSkill { .. } => Visibility::Unknown,
     };
     verify_native_promotion(&NativePromotionInput {
         syntax,
@@ -338,6 +360,18 @@ pub fn handle_tool_observed(
     deps: &ToolObserveDeps<'_>,
     req: &ToolObserveRequest,
 ) -> ToolObserveOutcome {
+    if let ToolInput::McpLoadSkill {
+        observation,
+        visibility_receipt,
+    } = &req.input
+    {
+        return mcp_load::handle_mcp_load_observed(
+            deps,
+            req,
+            observation,
+            visibility_receipt.as_deref(),
+        );
+    }
     let syntax = classify_input(&req.input);
     if matches!(syntax, ReadClass::FullReadCandidate(_))
         && let Some(receipt) = req.host_receipt.as_ref()

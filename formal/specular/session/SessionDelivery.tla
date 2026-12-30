@@ -43,7 +43,7 @@ BindingStates == {
     "stale"
 }
 DeliveryOrigins == {"none", "matched_terminal", "native_read"}
-ReceiptKinds == {"push", "native", "fork"}
+ReceiptKinds == {"push", "native", "fork", "load"}
 HookPhases == {"idle", "reserved", "committed", "output_done", "output_omitted", "replayed"}
 
 NoParent == "none"
@@ -80,7 +80,7 @@ PromptKey(gen, eid) == <<gen, "push", eid>>
 PromptKeys == (1..MaxGen) \X {"push"} \X EventIds
 NoReservations == [key \in PromptKeys |-> 0]
 
-EnvelopeKinds == {"native", "fork"}
+EnvelopeKinds == {"native", "fork", "load"}
 EnvelopeRec == [session : Sessions, kind : EnvelopeKinds, gen : 1..MaxGen, eid : EventIds]
 Scenarios == {"hooks", "loads", "fork", "versions"}
 Violations == {"receipt", "envelope", "invalidation", "catalog", "reservation"}
@@ -96,7 +96,6 @@ VARIABLES
     deliveredEvidence,      \* [Sessions -> [Skills -> [origin, gen, fp]]]
     hooks,                  \* [Hooks -> staged reservation & commit worker state]
     inFlightLoads,          \* Outstanding source requests, independent of live pending rows
-    usedInvs,               \* Distinct load invocation IDs issued (bounded to EventIds)
     queuedInvalidations,    \* Set of [session, expectedGen]
     queuedCatalogUpdates,   \* Set of [expectedRev]
     tombstones,             \* Permanent retired session set
@@ -117,16 +116,17 @@ VARIABLES
 
 vars == <<
     now, cut, catalogRev, catalogFp, sessions, bindings, pending,
-    deliveredEvidence, hooks, inFlightLoads, usedInvs, queuedInvalidations,
+    deliveredEvidence, hooks, inFlightLoads, queuedInvalidations,
     queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen, receipts,
     appliedKeys, pushAttemptKeys, duplicateApply, duplicatePush,
     terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
 >>
 
-FreshSession(parent) == [
+FreshSession(parent, floor) == [
     alive |-> TRUE,
     gen |-> 1,
     parent |-> parent,
+    loadFloor |-> floor,
     watermark |-> -1,
     nextTurn |-> 1,
     lastAppliedTurn |-> 0,
@@ -135,6 +135,7 @@ FreshSession(parent) == [
 ]
 
 DeadSession == [
+    loadFloor |-> 0,
     alive |-> FALSE,
     gen |-> 0,
     parent |-> NoParent,
@@ -167,6 +168,7 @@ SessionRec == [
     alive : BOOLEAN,
     gen : 0..MaxGen,
     parent : Sessions \cup {NoParent},
+    loadFloor : 0..MaxTime,
     watermark : -1..MaxTime,
     nextTurn : 1..(MaxTurn + 1),
     lastAppliedTurn : 0..MaxTurn,
@@ -240,7 +242,6 @@ TypeOK ==
     /\ deliveredEvidence \in [Sessions -> [Skills -> EvidenceRec]]
     /\ hooks \in [Hooks -> HookRec]
     /\ inFlightLoads \subseteq LoadRequestRec
-    /\ usedInvs \subseteq EventIds
     /\ queuedInvalidations \subseteq QueuedInvRec
     /\ queuedCatalogUpdates \subseteq QueuedCatRec
     /\ tombstones \subseteq Sessions
@@ -287,13 +288,12 @@ InitBase ==
     /\ catalogRev = 1
     /\ catalogFp = [k \in Skills |-> 1]
     /\ sessions = [s \in Sessions |->
-        IF s = "s1" THEN FreshSession(NoParent) ELSE DeadSession]
+        IF s = "s1" THEN FreshSession(NoParent, 0) ELSE DeadSession]
     /\ bindings = [s \in Sessions |-> [k \in Skills |-> FreshBinding(k)]]
     /\ pending = [s \in Sessions |-> [k \in Skills |-> NoPending]]
     /\ deliveredEvidence = [s \in Sessions |-> [k \in Skills |-> NoEvidence]]
     /\ hooks = [h \in Hooks |-> IdleHook]
     /\ inFlightLoads = {}
-    /\ usedInvs = {}
     /\ queuedInvalidations = {}
     /\ queuedCatalogUpdates = {}
     /\ tombstones = {}
@@ -320,13 +320,13 @@ VersionsInit == InitBase /\ scenario = "versions"
 StartSession(s) ==
     /\ ~sessions[s].alive
     /\ s \notin tombstones
-    /\ sessions' = [sessions EXCEPT ![s] = FreshSession(NoParent)]
+    /\ sessions' = [sessions EXCEPT ![s] = FreshSession(NoParent, now)]
     /\ bindings' = [bindings EXCEPT ![s] = [k \in Skills |-> FreshBinding(k)]]
     /\ pending' = [pending EXCEPT ![s] = [k \in Skills |-> NoPending]]
     /\ deliveredEvidence' = [deliveredEvidence EXCEPT ![s] = [k \in Skills |-> NoEvidence]]
     /\ maxGenSeen' = [maxGenSeen EXCEPT ![s] = IF @ < 1 THEN 1 ELSE @]
     /\ UNCHANGED <<
-        now, cut, catalogRev, catalogFp, hooks, inFlightLoads, usedInvs,
+        now, cut, catalogRev, catalogFp, hooks, inFlightLoads,
         queuedInvalidations, queuedCatalogUpdates, tombstones, retiredLog,
         receipts, appliedKeys, pushAttemptKeys, duplicateApply, duplicatePush,
         terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -341,7 +341,7 @@ ForkSession(env, c) ==
     /\ ~sessions[c].alive
     /\ c \notin tombstones
     /\ LET rKey == env
-           nextSessions == [sessions EXCEPT ![c] = FreshSession(p)]
+           nextSessions == [sessions EXCEPT ![c] = FreshSession(p, EventTs(env.eid))]
            nextBindings == [bindings EXCEPT ![c] = [k \in Skills |-> FreshBinding(k)]]
            nextPending  == [pending  EXCEPT ![c] = [k \in Skills |-> NoPending]]
            nextEvidence == [deliveredEvidence EXCEPT ![c] = [k \in Skills |-> NoEvidence]]
@@ -363,7 +363,7 @@ ForkSession(env, c) ==
              /\ nextEvidence[p] = deliveredEvidence[p])
     /\ maxGenSeen' = [maxGenSeen EXCEPT ![c] = IF @ < 1 THEN 1 ELSE @]
     /\ UNCHANGED <<
-        now, cut, catalogRev, catalogFp, hooks, inFlightLoads, usedInvs,
+        now, cut, catalogRev, catalogFp, hooks, inFlightLoads,
         queuedInvalidations, queuedCatalogUpdates, tombstones, retiredLog,
         pushAttemptKeys, duplicatePush, terminalMatchedOk, pushAfterDelivered
        >>
@@ -400,7 +400,7 @@ ReserveHook(h, s, k, eid) ==
             (IF existing # 0 /\ hooks'[h].turnSeq # existing THEN {"reservation"} ELSE {})
     /\ UNCHANGED <<
         now, cut, catalogRev, catalogFp, bindings, pending,
-        deliveredEvidence, inFlightLoads, usedInvs, queuedInvalidations,
+        deliveredEvidence, inFlightLoads, queuedInvalidations,
         queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen,
         receipts, appliedKeys, pushAttemptKeys, duplicateApply,
         duplicatePush, terminalMatchedOk, pushAfterDelivered, forkParentIntact
@@ -411,7 +411,7 @@ PreCommitCrash(h) ==
     /\ hooks' = [hooks EXCEPT ![h] = IdleHook]
     /\ UNCHANGED <<
         now, cut, catalogRev, catalogFp, sessions, bindings, pending,
-        deliveredEvidence, inFlightLoads, usedInvs, queuedInvalidations,
+        deliveredEvidence, inFlightLoads, queuedInvalidations,
         queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen,
         receipts, appliedKeys, pushAttemptKeys, duplicateApply,
         duplicatePush, terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -446,14 +446,14 @@ CommitHook(h) ==
             /\ duplicateApply' = (duplicateApply \/ rKey \in appliedKeys)
             /\ UNCHANGED <<
                 now, cut, catalogRev, catalogFp, pending, deliveredEvidence,
-                inFlightLoads, usedInvs, queuedInvalidations, queuedCatalogUpdates,
+                inFlightLoads, queuedInvalidations, queuedCatalogUpdates,
                 tombstones, retiredLog, maxGenSeen, pushAttemptKeys,
                 duplicatePush, terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
                >>
        ELSE /\ hooks' = [hooks EXCEPT ![h] = IdleHook]
             /\ UNCHANGED <<
                 now, cut, catalogRev, catalogFp, sessions, bindings, pending,
-                deliveredEvidence, inFlightLoads, usedInvs, queuedInvalidations,
+                deliveredEvidence, inFlightLoads, queuedInvalidations,
                 queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen,
                 receipts, appliedKeys, pushAttemptKeys, duplicateApply,
                 duplicatePush, terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -481,7 +481,7 @@ PostCommitOutput(h) ==
           ELSE UNCHANGED <<pushAttemptKeys, duplicatePush, pushAfterDelivered>>
     /\ UNCHANGED <<
         now, cut, catalogRev, catalogFp, sessions, bindings, pending,
-        deliveredEvidence, inFlightLoads, usedInvs, queuedInvalidations,
+        deliveredEvidence, inFlightLoads, queuedInvalidations,
         queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen,
         receipts, appliedKeys, duplicateApply, terminalMatchedOk, forkParentIntact, violations
        >>
@@ -493,7 +493,7 @@ PostCommitCrash(h) ==
        ]]
     /\ UNCHANGED <<
         now, cut, catalogRev, catalogFp, sessions, bindings, pending,
-        deliveredEvidence, inFlightLoads, usedInvs, queuedInvalidations,
+        deliveredEvidence, inFlightLoads, queuedInvalidations,
         queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen,
         receipts, appliedKeys, pushAttemptKeys, duplicateApply,
         duplicatePush, terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -517,7 +517,7 @@ ReplayHook(h) ==
             /\ UNCHANGED <<receipts, appliedKeys, duplicateApply>>
     /\ UNCHANGED <<
         now, cut, catalogRev, catalogFp, sessions, bindings, pending,
-        deliveredEvidence, inFlightLoads, usedInvs, queuedInvalidations,
+        deliveredEvidence, inFlightLoads, queuedInvalidations,
         queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen,
         pushAttemptKeys, duplicatePush, terminalMatchedOk,
         pushAfterDelivered, forkParentIntact, violations
@@ -526,14 +526,25 @@ ReplayHook(h) ==
 (***************************************************************************)
 (* 4. RequestLoad spawns independent in-flight result                      *)
 (***************************************************************************)
-RequestLoad(s, k, inv, ch, whole) ==
+SeenInvocation(ledger, s, inv) ==
+    \E r \in ledger : r.session = s /\ r.kind = "load" /\ r.eid = inv
+
+\* A gateway envelope can arrive for the first time after a generation change.
+\* Its source generation and timestamp are immutable. Only the receipt lookup
+\* projects away generation, so a retained invocation cannot stage twice.
+RequestLoad(env, k, ch, whole) ==
+    LET s == env.session
+        inv == env.eid
+    IN
+    /\ CanAcceptEvent(s, "load", env.gen, inv)
+    /\ EventTs(inv) >= sessions[s].loadFloor
+    /\ ~SeenInvocation(receipts, s, inv)
     /\ sessions[s].alive
     /\ s \notin tombstones
     /\ bindings[s][k].gen = sessions[s].gen
     /\ bindings[s][k].fp = catalogFp[k]
     /\ bindings[s][k].state \notin {"load_requested", "delivered"}
     /\ ~pending[s][k].active
-    /\ inv \notin usedInvs
     /\ LET expected == ReceiptExpectation(catalogFp[k], whole)
            request == [
                session |-> s,
@@ -541,11 +552,12 @@ RequestLoad(s, k, inv, ch, whole) ==
                inv |-> inv,
                channel |-> ch,
                fp |-> catalogFp[k],
-               gen |-> sessions[s].gen,
-               deadline |-> now + 1,
+               gen |-> env.gen,
+               deadline |-> EventTs(inv) + 1,
                expectation |-> expected
              ]
        IN
+       /\ now <= request.deadline
        /\ bindings' = [bindings EXCEPT ![s][k].state = "load_requested"]
        /\ pending' = [pending EXCEPT ![s][k] = [
             active |-> TRUE,
@@ -557,12 +569,17 @@ RequestLoad(s, k, inv, ch, whole) ==
             expectation |-> expected
           ]]
        /\ inFlightLoads' = inFlightLoads \cup {request}
-       /\ usedInvs' = usedInvs \cup {inv}
+       /\ receipts' = receipts \cup {env}
+       /\ appliedKeys' = appliedKeys \cup {env}
+       /\ duplicateApply' = (duplicateApply \/ SeenInvocation(appliedKeys, s, inv))
+       /\ violations' = violations \cup
+            (IF env.gen = sessions[s].gen /\ EventTs(inv) > cut /\ EventTs(inv) >= sessions[s].loadFloor
+                /\ EventTs(inv) > sessions[s].watermark THEN {} ELSE {"envelope"})
     /\ UNCHANGED <<
         now, cut, catalogRev, catalogFp, sessions, deliveredEvidence, hooks,
         queuedInvalidations, queuedCatalogUpdates, tombstones, retiredLog,
-        maxGenSeen, receipts, appliedKeys, pushAttemptKeys, duplicateApply,
-        duplicatePush, terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
+        maxGenSeen, pushAttemptKeys,
+        duplicatePush, terminalMatchedOk, pushAfterDelivered, forkParentIntact
        >>
 
 (***************************************************************************)
@@ -601,6 +618,11 @@ LoadTerminal(request, report) ==
             IF report.outcome = "timeout"
             THEN now > report.deadline
             ELSE now <= report.deadline
+        originCurrent ==
+            /\ (report.channel # "mcp" \/ report.outcome = "timeout" \/
+                (ReceiptPresent(s, "load", report.gen, report.inv)
+                    /\ EventTs(report.inv) >= sessions[s].loadFloor
+                    /\ EventTs(report.inv) > cut /\ EventTs(report.inv) > sessions[s].watermark))
         strictMatch ==
             /\ report.inv = p.inv
             /\ report.channel = p.channel
@@ -617,6 +639,7 @@ LoadTerminal(request, report) ==
             /\ b.state = "load_requested"
             /\ p.active
             /\ report.scope = Scope(s, k)
+            /\ originCurrent
             /\ (strictMatch \/ (FaultAllowStaleDelivery /\ report.outcome = "success"))
         evidenceOk ==
             report.outcome # "success" \/
@@ -650,7 +673,7 @@ LoadTerminal(request, report) ==
                 # <<b, p, deliveredEvidence[s][k]>>
           THEN {"receipt"} ELSE {})
     /\ UNCHANGED <<
-        now, cut, catalogRev, catalogFp, sessions, hooks, usedInvs,
+        now, cut, catalogRev, catalogFp, sessions, hooks,
         queuedInvalidations, queuedCatalogUpdates, tombstones, retiredLog,
         maxGenSeen, receipts, appliedKeys, pushAttemptKeys, duplicateApply,
         duplicatePush, pushAfterDelivered, forkParentIntact
@@ -688,7 +711,7 @@ NativeReadObserved(env, k) ==
        ELSE UNCHANGED <<bindings, deliveredEvidence>>
     /\ UNCHANGED <<
         now, cut, catalogRev, catalogFp, sessions, pending, hooks,
-        inFlightLoads, usedInvs, queuedInvalidations, queuedCatalogUpdates,
+        inFlightLoads, queuedInvalidations, queuedCatalogUpdates,
         tombstones, retiredLog, maxGenSeen, pushAttemptKeys,
         duplicatePush, terminalMatchedOk, pushAfterDelivered, forkParentIntact
        >>
@@ -698,7 +721,9 @@ DispatchEnvelope(env) ==
     /\ IF CanAcceptEvent(env.session, env.kind, env.gen, env.eid)
        THEN /\ IF env.kind = "native"
                THEN \E k \in Skills : NativeReadObserved(env, k)
-               ELSE ForkSession(env, "s2")
+               ELSE IF env.kind = "load"
+                    THEN \E k \in Skills, whole \in BOOLEAN : RequestLoad(env, k, "mcp", whole)
+                    ELSE ForkSession(env, "s2")
             /\ UNCHANGED rejectedEnvelopes
        ELSE /\ env.gen # sessions[env.session].gen
             /\ rejectedEnvelopes' = rejectedEnvelopes \cup {env}
@@ -717,7 +742,7 @@ QueueInvalidation(s) ==
        /\ queuedInvalidations' = queuedInvalidations \cup {q}
     /\ UNCHANGED <<
         now, cut, catalogRev, catalogFp, sessions, bindings, pending,
-        deliveredEvidence, hooks, inFlightLoads, usedInvs, queuedCatalogUpdates,
+        deliveredEvidence, hooks, inFlightLoads, queuedCatalogUpdates,
         tombstones, retiredLog, maxGenSeen, receipts, appliedKeys,
         pushAttemptKeys, duplicateApply, duplicatePush,
         terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -730,6 +755,7 @@ AdvanceGeneration(s) ==
     LET newGen == sessions[s].gen + 1 IN
     /\ sessions' = [sessions EXCEPT
          ![s].gen = newGen,
+         ![s].loadFloor = now,
          ![s].nextTurn = 1,
          ![s].lastAppliedTurn = 0,
          ![s].latestPromptTs = -1,
@@ -751,7 +777,7 @@ ApplyInvalidation(q) ==
             (IF sessions[s].gen # q.expectedGen /\ GenerationProjection(s)' # GenerationProjection(s)
              THEN {"invalidation"} ELSE {})
     /\ UNCHANGED <<
-        now, cut, catalogRev, catalogFp, hooks, inFlightLoads, usedInvs,
+        now, cut, catalogRev, catalogFp, hooks, inFlightLoads,
         queuedCatalogUpdates, tombstones, retiredLog, receipts,
         appliedKeys, pushAttemptKeys, duplicateApply, duplicatePush,
         terminalMatchedOk, pushAfterDelivered, forkParentIntact
@@ -764,7 +790,7 @@ CompactNow(s) ==
     /\ queuedInvalidations # {}
     /\ AdvanceGeneration(s)
     /\ UNCHANGED <<
-        now, cut, catalogRev, catalogFp, hooks, inFlightLoads, usedInvs,
+        now, cut, catalogRev, catalogFp, hooks, inFlightLoads,
         queuedInvalidations, queuedCatalogUpdates, tombstones, retiredLog,
         receipts, appliedKeys, pushAttemptKeys, duplicateApply, duplicatePush,
         terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -781,7 +807,7 @@ QueueCatalogUpdate ==
        /\ queuedCatalogUpdates' = queuedCatalogUpdates \cup {q}
     /\ UNCHANGED <<
         now, cut, catalogRev, catalogFp, sessions, bindings, pending,
-        deliveredEvidence, hooks, inFlightLoads, usedInvs, queuedInvalidations,
+        deliveredEvidence, hooks, inFlightLoads, queuedInvalidations,
         tombstones, retiredLog, maxGenSeen, receipts, appliedKeys,
         pushAttemptKeys, duplicateApply, duplicatePush,
         terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -816,7 +842,7 @@ ApplyCatalogUpdate(q) ==
          (IF catalogRev # q.expectedRev /\ CatalogProjection' # CatalogProjection
           THEN {"catalog"} ELSE {})
     /\ UNCHANGED <<
-        now, cut, sessions, hooks, inFlightLoads, usedInvs, queuedInvalidations,
+        now, cut, sessions, hooks, inFlightLoads, queuedInvalidations,
         tombstones, retiredLog, maxGenSeen, receipts, appliedKeys,
         pushAttemptKeys, duplicateApply, duplicatePush,
         terminalMatchedOk, pushAfterDelivered, forkParentIntact
@@ -827,7 +853,7 @@ ReindexNow ==
     /\ queuedCatalogUpdates # {}
     /\ AdvanceCatalog
     /\ UNCHANGED <<
-        now, cut, sessions, hooks, inFlightLoads, usedInvs, queuedInvalidations,
+        now, cut, sessions, hooks, inFlightLoads, queuedInvalidations,
         queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen, receipts,
         appliedKeys, pushAttemptKeys, duplicateApply, duplicatePush,
         terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -847,7 +873,7 @@ RetireSession(s) ==
     /\ deliveredEvidence' = [deliveredEvidence EXCEPT ![s] = [k \in Skills |-> NoEvidence]]
     /\ receipts' = {r \in receipts : r.session # s}
     /\ UNCHANGED <<
-        now, cut, catalogRev, catalogFp, hooks, inFlightLoads, usedInvs,
+        now, cut, catalogRev, catalogFp, hooks, inFlightLoads,
         queuedInvalidations, queuedCatalogUpdates, maxGenSeen,
         appliedKeys, pushAttemptKeys, duplicateApply, duplicatePush,
         terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -861,7 +887,7 @@ ClockTick ==
     /\ now' = now + 1
     /\ UNCHANGED <<
         cut, catalogRev, catalogFp, sessions, bindings, pending,
-        deliveredEvidence, hooks, inFlightLoads, usedInvs, queuedInvalidations,
+        deliveredEvidence, hooks, inFlightLoads, queuedInvalidations,
         queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen,
         receipts, appliedKeys, pushAttemptKeys, duplicateApply,
         duplicatePush, terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -872,7 +898,7 @@ AdvanceCut ==
     /\ cut' = now
     /\ UNCHANGED <<
         now, catalogRev, catalogFp, sessions, bindings, pending,
-        deliveredEvidence, hooks, inFlightLoads, usedInvs, queuedInvalidations,
+        deliveredEvidence, hooks, inFlightLoads, queuedInvalidations,
         queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen,
         receipts, appliedKeys, pushAttemptKeys, duplicateApply,
         duplicatePush, terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -890,7 +916,7 @@ PruneReceipts ==
         ~(sessions[r.session].alive /\ EventTs(r.eid) <= cut)}
     /\ UNCHANGED <<
         now, cut, catalogRev, catalogFp, bindings, pending,
-        deliveredEvidence, hooks, inFlightLoads, usedInvs, queuedInvalidations,
+        deliveredEvidence, hooks, inFlightLoads, queuedInvalidations,
         queuedCatalogUpdates, tombstones, retiredLog, maxGenSeen,
         appliedKeys, pushAttemptKeys, duplicateApply, duplicatePush,
         terminalMatchedOk, pushAfterDelivered, forkParentIntact, violations
@@ -919,7 +945,8 @@ HookNext ==
 
 LoadNext(invocations, wholeFileOptions) ==
     \/ \E k \in Skills, inv \in invocations, whole \in wholeFileOptions :
-        RequestLoad("s1", k, inv, IF inv = 1 THEN "mcp" ELSE "cli", whole)
+        RequestLoad([session |-> "s1", kind |-> "load", gen |-> sessions["s1"].gen, eid |-> inv],
+                    k, IF inv = 1 THEN "mcp" ELSE "cli", whole)
     \/ \E r \in inFlightLoads : \E report \in TerminalReports(r) : LoadTerminal(r, report)
 
 GenerationNext ==
@@ -933,7 +960,9 @@ CatalogNext ==
     \/ \E q \in queuedCatalogUpdates : ApplyCatalogUpdate(q)
 
 EnvelopeNext ==
-    \/ \E kind \in (IF scenario = "fork" THEN EnvelopeKinds ELSE {"native"}) :
+    \/ \E kind \in (CASE scenario = "fork" -> {"native", "fork"}
+                      [] scenario = "loads" -> {"native", "load"}
+                      [] OTHER -> {"native"}) :
         IssueEnvelope(kind)
     \/ \E env \in envelopes : DispatchEnvelope(env)
 

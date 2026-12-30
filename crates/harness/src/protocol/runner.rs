@@ -1,7 +1,7 @@
 use skill_issue_application::push::{
-    LifecycleDeps, LifecycleEvent, PromptRequest, PushDeps, PushOutcome, ToolInput,
-    ToolObserveDeps, ToolObserveRequest, handle_lifecycle_event, handle_tool_observed,
-    handle_user_prompt,
+    LifecycleDeps, LifecycleEvent, McpInvocation, McpVisibilityReceipt, PromptRequest, PushDeps,
+    PushOutcome, ToolInput, ToolObserveDeps, ToolObserveRequest, handle_lifecycle_event,
+    handle_tool_observed, handle_user_prompt,
 };
 use skill_issue_domain::{
     governor::Visibility,
@@ -50,12 +50,31 @@ impl HookBinding {
         ))
     }
 
+    fn matches_worktree(&self, hint: &SessionHint) -> bool {
+        let root = std::path::Path::new(&self.session.scope.worktree_id);
+        hint.cwd.as_deref().map(std::path::Path::new) == Some(root)
+            && hint
+                .roots
+                .iter()
+                .all(|claim| std::path::Path::new(claim) == root)
+    }
+
     fn matches(&self, hint: &SessionHint) -> bool {
         self.session.key.harness == hint.harness_id.into()
             && hint.host_session_id.as_ref() == Some(&self.host_session_id)
             && hint.child_id_opt == self.child_id
             && (!hint.is_subagent || self.child_id.is_some())
     }
+}
+
+/// Private host callback data. The bridge supplies the actual text accepted into context,
+/// independently of both the observed tool output and the verified launch envelope.
+#[derive(Debug, Clone)]
+pub struct McpInsertion {
+    pub invocation: McpInvocation,
+    pub visible: String,
+    pub whole_untransformed: bool,
+    pub receipt_ts_ms: i64,
 }
 
 /// Trusted event correlation supplied by the launcher alongside the session binding.
@@ -68,6 +87,21 @@ pub struct HookEventEvidence {
     /// Independently verified host turn identifier, if supplied by the trusted launcher.
     pub host_turn_id: Option<String>,
     pub event_ts_ms: i64,
+    /// Independently verified host/bridge model-visibility receipt (`None` for plain CLI hooks).
+    pub mcp_insertion: Option<McpInsertion>,
+}
+
+impl HookEventEvidence {
+    fn receipt(&self, deps: &ToolObserveDeps<'_>) -> Option<Box<McpVisibilityReceipt>> {
+        let insert = self.mcp_insertion.as_ref()?;
+        Some(Box::new(McpVisibilityReceipt::from_verified_insertion(
+            deps.fs,
+            insert.invocation.clone(),
+            &insert.visible,
+            insert.whole_untransformed,
+            insert.receipt_ts_ms,
+        )))
+    }
 }
 
 pub struct HookDeps<'a> {
@@ -167,6 +201,7 @@ fn prompt_outcome(
 
 fn observe(deps: &HookDeps<'_>, event: &SkillEvent, evidence: &HookEventEvidence) -> SkillOutcome {
     let SkillEvent::ToolObserved {
+        hint,
         tool_name,
         command,
         paths,
@@ -174,6 +209,7 @@ fn observe(deps: &HookDeps<'_>, event: &SkillEvent, evidence: &HookEventEvidence
         truncated,
         ranged_or_partial,
         tool_id,
+        mcp_load,
         ..
     } = event
     else {
@@ -185,7 +221,19 @@ fn observe(deps: &HookDeps<'_>, event: &SkillEvent, evidence: &HookEventEvidence
         Visibility::Unknown
     };
     let success = Some(!is_error);
-    let input = if let Some(command) = command {
+    let input = if let Some(obs) = mcp_load {
+        if !evidence.binding.matches_worktree(hint) {
+            return degradation("inconsistent_tool_worktree");
+        }
+        if tool_id.as_deref().filter(|id| !id.trim().is_empty()) != Some(evidence.event_id.as_str())
+        {
+            return degradation("missing_or_conflicting_tool_id");
+        }
+        ToolInput::McpLoadSkill {
+            observation: obs.clone(),
+            visibility_receipt: evidence.receipt(&deps.tool_observe),
+        }
+    } else if let Some(command) = command {
         ToolInput::ShellCommand {
             command: command.clone(),
             success,

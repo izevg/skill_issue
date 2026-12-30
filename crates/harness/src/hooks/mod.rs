@@ -1,5 +1,6 @@
 mod antigravity;
 mod command;
+mod mcp_tool;
 mod tool;
 
 pub(crate) use antigravity::Antigravity;

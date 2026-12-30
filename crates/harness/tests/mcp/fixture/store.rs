@@ -26,7 +26,7 @@ use catalog::{CatalogRoutes, Mode};
 
 pub struct Store {
     routes: CatalogRoutes,
-    records: BTreeMap<(String, String), IndexedSkillRecord>,
+    records: BTreeMap<String, IndexedSkillRecord>,
     roots: BTreeMap<String, ScopedSkillRoot>,
     pub session: SessionRef,
     pub snapshot_generation: u64,
@@ -46,7 +46,7 @@ impl Store {
     pub fn new(root: ScopedSkillRoot) -> Result<Self, Error> {
         let mut store = Self {
             routes: BTreeMap::new(),
-            records: BTreeMap::from([((PROJECT.into(), SKILL.into()), record())]),
+            records: BTreeMap::from([(SKILL.into(), record())]),
             roots: BTreeMap::from([(root.scope_root_id.clone(), root)]),
             session: session()?,
             snapshot_generation: 1,
@@ -116,12 +116,7 @@ impl StateStorePort for Store {
         &self,
         project: &str,
     ) -> Result<Vec<IndexedSkillRecord>, ApplicationError> {
-        Ok(self
-            .records
-            .iter()
-            .filter(|((scope, _), _)| project == scope)
-            .map(|(_, record)| record.clone())
-            .collect())
+        Ok(self.route(project, 2, Mode::Pull)?.to_vec())
     }
 
     fn list_eligible_skills_with_revision(
@@ -215,7 +210,11 @@ impl StateStorePort for Store {
         project: &str,
         skill: &str,
     ) -> Result<Option<IndexedSkillRecord>, ApplicationError> {
-        Ok(self.records.get(&(project.into(), skill.into())).cloned())
+        Ok(self
+            .route(project, 2, Mode::Payload)?
+            .iter()
+            .find(|record| record.key.skill_id == skill)
+            .cloned())
     }
 
     fn load_skill_root(&self, root: &str) -> Result<Option<ScopedSkillRoot>, ApplicationError> {
@@ -342,7 +341,7 @@ impl Store {
                 let mut record = record();
                 record.key.skill_id = id.into();
                 record.name = display.into();
-                ((PROJECT.into(), id.into()), record)
+                (id.into(), record)
             })
             .collect();
         self.refresh_routes();

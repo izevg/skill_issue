@@ -58,6 +58,7 @@ fn load_delivery_requires_a_correlated_terminal_report_committed_to_disk() -> Te
             receipt_ts_ms: 6,
             whole_untransformed: true,
         },
+        mcp_tool_id: None,
         native_witness: None,
         event_ts_ms: 7,
     };
@@ -102,6 +103,7 @@ fn snapshot_delivery_summaries_follow_parent_and_child_independently() -> TestRe
         payload: TerminalPayload::Partial {
             reason: "section requested".into(),
         },
+        mcp_tool_id: None,
         native_witness: None,
         event_ts_ms: 6,
     };
@@ -342,6 +344,7 @@ fn a_timed_out_slot_can_be_retried_once_then_suppresses_further_loads() -> TestR
         invocation_id: 42,
         channel: DeliveryChannel::Mcp,
         payload: TerminalPayload::TimedOut { sampled_ms: 51 },
+        mcp_tool_id: None,
         native_witness: None,
         event_ts_ms: 51,
     })?;
@@ -357,6 +360,7 @@ fn a_timed_out_slot_can_be_retried_once_then_suppresses_further_loads() -> TestR
             receipt_ts_ms: 51,
             whole_untransformed: true,
         },
+        mcp_tool_id: None,
         native_witness: None,
         event_ts_ms: 51,
     })?;
@@ -416,6 +420,7 @@ fn skewed_caller_now_ms_on_snapshot_never_commits_premature_load_expiry() -> Tes
             receipt_ts_ms: 2_000,
             whole_untransformed: true,
         },
+        mcp_tool_id: None,
         native_witness: None,
         event_ts_ms: 2_000,
     })?;

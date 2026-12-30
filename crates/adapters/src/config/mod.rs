@@ -195,7 +195,7 @@ impl ConfigPort for CentralConfig {
         canonical_repo_path: &str,
     ) -> Result<Option<ProjectInvocationOverride>, ApplicationError> {
         let mut loaded = self.read()?;
-        if loaded.overrides.is_empty() {
+        if loaded.overrides.is_empty() || canonical_repo_path.is_empty() {
             return Ok(None);
         }
         let key = canonical(Path::new(canonical_repo_path))?;

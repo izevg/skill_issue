@@ -1,4 +1,5 @@
 use serde_json::Value;
+use skill_issue_application::push::McpLoadSkillObservation;
 
 use crate::protocol::{PayloadError, SessionHint, SkillEvent, canonical_dir, is_read, nonblank};
 
@@ -11,6 +12,7 @@ pub(super) struct ToolData {
     pub is_error: bool,
     pub truncated: Option<bool>,
     pub ranged: Option<bool>,
+    pub mcp_load: Option<Box<McpLoadSkillObservation>>,
 }
 
 impl ToolData {
@@ -32,6 +34,7 @@ impl ToolData {
             is_error: self.is_error,
             truncated: self.truncated,
             ranged_or_partial: self.ranged,
+            mcp_load: self.mcp_load,
         })
     }
 }

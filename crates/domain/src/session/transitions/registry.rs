@@ -101,6 +101,7 @@ impl SessionRegistry {
         if !admitted {
             return Ok(TransitionOutcome::NoOp);
         }
+        state.created_at_ms = event_ts_ms;
         state.last_activity_ms = now_ms.max(event_ts_ms);
         let key = target.key.clone();
         self.sessions.insert(key.clone(), state);
@@ -132,6 +133,7 @@ impl SessionRegistry {
         {
             return TransitionOutcome::NoOp;
         }
+        child_state.created_at_ms = event_ts_ms;
         child_state.parent_key = Some(parent.key.clone());
         child_state.last_activity_ms = now_ms.max(event_ts_ms);
         self.sessions.insert(child.key, child_state);
@@ -247,6 +249,7 @@ impl SessionRegistry {
             .checked_add(1)
             .ok_or(DomainError::Overflow("session_generation"))?;
         session.session_ref.generation = next_gen;
+        session.restore_generation_floor(&receipt, event_ts_ms);
         session.next_turn_seq = 1;
         session.last_applied_turn_seq = 0;
         session.latest_prompt_ts_ms = -1;

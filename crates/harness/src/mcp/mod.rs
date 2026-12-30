@@ -3,6 +3,7 @@ mod binding;
 mod error;
 mod rpc;
 mod tools;
+pub(crate) use tools::observed_selector;
 
 use std::io::{self, BufRead, Write};
 

@@ -1,9 +1,11 @@
 //! Load request staging and witness-gated terminal/native delivery (`THM-SM-02`, `09`, `10`).
 
+mod admission;
+pub use admission::LoadStageOutcome;
+
 use super::super::model::{
     ActiveCatalog, BindingRecord, BindingStatus, DeliveryChannel, EventReceipt, NativeOriginKey,
-    PendingNativeOrigin, PendingSlot, SessionRef, SkillKey, TerminalClass, TerminalPayload,
-    TransitionOutcome,
+    PendingSlot, SessionRef, SkillKey, TerminalClass, TerminalPayload, TransitionOutcome,
 };
 use super::registry::SessionRegistry;
 use crate::governor::read_guard::{NativeOrigin, VerifiedNativeReadWitness};
@@ -23,6 +25,8 @@ pub struct TerminalReport<'a> {
     pub payload: TerminalPayload,
     /// Mandatory proof-carrying witness for `DeliveryChannel::Native` `FullSuccess`.
     pub native_witness: Option<&'a VerifiedNativeReadWitness>,
+    /// Gateway origin, absent for a bound server invocation.
+    pub mcp_tool_id: Option<&'a str>,
 }
 
 /// Unsolicited verified native full-read report gated by a proof-carrying witness.
@@ -45,7 +49,11 @@ pub struct NativeReadReport<'a> {
 fn slot_matches_report(slot: &PendingSlot, rep: &TerminalReport<'_>) -> bool {
     slot.invocation_id == rep.invocation_id
         && slot.channel == rep.channel
+        && slot.generation == rep.target.generation
         && slot.version_hash == rep.key.version_hash
+        && (rep.channel != DeliveryChannel::Mcp
+            || matches!(rep.payload, TerminalPayload::TimedOut { .. })
+            || slot.tool_id.as_deref() == rep.mcp_tool_id)
 }
 
 fn payload_matches_slot(slot: &PendingSlot, payload: &TerminalPayload, now_ms: i64) -> bool {
@@ -64,7 +72,7 @@ fn payload_matches_slot(slot: &PendingSlot, payload: &TerminalPayload, now_ms: i
                 && (0..=ceiling).contains(receipt_ts_ms)
         }
         TerminalPayload::Partial { reason } | TerminalPayload::Failed { reason } => {
-            !reason.is_empty()
+            !reason.is_empty() && now_ms <= slot.deadline_ms
         }
         TerminalPayload::TimedOut { sampled_ms } => {
             *sampled_ms == now_ms && now_ms > slot.deadline_ms
@@ -119,15 +127,6 @@ fn native_origin_key(target: &SessionRef, slot: &PendingSlot) -> Option<NativeOr
         generation: target.generation,
         tool_id,
     })
-}
-
-fn binding_blocks_request(existing: &BindingRecord, target: &SessionRef, key: &SkillKey) -> bool {
-    existing.generation == target.generation
-        && existing.key == *key
-        && matches!(
-            existing.status,
-            BindingStatus::Delivered | BindingStatus::LoadPending(_)
-        )
 }
 
 fn catalog_matches_witness(
@@ -188,66 +187,6 @@ fn catalog_available_for(catalog: &ActiveCatalog, target: &SessionRef, key: &Ski
 }
 
 impl SessionRegistry {
-    /// Stages a load request ONLY when `key` is the current scoped winner and `now_ms <= deadline`.
-    pub fn request_load(
-        &mut self,
-        target: &SessionRef,
-        key: &SkillKey,
-        slot: PendingSlot,
-        event_ts_ms: i64,
-        now_ms: i64,
-    ) -> TransitionOutcome {
-        let receipt = EventReceipt::RequestLoad {
-            generation: target.generation,
-            invocation_id: slot.invocation_id,
-        };
-        if !self.can_admit(target, &receipt, event_ts_ms, now_ms)
-            || !key.is_valid()
-            || !catalog_matches_slot(&self.catalog, target, key, &slot, now_ms)
-        {
-            return TransitionOutcome::NoOp;
-        }
-        let native_key = native_origin_key(target, &slot);
-        let native_blocked = slot.channel == DeliveryChannel::Native
-            && native_key
-                .as_ref()
-                .is_none_or(|nk| self.pending_native_origins.contains_key(nk));
-        if native_blocked {
-            return TransitionOutcome::NoOp;
-        }
-        let Some(session) = self.sessions.get_mut(&target.key) else {
-            return TransitionOutcome::NoOp;
-        };
-        if session
-            .bindings
-            .get(&key.slot_id())
-            .is_some_and(|b| binding_blocks_request(b, target, key))
-        {
-            return TransitionOutcome::NoOp;
-        }
-        let inv = slot.invocation_id;
-        let mut record = BindingRecord::fresh(key.clone(), target.generation);
-        if let Some(previous) = session.bindings.get(&key.slot_id()) {
-            record.applied_seq_floor = previous.applied_seq_floor;
-            record.score = previous.score;
-            record.last_reason = previous.last_reason;
-        }
-        record.status = BindingStatus::LoadPending(slot);
-        session.bindings.insert(key.slot_id(), record);
-        session.last_activity_ms = session.last_activity_ms.max(now_ms);
-        if let Some(nk) = native_key {
-            self.pending_native_origins.insert(
-                nk,
-                PendingNativeOrigin {
-                    invocation_id: inv,
-                    terminal: None,
-                },
-            );
-        }
-        self.record_receipt(&target.key, receipt, event_ts_ms);
-        TransitionOutcome::Applied
-    }
-
     fn terminal_preconditions_ok(
         &self,
         rep: &TerminalReport<'_>,
@@ -258,6 +197,7 @@ impl SessionRegistry {
         let needs_winner = rep.payload.class() != TerminalClass::TimedOut;
         self.can_admit(rep.target, receipt, event_ts_ms, now_ms)
             && (!needs_winner || catalog_available_for(&self.catalog, rep.target, rep.key))
+            && self.mcp_terminal_current(rep, event_ts_ms, now_ms)
             && self.native_terminal_evidence_current(rep, event_ts_ms, now_ms)
     }
 

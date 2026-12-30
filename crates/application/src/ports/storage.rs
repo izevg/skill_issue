@@ -423,6 +423,8 @@ pub struct LoadTerminalCommit {
     pub payload: TerminalPayload,
     /// Proof-carrying witness (required for `DeliveryChannel::Native` `FullSuccess`).
     pub native_witness: Option<VerifiedNativeReadWitness>,
+    /// Immutable gateway tool ID, absent for a bound server invocation.
+    pub mcp_tool_id: Option<String>,
     /// Authenticated event timestamp in milliseconds.
     pub event_ts_ms: i64,
 }

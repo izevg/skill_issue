@@ -13,10 +13,11 @@ fn with_pending(
     channel: DeliveryChannel,
 ) -> Result<(SessionRegistry, SessionRef, SkillKey), DomainError> {
     let (mut registry, target, key) = setup_registry()?;
-    let slot = super::PendingSlot {
-        channel,
-        ..native_slot(9, 5_000)
-    };
+    let mut slot = native_slot(9, 5_000);
+    slot.channel = channel;
+    if channel == DeliveryChannel::Mcp {
+        slot.tool_id = None;
+    }
     let requested = registry.request_load(&target, &key, slot, 1_500, 1_500);
     require_applied(requested, "fixture pending request")?;
     Ok((registry, target, key))
@@ -178,6 +179,7 @@ fn mcp_terminal_enforces_trusted_now_and_deadline_boundaries() -> Result<(), Dom
             invocation_id: 9,
             channel: DeliveryChannel::Mcp,
             payload: TerminalPayload::TimedOut { sampled_ms: 5_000 },
+            mcp_tool_id: None,
             native_witness: None,
         },
         5_000,
@@ -213,5 +215,24 @@ fn native_receipt_rechecks_current_catalog_content() -> Result<(), DomainError> 
     });
 
     assert_eq!(result, TransitionOutcome::NoOp);
+    Ok(())
+}
+
+#[test]
+fn pruned_gateway_request_rejects_the_cutoff_even_after_clock_rollback() -> Result<(), DomainError>
+{
+    let (mut registry, target, key) = setup_registry()?;
+    let slot = super::PendingSlot {
+        channel: DeliveryChannel::Mcp,
+        tool_id: None,
+        ..native_slot(9, 5_000)
+    };
+    registry.prune_before(PRUNE_HORIZON_MS + 1_500);
+
+    let at_cutoff = registry.request_load(&target, &key, slot.clone(), 1_500, 1_501);
+    let after_cutoff = registry.request_load(&target, &key, slot, 1_501, 1_501);
+
+    assert_eq!(at_cutoff, TransitionOutcome::NoOp);
+    assert_eq!(after_cutoff, TransitionOutcome::Applied);
     Ok(())
 }

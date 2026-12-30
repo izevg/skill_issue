@@ -6,8 +6,8 @@ use skill_issue_application::{
     },
 };
 use skill_issue_domain::session::{
-    BindingStatus, DeliveryChannel, EventReceipt, NativeReadReport, SessionRef, SessionRegistry,
-    SkillKey, TerminalPayload, TerminalReport, TransitionOutcome,
+    DeliveryChannel, NativeReadReport, SessionRef, SessionRegistry, SkillKey, TerminalPayload,
+    TerminalReport, TransitionOutcome,
 };
 
 use super::{catalog, event, pk, rows, sql_error, state};
@@ -76,6 +76,7 @@ pub(in crate::sqlite_store) fn expire_overdue_loads(
             invocation_id: item.invocation_id,
             channel: item.channel,
             payload: TerminalPayload::TimedOut { sampled_ms: now_ms },
+            mcp_tool_id: None,
             native_witness: None,
         };
         if reg.apply_load_terminal(report, now_ms, now_ms) == TransitionOutcome::Applied {
@@ -130,38 +131,6 @@ fn load_overdue_rows(
         .collect()
 }
 
-fn precheck_stage(
-    reg: &skill_issue_domain::session::SessionRegistry,
-    commit: &LoadStageCommit,
-) -> Option<LoadStageOutcome> {
-    let Some(session) = reg
-        .sessions
-        .get(&commit.session.key)
-        .filter(|s| s.session_ref() == &commit.session)
-    else {
-        return Some(LoadStageOutcome::StaleScope);
-    };
-    let receipt = EventReceipt::RequestLoad {
-        generation: commit.session.generation,
-        invocation_id: commit.slot.invocation_id,
-    };
-    if reg
-        .receipts
-        .contains_key(&(commit.session.key.clone(), receipt))
-    {
-        return Some(LoadStageOutcome::DuplicateReceipt);
-    }
-    let binding = session
-        .bindings
-        .get(&commit.key.slot_id())
-        .filter(|binding| binding.key == commit.key);
-    match binding.map(|binding| &binding.status) {
-        Some(BindingStatus::Delivered) => Some(LoadStageOutcome::AlreadyDelivered),
-        Some(BindingStatus::LoadPending(_)) => Some(LoadStageOutcome::PendingConflict),
-        _ => None,
-    }
-}
-
 pub(in crate::sqlite_store) fn stage_load(
     db: &Connection,
     commit: &LoadStageCommit,
@@ -182,21 +151,17 @@ pub(in crate::sqlite_store) fn stage_load(
             },
         );
     }
-    if let Some(early) = precheck_stage(&reg, commit) {
-        return Ok(early);
-    }
-    let outcome = reg.request_load(
+    let outcome = reg.stage_load(
         &commit.session,
         &commit.key,
         commit.slot.clone(),
         commit.event_ts_ms,
         now_ms,
     );
-    if outcome != TransitionOutcome::Applied {
-        return Ok(LoadStageOutcome::CatalogMismatch);
+    if outcome == LoadStageOutcome::Staged {
+        save(db, &reg, &commit.session, now_ms)?;
     }
-    save(db, &reg, &commit.session, now_ms)?;
-    Ok(LoadStageOutcome::Staged)
+    Ok(outcome)
 }
 
 fn matches_catalog(db: &Connection, commit: &LoadStageCommit) -> Result<bool, ApplicationError> {
@@ -227,6 +192,7 @@ pub(in crate::sqlite_store) fn terminal(
         invocation_id: commit.invocation_id,
         channel: commit.channel,
         payload: commit.payload.clone(),
+        mcp_tool_id: commit.mcp_tool_id.as_deref(),
         native_witness: commit.native_witness.as_ref(),
     };
     let outcome = reg.apply_load_terminal(report, commit.event_ts_ms, now_ms);

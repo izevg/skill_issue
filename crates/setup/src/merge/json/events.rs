@@ -19,7 +19,7 @@ pub(super) fn add_hooks(
         let hook = new_hook(id, spec, program);
         let mut found = false;
         for entry in entries.iter_mut() {
-            found |= update(entry, &hook, id, program);
+            found |= update(entry, &hook, id, spec, program);
         }
         if !found {
             entries.push(group(hook, id, spec));
@@ -54,21 +54,41 @@ fn group(hook: Value, id: HarnessId, spec: &Hook) -> Value {
     }
 }
 
-fn update(entry: &mut Value, hook: &Value, id: HarnessId, program: &Program) -> bool {
+fn update(entry: &mut Value, hook: &Value, id: HarnessId, spec: &Hook, program: &Program) -> bool {
     if update_command(entry, hook, id, program) {
+        if id == HarnessId::Cursor && !spec.matcher.is_empty() {
+            entry["matcher"] = json!(spec.matcher);
+        }
         return true;
     }
-    id != HarnessId::Cursor
-        && entry
-            .get_mut("hooks")
-            .and_then(Value::as_array_mut)
-            .is_some_and(|commands| {
-                let mut changed = false;
-                for command in commands {
-                    changed |= update_command(command, hook, id, program);
-                }
-                changed
-            })
+    update_group_hooks(entry, hook, id, spec, program)
+}
+
+fn update_group_hooks(
+    entry: &mut Value,
+    hook: &Value,
+    id: HarnessId,
+    spec: &Hook,
+    program: &Program,
+) -> bool {
+    let Some(commands) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if !spec.matcher.is_empty() && commands.iter().any(|cmd| !owned(cmd, id)) {
+        // Leave foreign hooks and the enclosing matcher intact. add_hooks installs
+        // the owned command in a dedicated group unless one already exists.
+        commands.retain(|cmd| !owned(cmd, id));
+        return false;
+    }
+    let mut matched = false;
+    for command in commands.iter_mut() {
+        matched |= update_command(command, hook, id, program);
+    }
+    let exclusively_owned = !commands.is_empty() && commands.iter().all(|cmd| owned(cmd, id));
+    if matched && exclusively_owned && !spec.matcher.is_empty() {
+        entry["matcher"] = json!(spec.matcher);
+    }
+    matched
 }
 
 fn update_command(entry: &mut Value, hook: &Value, id: HarnessId, program: &Program) -> bool {
@@ -104,9 +124,6 @@ fn retain(entry: &mut Value, id: HarnessId, removed: &mut bool) -> bool {
     if owned(entry, id) {
         *removed = true;
         return false;
-    }
-    if id == HarnessId::Cursor {
-        return true;
     }
     let Some(inner) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
         return true;

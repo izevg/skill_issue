@@ -103,8 +103,8 @@ def invalidateBindingForGen (gen : Nat) (b : BindingState) : BindingState :=
   { discoveredBinding b.key b.fp gen with
       state := if b.state = .discovered then .discovered else .stale }
 
-def invalidateSession (s : SessionState) : SessionState :=
-  { initSession s.identity s.role with
+def invalidateSession (s : SessionState) (stamp : Int) : SessionState :=
+  { initSession s.identity s.role (max s.loadFloorMs stamp) with
       gen := s.gen + 1
       controls := s.controls
       watermarkMs := s.watermarkMs
@@ -207,12 +207,10 @@ def stageLoad (r : Registry) (w : SessionWrite) (pending : PendingLoad) : Regist
     match s.bindings t.scopedKey with
     | none => (r, .noOp)
     | some b =>
-        if !loadRequestOk r s b pending w.nowMs then (r, .noOp)
+        if !loadRequestOk r s b pending w.stampMs w.nowMs then (r, .noOp)
         else
           let s' := setBinding s t.scopedKey { b with state := .loadRequested, pending := some pending }
-          (storeSession (setPendingNativeOrigin r t none) w
-            { s' with seenInvocations := t.invocation :: s.seenInvocations },
-            .noOp)
+          (storeSession (setPendingNativeOrigin r t none) w s', .noOp)
 
 def finishLoad (r : Registry) (w : SessionWrite) (rep : TerminalReport) : Registry × Effect :=
   let t := rep.tuple
@@ -249,7 +247,7 @@ def step (trusted : TrustedInputs) (r : Registry) (ev : SourceEnvelope) : Regist
         let id := EventId.initialStart ev.identity
         if r.retired target.key || (r.sessions target.key).isSome || !unseen r target.key id then
           (r, .noOp)
-        else (storeSession r (write target id) (initSession target .root), .noOp)
+        else (storeSession r (write target id) (initSession target .root stamp), .noOp)
     | .fork parent gen child =>
         let id := EventId.forkOp gen child.identity.key
         withAdmittedSession r (write parent id) parent gen fun _ =>
@@ -258,7 +256,7 @@ def step (trusted : TrustedInputs) (r : Registry) (ev : SourceEnvelope) : Regist
           else
             let r' := record r parent.key id stamp now
             ({ r' with
-                sessions := updateFn r.sessions key (some (initSession child.identity (.child parent.key)))
+                sessions := updateFn r.sessions key (some (initSession child.identity (.child parent.key) stamp))
                 activity := touch r' key now }, .noOp)
     | .trackWinner target gen key =>
         let id := EventId.trackWinner gen ev.identity
@@ -270,7 +268,7 @@ def step (trusted : TrustedInputs) (r : Registry) (ev : SourceEnvelope) : Regist
     | .contextInvalidated target gen =>
         let id := EventId.contextInvalidated gen ev.identity
         withAdmittedSession r (write target id) target gen fun s =>
-          (storeSession r (write target id) (invalidateSession s), .notifyUi target.key)
+          (storeSession r (write target id) (invalidateSession s stamp), .notifyUi target.key)
     | .catalogChanged batch =>
         if !allowedCatalogChange r batch then (r, .noOp)
         else
@@ -285,7 +283,7 @@ def step (trusted : TrustedInputs) (r : Registry) (ev : SourceEnvelope) : Regist
         completeTurn r (write target (.turnScored gen completion.seq)) target gen completion trusted.policy
     | .requestLoad pending =>
         let t := pending.tuple
-        stageLoad r (write t.target (.requestLoad t.gen t.invocation)) pending
+        stageLoad r (write t.target (.requestLoad t.invocation)) pending
     | .loadTerminal rep =>
         let t := rep.tuple
         finishLoad r (write t.target (.loadTerminal t.gen t.invocation rep.outcome.kind)) rep

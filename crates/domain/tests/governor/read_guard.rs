@@ -179,3 +179,323 @@ fn goal_change_discards_prior_task_snapshot_and_preserves_concurrent_or_replaced
     assert_eq!(discarded_replaced.covered, 0);
     assert_eq!(discarded_replaced.revision, 1);
 }
+
+fn mcp_session(generation: u64) -> skill_issue_domain::session::SessionRef {
+    use skill_issue_domain::session::{
+        HarnessNamespace, HostIdentity, ScopeKey, SessionKey, SessionRef,
+    };
+    SessionRef {
+        key: SessionKey {
+            harness: HarnessNamespace::Codex,
+            host: HostIdentity::Root("sess-1".into()),
+        },
+        scope: ScopeKey::new("/repo", "/repo"),
+        generation,
+    }
+}
+
+fn valid_mcp_facts<'a>(
+    session: &'a skill_issue_domain::session::SessionRef,
+    key: &'a skill_issue_domain::session::SkillKey,
+) -> skill_issue_domain::governor::McpLoadFacts<'a> {
+    skill_issue_domain::governor::McpLoadFacts {
+        success: Some(true),
+        input_conflict: false,
+        has_range: false,
+        truncated: false,
+        ranged_or_partial: false,
+        expected_fingerprint: Some("sha256:fp1"),
+        offset_bytes: 0,
+        next_offset: None,
+        returned_bytes: 128,
+        total_bytes: 128,
+        content_bytes: 128,
+        computed_digest: "sha256:file1",
+        reported_digest: "sha256:file1",
+        reported_fingerprint: "sha256:fp1",
+        reported_root_id: "global",
+        reported_skill_id: "pdf-extract",
+        schema_version: "1",
+        expected_key: key,
+        expected_digest: "sha256:file1",
+        expected_bytes: 128,
+        session,
+        tool_id: "call-1",
+    }
+}
+
+#[test]
+fn mcp_load_guard_mints_witness_for_exact_full_content_match() {
+    use skill_issue_domain::governor::verify_mcp_load_promotion;
+    use skill_issue_domain::session::SkillKey;
+
+    // Arrange
+    let session = mcp_session(1);
+    let key = SkillKey::new("global", "pdf-extract", "sha256:fp1");
+    let facts = valid_mcp_facts(&session, &key);
+
+    // Act
+    let witness = verify_mcp_load_promotion(&facts);
+
+    // Assert
+    assert!(witness.is_some());
+}
+
+#[test]
+fn mcp_load_guard_rejects_mismatched_scope_root_id() {
+    use skill_issue_domain::governor::verify_mcp_load_promotion;
+    use skill_issue_domain::session::SkillKey;
+
+    // Arrange
+    let session = mcp_session(1);
+    let key = SkillKey::new("global", "pdf-extract", "sha256:fp1");
+    let mut facts = valid_mcp_facts(&session, &key);
+    facts.reported_root_id = "project:other";
+
+    // Act
+    let witness = verify_mcp_load_promotion(&facts);
+
+    // Assert
+    assert_eq!(witness, None);
+}
+
+#[test]
+fn mcp_load_guard_rejects_mismatched_content_fingerprint() {
+    use skill_issue_domain::governor::verify_mcp_load_promotion;
+    use skill_issue_domain::session::SkillKey;
+
+    // Arrange
+    let session = mcp_session(1);
+    let key = SkillKey::new("global", "pdf-extract", "sha256:fp1");
+    let mut facts = valid_mcp_facts(&session, &key);
+    facts.reported_fingerprint = "sha256:stale-fp";
+
+    // Act
+    let witness = verify_mcp_load_promotion(&facts);
+
+    // Assert
+    assert_eq!(witness, None);
+}
+
+#[test]
+fn mcp_load_guard_rejects_mismatched_expected_fingerprint_selector() {
+    use skill_issue_domain::governor::verify_mcp_load_promotion;
+    use skill_issue_domain::session::SkillKey;
+
+    // Arrange
+    let session = mcp_session(1);
+    let key = SkillKey::new("global", "pdf-extract", "sha256:fp1");
+    let mut facts = valid_mcp_facts(&session, &key);
+    facts.expected_fingerprint = Some("sha256:other-pin");
+
+    // Act
+    let witness = verify_mcp_load_promotion(&facts);
+
+    // Assert
+    assert_eq!(witness, None);
+}
+
+#[test]
+fn mcp_load_guard_rejects_mismatched_reported_digest() {
+    use skill_issue_domain::governor::verify_mcp_load_promotion;
+    use skill_issue_domain::session::SkillKey;
+
+    // Arrange
+    let session = mcp_session(1);
+    let key = SkillKey::new("global", "pdf-extract", "sha256:fp1");
+    let mut facts = valid_mcp_facts(&session, &key);
+    facts.reported_digest = "sha256:wrong-reported";
+
+    // Act
+    let witness = verify_mcp_load_promotion(&facts);
+
+    // Assert
+    assert_eq!(witness, None);
+}
+
+#[test]
+fn mcp_load_guard_rejects_mismatched_computed_digest() {
+    use skill_issue_domain::governor::verify_mcp_load_promotion;
+    use skill_issue_domain::session::SkillKey;
+
+    // Arrange
+    let session = mcp_session(1);
+    let key = SkillKey::new("global", "pdf-extract", "sha256:fp1");
+    let mut facts = valid_mcp_facts(&session, &key);
+    facts.computed_digest = "sha256:forged";
+
+    // Act
+    let witness = verify_mcp_load_promotion(&facts);
+
+    // Assert
+    assert_eq!(witness, None);
+}
+
+#[test]
+fn mcp_load_guard_rejects_mismatched_total_bytes() {
+    use skill_issue_domain::governor::verify_mcp_load_promotion;
+    use skill_issue_domain::session::SkillKey;
+
+    // Arrange
+    let session = mcp_session(1);
+    let key = SkillKey::new("global", "pdf-extract", "sha256:fp1");
+    let mut facts = valid_mcp_facts(&session, &key);
+    facts.total_bytes = 256;
+
+    // Act
+    let witness = verify_mcp_load_promotion(&facts);
+
+    // Assert
+    assert_eq!(witness, None);
+}
+
+#[test]
+fn mcp_load_guard_classifies_non_null_next_offset_as_partial() {
+    use skill_issue_domain::governor::classify_mcp_load;
+    use skill_issue_domain::session::SkillKey;
+
+    // Arrange
+    let session = mcp_session(1);
+    let key = SkillKey::new("global", "pdf-extract", "sha256:fp1");
+    let mut facts = valid_mcp_facts(&session, &key);
+    facts.next_offset = Some(128);
+
+    // Act
+    let class = classify_mcp_load(&facts);
+
+    // Assert
+    assert_eq!(class, ReadClass::PartialOrFilteredRead("pdf-extract"));
+}
+
+#[test]
+fn mcp_load_guard_classifies_truncated_payload_as_partial() {
+    use skill_issue_domain::governor::classify_mcp_load;
+    use skill_issue_domain::session::SkillKey;
+
+    // Arrange
+    let session = mcp_session(1);
+    let key = SkillKey::new("global", "pdf-extract", "sha256:fp1");
+    let mut facts = valid_mcp_facts(&session, &key);
+    facts.truncated = true;
+
+    // Act
+    let class = classify_mcp_load(&facts);
+
+    // Assert
+    assert_eq!(class, ReadClass::PartialOrFilteredRead("pdf-extract"));
+}
+
+#[test]
+fn mcp_invocation_id_is_generation_independent_and_tool_specific() {
+    use skill_issue_domain::governor::derive_mcp_invocation_id;
+
+    // Arrange
+    let gen_one = mcp_session(1);
+    let gen_two = mcp_session(2);
+
+    // Act
+    let id_gen_one = derive_mcp_invocation_id(&gen_one, "call-1");
+    let id_gen_two = derive_mcp_invocation_id(&gen_two, "call-1");
+    let id_other = derive_mcp_invocation_id(&gen_one, "call-2");
+
+    // Assert
+    assert_ne!(id_gen_one, 0);
+    assert_eq!(id_gen_one, id_gen_two);
+    assert_ne!(id_gen_one, id_other);
+}
+
+#[test]
+fn mcp_degraded_absent_response_classifies_as_pending() {
+    use skill_issue_domain::governor::{
+        McpDegradedDisposition, McpDegradedFacts, classify_mcp_degraded,
+    };
+
+    // Arrange
+    let facts = McpDegradedFacts {
+        input_conflict: false,
+        is_error: false,
+        has_range: false,
+        truncated: false,
+        ranged_or_partial: false,
+        has_raw_response: false,
+        tool_id: "call-1",
+    };
+
+    // Act
+    let disposition = classify_mcp_degraded(facts);
+
+    // Assert
+    assert_eq!(disposition, McpDegradedDisposition::Pending);
+}
+
+#[test]
+fn mcp_degraded_error_flag_classifies_as_failed() {
+    use skill_issue_domain::governor::{
+        McpDegradedDisposition, McpDegradedFacts, classify_mcp_degraded,
+    };
+
+    // Arrange
+    let facts = McpDegradedFacts {
+        input_conflict: false,
+        is_error: true,
+        has_range: false,
+        truncated: false,
+        ranged_or_partial: false,
+        has_raw_response: true,
+        tool_id: "call-1",
+    };
+
+    // Act
+    let disposition = classify_mcp_degraded(facts);
+
+    // Assert
+    assert_eq!(disposition, McpDegradedDisposition::Failed);
+}
+
+#[test]
+fn mcp_degraded_unverified_raw_response_classifies_as_partial() {
+    use skill_issue_domain::governor::{
+        McpDegradedDisposition, McpDegradedFacts, classify_mcp_degraded,
+    };
+
+    // Arrange
+    let facts = McpDegradedFacts {
+        input_conflict: false,
+        is_error: false,
+        has_range: false,
+        truncated: false,
+        ranged_or_partial: false,
+        has_raw_response: true,
+        tool_id: "call-1",
+    };
+
+    // Act
+    let disposition = classify_mcp_degraded(facts);
+
+    // Assert
+    assert_eq!(disposition, McpDegradedDisposition::Partial);
+}
+
+#[test]
+fn mcp_degraded_blank_tool_id_is_ignored() {
+    use skill_issue_domain::governor::{
+        McpDegradedDisposition, McpDegradedFacts, classify_mcp_degraded,
+    };
+
+    // Arrange
+    let facts = McpDegradedFacts {
+        input_conflict: false,
+        is_error: false,
+        has_range: false,
+        truncated: false,
+        ranged_or_partial: false,
+        has_raw_response: false,
+        tool_id: "   ",
+    };
+
+    // Act
+    let disposition = classify_mcp_degraded(facts);
+
+    // Assert
+    assert_eq!(disposition, McpDegradedDisposition::Ignore);
+}

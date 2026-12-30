@@ -1,5 +1,6 @@
 mod catalog;
 mod load;
+pub(crate) use load::observed_selector;
 mod schema;
 
 use serde::{Deserialize, de::DeserializeOwned};
@@ -81,7 +82,8 @@ impl Scope<'_> {
     }
 
     fn project(&self) -> &str {
-        self.server.context.project_root
+        // The launch project validates initialize claims only. Unbound lookups see global roots.
+        self.session.map_or("", |s| s.scope.project_root.as_str())
     }
 }
 

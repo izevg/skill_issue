@@ -4,5 +4,5 @@ pub mod delivery;
 pub mod registry;
 pub mod scoring;
 
-pub use delivery::{NativeReadReport, TerminalReport};
+pub use delivery::{LoadStageOutcome, NativeReadReport, TerminalReport};
 pub use registry::SessionRegistry;

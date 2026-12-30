@@ -45,13 +45,7 @@ fn install_codex(table: &mut Table, command: &str) -> Result<bool, String> {
         let groups = array(table, spec.event)?;
         let updated = groups
             .iter_mut()
-            .filter_map(|group| {
-                group
-                    .get_mut("hooks")
-                    .and_then(Item::as_array_of_tables_mut)
-            })
-            .flat_map(ArrayOfTables::iter_mut)
-            .map(|hook| update(hook, HarnessId::Codex, command))
+            .map(|group| update_codex_group(group, spec, command))
             .fold((false, false), combine);
         if !updated.0 {
             let mut group = Table::new();
@@ -68,6 +62,27 @@ fn install_codex(table: &mut Table, command: &str) -> Result<bool, String> {
         changed |= !updated.0 || updated.1;
     }
     Ok(changed)
+}
+
+fn update_codex_group(group: &mut Table, spec: &Hook, command: &str) -> (bool, bool) {
+    let Some(inner) = group
+        .get_mut("hooks")
+        .and_then(Item::as_array_of_tables_mut)
+    else {
+        return (false, false);
+    };
+    if !spec.matcher.is_empty() && inner.iter().any(|h| !owned(h, HarnessId::Codex)) {
+        return (false, strip(inner, HarnessId::Codex));
+    }
+    let (matched, mut changed) = inner
+        .iter_mut()
+        .map(|hook| update(hook, HarnessId::Codex, command))
+        .fold((false, false), combine);
+    let exclusively_owned = !inner.is_empty() && inner.iter().all(|h| owned(h, HarnessId::Codex));
+    if matched && exclusively_owned {
+        changed |= sync_matcher(group, spec.matcher);
+    }
+    (matched, changed)
 }
 
 fn remove_codex(
@@ -139,7 +154,11 @@ fn install_kimi(entries: &mut ArrayOfTables, command: &str) -> bool {
         let updated = entries
             .iter_mut()
             .filter(|hook| hook.get("event").and_then(Item::as_str) == Some(spec.event))
-            .map(|hook| update(hook, HarnessId::Kimi, command))
+            .map(|hook| {
+                let (matched, cmd_changed) = update(hook, HarnessId::Kimi, command);
+                let matcher_changed = matched && sync_matcher(hook, spec.matcher);
+                (matched, cmd_changed || matcher_changed)
+            })
             .fold((false, false), combine);
         if !updated.0 {
             let mut hook = command_table(spec, command);
@@ -217,9 +236,21 @@ fn update(table: &mut Table, id: HarnessId, command: &str) -> (bool, bool) {
 }
 
 fn set_command(table: &mut Table, command: &str) {
-    let mut replacement = toml_edit::Value::from(command);
-    if let Some(old) = table.get("command").and_then(Item::as_value) {
+    set_string_field(table, "command", command);
+}
+
+fn sync_matcher(table: &mut Table, matcher: &str) -> bool {
+    if matcher.is_empty() || table.get("matcher").and_then(Item::as_str) == Some(matcher) {
+        return false;
+    }
+    set_string_field(table, "matcher", matcher);
+    true
+}
+
+fn set_string_field(table: &mut Table, key: &str, text: &str) {
+    let mut replacement = toml_edit::Value::from(text);
+    if let Some(old) = table.get(key).and_then(Item::as_value) {
         *replacement.decor_mut() = old.decor().clone();
     }
-    table.insert("command", Item::Value(replacement));
+    table.insert(key, Item::Value(replacement));
 }

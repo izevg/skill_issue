@@ -8,7 +8,7 @@ use skill_issue_domain::session::HarnessNamespace;
 
 pub use crate::adapter_for;
 pub use paths::{canonical_dir, canonical_file};
-pub use runner::{HookBinding, HookDeps, HookEventEvidence, run_hook};
+pub use runner::{HookBinding, HookDeps, HookEventEvidence, McpInsertion, run_hook};
 
 macro_rules! harnesses {
     ($($variant:ident => $slug:literal),+ $(,)?) => {
@@ -91,6 +91,7 @@ pub enum SkillEvent {
         is_error: bool,
         truncated: Option<bool>,
         ranged_or_partial: Option<bool>,
+        mcp_load: Option<Box<skill_issue_application::push::McpLoadSkillObservation>>,
     },
     Compact {
         hint: SessionHint,

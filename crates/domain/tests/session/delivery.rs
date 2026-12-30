@@ -94,6 +94,7 @@ fn full_report<'a>(
             receipt_ts_ms,
             whole_untransformed: true,
         },
+        mcp_tool_id: None,
         native_witness: witness,
     }
 }
@@ -109,6 +110,7 @@ fn timed_out_registry() -> Result<(SessionRegistry, SessionRef, SkillKey), Domai
             invocation_id: 7,
             channel: DeliveryChannel::Native,
             payload: TerminalPayload::TimedOut { sampled_ms: 2_001 },
+            mcp_tool_id: None,
             native_witness: None,
         },
         2_001,

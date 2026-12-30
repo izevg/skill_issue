@@ -81,6 +81,7 @@ fn ensure_root(
             event_id: format!("seed-start-{host}-{now}"),
             host_turn_id: None,
             event_ts_ms: now,
+            mcp_insertion: None,
         },
     )
 }
@@ -125,6 +126,7 @@ fn start_target(
             event_id: format!("seed-fork-{}-{child_id}-{now}", args.host),
             host_turn_id: None,
             event_ts_ms: now,
+            mcp_insertion: None,
         },
     )?;
     Ok((child, binding))
@@ -202,6 +204,7 @@ fn main() -> Result<()> {
             event_id: prompt_id,
             host_turn_id: Some(format!("turn-{now}")),
             event_ts_ms: now + 1,
+            mcp_insertion: None,
         },
     )?;
     println!("{}", session_primary_key(&target.key));

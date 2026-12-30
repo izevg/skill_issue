@@ -152,6 +152,7 @@ pub fn full_terminal(
             receipt_ts_ms,
             whole_untransformed: true,
         },
+        mcp_tool_id: None,
         native_witness: None,
         event_ts_ms,
     }
@@ -169,6 +170,7 @@ pub fn timeout_terminal(
         invocation_id: inv,
         channel: DeliveryChannel::Mcp,
         payload: TerminalPayload::TimedOut { sampled_ms },
+        mcp_tool_id: None,
         native_witness: None,
         event_ts_ms: sampled_ms,
     }
@@ -313,6 +315,7 @@ impl CompositionEnv {
                     event_id: event_id.into(),
                     host_turn_id: host_turn_id.map(str::to_owned),
                     event_ts_ms: ts,
+                    mcp_insertion: None,
                 })
             },
         ))

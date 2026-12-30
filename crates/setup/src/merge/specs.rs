@@ -22,7 +22,11 @@ pub(super) fn hooks(harness: HarnessId) -> &'static [Hook] {
     const CODEX: &[Hook] = &[
         hook("SessionStart", "startup|resume|clear|compact|fork", 30),
         hook("UserPromptSubmit", "", 10),
-        hook("PostToolUse", "^(apply_patch|Bash|shell|exec_command)$", 30),
+        hook(
+            "PostToolUse",
+            "^(apply_patch|Bash|shell|exec_command|load_skill|mcp_skill[_-]issue_load_skill|.+(__|[.:/])load_skill)$",
+            30,
+        ),
         STOP,
     ];
     const QODER_ZCODE: &[Hook] = &[START, hook("PostToolUse", "", 30), STOP];
@@ -54,7 +58,11 @@ pub(super) fn hooks(harness: HarnessId) -> &'static [Hook] {
             const {
                 &[
                     hook("sessionStart", "", 30),
-                    hook("postToolUse", "^Shell$", 30),
+                    hook(
+                        "postToolUse",
+                        "^(Shell|load_skill|mcp_skill[_-]issue_load_skill|.+(__|[.:/])load_skill)$",
+                        30,
+                    ),
                     hook("afterShellExecution", "", 30),
                     hook("stop", "", 120),
                 ]
@@ -65,7 +73,11 @@ pub(super) fn hooks(harness: HarnessId) -> &'static [Hook] {
             const {
                 &[
                     hook("SessionStart", "startup|resume", 30),
-                    hook("PostToolUse", "Write|Edit|Shell", 30),
+                    hook(
+                        "PostToolUse",
+                        "Write|Edit|Shell|load_skill|mcp_skill[_-]issue_load_skill|.+(__|[.:/])load_skill",
+                        30,
+                    ),
                 ]
             }
         }

@@ -62,4 +62,5 @@ elab "#audit" decl:ident : command => do
 #audit SkillIssueFormal.Session.THM_SM_10
 #audit SkillIssueFormal.Session.THM_SM_11
 #audit SkillIssueFormal.Session.THM_SM_12
+#audit SkillIssueFormal.Session.gateway_request_replay
 #audit SkillIssueFormal.Session.session_reachability_fresh_to_delivered

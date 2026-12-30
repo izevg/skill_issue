@@ -164,6 +164,7 @@ fn writer(engine: &mut Engine<'_>, event: &Value) -> Result<ReplayLoadWriter, Fa
             receipt_ts_ms: time,
             whole_untransformed: true,
         },
+        mcp_tool_id: None,
         native_witness: None,
         event_ts_ms: time,
     };
