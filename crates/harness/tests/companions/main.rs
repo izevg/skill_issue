@@ -42,12 +42,17 @@ fn orca_bundle_contains_the_declared_worker_and_panel() -> Result<(), Error> {
             "src/metrics/ring.tsx",
             "src/panel.tsx",
             "src/protocol.ts",
+            "src/remote/cache.ts",
+            "src/remote/cli.ts",
+            "src/remote/router.ts",
+            "src/remote/ssh.ts",
             "src/tabs/health.tsx",
             "src/tabs/sessions.tsx",
             "src/tabs/workspace.tsx",
             "src/views.tsx",
             "src/wire/fields.ts",
             "src/worker.ts",
+            "src/wsl/bridge.ts",
             "tsconfig.json"
         ]
     );

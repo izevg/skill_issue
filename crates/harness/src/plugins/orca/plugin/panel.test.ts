@@ -268,3 +268,73 @@ test('The connected panel renders every native tab and opens read-only actions',
   assert.deepEqual(rendered.warnings, [])
   assert.deepEqual(rendered.refusals, [])
 })
+
+test('Remote worktree renders host badge, disables local Web UI, and surfaces unmapped settings guidance', async () => {
+  const rendered = await mount(panel, { host: mockHost({
+    requests: {
+      'skill-issue.dashboard': {
+        ...dashboard, uiUrl: '', hostLabel: 'SSH: dev@mybox', remote: true,
+        remoteNotice: 'Remote host ssh:mybox is disconnected.'
+      },
+      'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest', wslDistro: '', remoteHosts: '' },
+      'skill-issue.session': [skill]
+    }
+  }) })
+
+  const hostBadge = rendered.find({ type: 'Badge', text: 'SSH: dev@mybox' })
+  const webUi = rendered.find({ type: 'Button', text: 'Web UI' })
+  const notice = rendered.find({ type: 'Callout', label: 'Remote worktree unavailable' })
+  await rendered.press({ type: 'Button', text: 'Open Settings' })
+  const wslInput = rendered.find({ type: 'Input', label: 'WSL distribution (paired server)' })
+  await rendered.unmount()
+
+  assert.ok(hostBadge)
+  assert.equal(webUi?.props.disabled, true)
+  assert.ok(notice)
+  assert.ok(wslInput)
+  assert.deepEqual(rendered.errors, [])
+  assert.deepEqual(rendered.warnings, [])
+})
+
+async function submitSettings(wsl: string, remote: string) {
+  const savedPayloads: unknown[] = []
+  const rendered = await mount(panel, { host: mockHost({
+    requests: {
+      'skill-issue.dashboard': dashboard,
+      'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest', wslDistro: '', remoteHosts: '' },
+      'skill-issue.session': [skill],
+      'skill-issue.configure': input => { savedPayloads.push(input); return input }
+    }
+  }) })
+  await rendered.select({ type: 'Tabs', label: 'Dashboard views' }, 'settings')
+  await rendered.type({ type: 'Input', label: 'WSL distribution (paired server)' }, wsl)
+  await rendered.type({ type: 'Input', label: 'Remote hosts (SSH mapping)' }, remote)
+  await rendered.press({ type: 'Button', text: 'Save settings' })
+  return { rendered, savedPayloads }
+}
+
+test('Settings rejects invalid WSL and remote host mappings inline without saving', async () => {
+  const { rendered, savedPayloads } = await submitSettings('local=Ubuntu', 'ssh:box=-oProxyCommand=evil')
+  const wslAlert = rendered.find({ type: 'Callout', label: 'Invalid WSL distribution' })
+  const sshAlert = rendered.find({ type: 'Callout', label: 'Invalid remote hosts' })
+  await rendered.unmount()
+
+  assert.ok(wslAlert)
+  assert.ok(sshAlert)
+  assert.deepEqual(savedPayloads, [])
+  assert.deepEqual(rendered.errors, [])
+  assert.deepEqual(rendered.warnings, [])
+})
+
+test('Settings saves valid WSL and remote host mappings', async () => {
+  const { rendered, savedPayloads } = await submitSettings('Ubuntu', 'ssh:box=dev@box.internal')
+  const saved = rendered.find({ type: 'Callout', label: 'Settings saved.' })
+  await rendered.unmount()
+
+  assert.ok(saved)
+  assert.deepEqual(savedPayloads, [{
+    binary: 'skill-issue', setup: 'suggest', wslDistro: 'Ubuntu', remoteHosts: 'ssh:box=dev@box.internal'
+  }])
+  assert.deepEqual(rendered.errors, [])
+  assert.deepEqual(rendered.warnings, [])
+})

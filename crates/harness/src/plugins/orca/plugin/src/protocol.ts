@@ -88,6 +88,9 @@ export type Dashboard = {
   tokenStats: TokenStats
   governance?: Governance | null
   governanceError?: string | null
+  hostLabel?: string
+  remote?: boolean
+  remoteNotice?: string
 }
 
 type Selection = { workspaceId: string; key: string }
@@ -99,7 +102,12 @@ export type Control = Selection & {
   enabled: boolean
 }
 
-type Settings = { binary: string; setup: 'suggest' | 'off' }
+export type Settings = {
+  binary: string
+  setup: 'suggest' | 'off'
+  wslDistro: string
+  remoteHosts: string
+}
 
 export function envelope(value: unknown): Record<string, unknown> {
   const data = record(value)
@@ -110,7 +118,9 @@ export function envelope(value: unknown): Record<string, unknown> {
 export function settings(value: unknown): Settings {
   const data = record(value)
   const binary = nonempty(data.binary)?.trim() || 'skill-issue'
-  return { binary, setup: data.setup === 'off' ? 'off' : 'suggest' }
+  const wslDistro = typeof data.wslDistro === 'string' ? data.wslDistro.trim() : ''
+  const remoteHosts = typeof data.remoteHosts === 'string' ? data.remoteHosts.trim() : ''
+  return { binary, setup: data.setup === 'off' ? 'off' : 'suggest', wslDistro, remoteHosts }
 }
 
 export function segment(value: string): string {
@@ -365,6 +375,27 @@ export function tokenSummary(data: Record<string, unknown>): string {
   return `Estimated tokens: ${label(data.net_tokens_saved_est)} saved, ${label(data.static_baseline_est)} baseline, ` +
     `${label(data.runtime_recommendations_est)} recommendations, ${label(data.loaded_skills_est)} loads, ` +
     `${label(data.scorer_tokens_est)} scorer.`
+}
+
+const USER_ONLY_HARNESSES = new Set(['hermes', 'kimi', 'openclaw'])
+
+export function setupScopeFor(harness: string): 'user' | 'project' {
+  return USER_ONLY_HARNESSES.has(harness) ? 'user' : 'project'
+}
+
+export function setupGuidance(harness: string, scope: 'user' | 'project', location?: string): string {
+  if (scope === 'user') return `Review the user-scope plan with skill-issue setup ${harness} --scope user --plan.`
+  return `Review the plan in ${location ?? 'the worktree'} with skill-issue setup ${harness} --scope project --plan.`
+}
+
+export function statusBarPayload(data: Dashboard | null) {
+  const text = !data ? 'skill-issue' : data.remoteNotice ? 'skill-issue · remote' : `skill-issue · ${data.sessions.length} sessions`
+  const tooltip = !data
+    ? 'No local worktree focused.'
+    : data.remoteNotice
+      ? `${data.name}: ${data.remoteNotice}`.slice(0, 256)
+      : [...data.worktrees.slice(0, 12), data.health, data.metrics].join('\n').slice(0, 256)
+  return { id: 'status', text, tooltip }
 }
 
 export function errorMessage(error: unknown): string {

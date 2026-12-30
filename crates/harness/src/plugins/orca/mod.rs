@@ -40,6 +40,22 @@ pub const ORCA_PLUGIN_FILES: &[(&str, &[u8])] = &[
         include_bytes!("plugin/src/metrics/ring.tsx"),
     ),
     (
+        "src/remote/cache.ts",
+        include_bytes!("plugin/src/remote/cache.ts"),
+    ),
+    (
+        "src/remote/cli.ts",
+        include_bytes!("plugin/src/remote/cli.ts"),
+    ),
+    (
+        "src/remote/router.ts",
+        include_bytes!("plugin/src/remote/router.ts"),
+    ),
+    (
+        "src/remote/ssh.ts",
+        include_bytes!("plugin/src/remote/ssh.ts"),
+    ),
+    (
         "src/tabs/health.tsx",
         include_bytes!("plugin/src/tabs/health.tsx"),
     ),
@@ -50,5 +66,9 @@ pub const ORCA_PLUGIN_FILES: &[(&str, &[u8])] = &[
     (
         "src/tabs/workspace.tsx",
         include_bytes!("plugin/src/tabs/workspace.tsx"),
+    ),
+    (
+        "src/wsl/bridge.ts",
+        include_bytes!("plugin/src/wsl/bridge.ts"),
     ),
 ];

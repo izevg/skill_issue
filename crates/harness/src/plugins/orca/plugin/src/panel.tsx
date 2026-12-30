@@ -1,16 +1,17 @@
 import {
-  atom, Badge, Button, Callout, Heading, plugin, read, RelativeTime, Row, set, shell, Spinner, Stack,
-  Tab, Tabs, Text, Toolbar, type Atom, type PanelContext
+  atom, plugin, read, set, shell, Stack, Tab, Tabs, type Atom, type PanelContext
 } from 'orca'
 import { clampPastTimestamp } from './metrics/format'
 import {
   canonicalJson, controlTarget, dashboardFromWorker, errorMessage, preferredKey, selectedSession,
   type Control, type Dashboard, type LookupResult, type Skill
 } from './protocol'
+import { parseRemoteHostMapping } from './remote/ssh'
 import {
-  Diagnostics, HealthView, ScorerBadge, SessionsView, SettingsView, TestView, WorktreesView,
-  type Feedback, type Preview
+  Diagnostics, EmptyPanelBody, HealthView, LoadedPanelBody, PanelHeader, SessionsView, SettingsView,
+  TestView, WorktreesView, type Feedback, type Preview
 } from './views'
+import { parseWslMapping } from './wsl/bridge'
 
 const dashboard = atom<Dashboard | null>(null)
 const inspectedWorkspace = atom<string | null>(null)
@@ -35,6 +36,10 @@ const saving = atom(false)
 const settingsFeedback = atom<Feedback | null>(null)
 const binary = atom('skill-issue')
 const setupMode = atom<'suggest' | 'off'>('suggest')
+const wslDistro = atom('')
+const remoteHosts = atom('')
+const wslError = atom<string | null>(null)
+const remoteHostsError = atom<string | null>(null)
 const harness = atom('codex')
 const tab = atom('sessions')
 const webFailure = atom('')
@@ -54,10 +59,6 @@ function setIfChanged<T>(cell: Atom<T>, value: T): boolean {
 function clearSelection() {
   set(selection, '')
   setIfChanged(skills, [])
-  clearSkillFeedback()
-}
-
-function clearSkillFeedback() {
   set(preview, null)
   set(skillFeedback, null)
 }
@@ -104,7 +105,8 @@ async function requestDashboard(background: boolean) {
 function applyDashboard(data: Dashboard | null, next: string, detail: Awaited<ReturnType<typeof requestSession>> | null) {
   if (next !== read(selection) || data?.workspaceId !== read(dashboard)?.workspaceId) {
     set(selection, next)
-    clearSkillFeedback()
+    set(preview, null)
+    set(skillFeedback, null)
     if (!detail || 'error' in detail) setIfChanged(skills, [])
   }
   const dashboardChanged = setIfChanged(dashboard, data)
@@ -248,6 +250,8 @@ async function control(skill: Skill, operation: Control['action'], enabled: bool
 export function setup(ctx: PanelContext) {
   visibility = ctx.visible ?? defaultVisibility
   pendingSilentSync = false
+  set(wslError, null)
+  set(remoteHostsError, null)
   ctx.subscriptions.push(plugin.on('skill-issue.changed', ({ focusChanged }) => {
     pendingSilentSync = !focusChanged
     return focusChanged ? refresh(true) : silentRefresh()
@@ -256,6 +260,8 @@ export function setup(ctx: PanelContext) {
   plugin.request('skill-issue.settings').then(config => {
     set(binary, config.binary)
     set(setupMode, config.setup)
+    set(wslDistro, config.wslDistro ?? '')
+    set(remoteHosts, config.remoteHosts ?? '')
   }).catch(error => set(settingsFeedback, { text: errorMessage(error), error: true }))
   return () => {
     visibility = defaultVisibility
@@ -277,11 +283,28 @@ function planSetup() {
     () => focus === focusRevision)
 }
 
+function validateRemoteSettings(): boolean {
+  const wslParsed = parseWslMapping(read(wslDistro))
+  const remoteParsed = parseRemoteHostMapping(read(remoteHosts))
+  set(wslError, wslParsed.error)
+  set(remoteHostsError, remoteParsed.error)
+  return wslParsed.error === null && remoteParsed.error === null
+}
+
 function saveSettings() {
+  if (!validateRemoteSettings()) {
+    set(settingsFeedback, null)
+    return Promise.resolve()
+  }
   return runFeedback(saving, settingsFeedback, async () => {
-    const saved = await plugin.request('skill-issue.configure', { binary: read(binary), setup: read(setupMode) })
+    const saved = await plugin.request('skill-issue.configure', {
+      binary: read(binary), setup: read(setupMode),
+      wslDistro: read(wslDistro).trim(), remoteHosts: read(remoteHosts).trim()
+    })
     set(binary, saved.binary)
     set(setupMode, saved.setup)
+    set(wslDistro, saved.wslDistro ?? '')
+    set(remoteHosts, saved.remoteHosts ?? '')
     return 'Settings saved.'
   })
 }
@@ -333,102 +356,69 @@ async function openWebUi(fallbackUrl: string) {
   }
 }
 
-function HeaderActions({ url, sibling }: { url: string | undefined; sibling: boolean }) {
-  const tip = url ? 'Open the auto-authenticated Web UI in your browser' : 'Connect the dashboard to open the Web UI'
-  return <Toolbar label="Panel actions" gap="xs">
-    <Button icon="refresh" size="sm" variant="outline" disabled={read(refreshing)} tooltip={read(failure) || undefined}
-      onPress={() => refresh(false)}>Refresh</Button>
-    <Button icon="activity" size="sm" variant="outline" disabled={read(doctorBusy)} onPress={runDoctor}>Run doctor</Button>
-    <Button icon="open-external" size="sm" variant="outline" disabled={!url} tooltip={tip}
-      onPress={url ? () => openWebUi(url) : undefined}>Web UI</Button>
-    {sibling && <Button icon="branch" size="sm" variant="outline" disabled={read(refreshing)}
-      onPress={backToFocused}>Back to focused</Button>}
-  </Toolbar>
-}
-
-function Header({ data }: { data: Dashboard | null }) {
-  const webError = read(webFailure)
-  const sibling = Boolean(data?.focusedWorkspaceId && data.workspaceId !== data.focusedWorkspaceId)
-  return <Stack gap="sm">
-    <Row justify="between" align="center" gap="xs" wrap>
-      <Row align="center" gap="xs" wrap>
-        <Heading level={2}>{data?.name ?? 'skill-issue'}</Heading>
-        {sibling && <Badge tone="accent">Sibling</Badge>}
-      </Row>
-      {data && <ScorerBadge circuit={data.healthInfo.circuitBreaker} />}
-    </Row>
-    <HeaderActions url={data?.uiUrl} sibling={sibling} />
-    <RefreshStatus at={read(refreshedAt)} />
-    {webError ? <Callout title="Web UI could not open" tone="warning"><Text>{webError}</Text></Callout> : null}
-  </Stack>
-}
-
-function RefreshStatus({ at }: { at: number | null }) {
-  if (read(refreshing)) return <Spinner label="Refreshing status…" />
-  if (at !== null) return <Text size="sm" muted>Updated <RelativeTime at={clampPastTimestamp(at)} format="short" muted /></Text>
-  return null
-}
-
 function DashboardTabs({ data }: { data: Dashboard }) {
   const probe = {
     query: read(probeQuery), busy: read(probeBusy), error: read(probeError), result: read(probeResult),
     onQuery: (value: string) => set(probeQuery, value), onRun: runProbe
   }
-  return <Tabs label="Dashboard views" value={read(tab)} onChange={value => set(tab, value)}>
-    <Tab value="sessions" label="Sessions" icon="layers">
-      <Stack gap="md">
-        <SessionsView view={{
-          data, selected: selectedSession(data.sessions, read(selection)), skills: read(skills), loading: read(sessionLoading),
-          refreshing: read(refreshing), busy: read(skillBusy), preview: read(preview), feedback: read(skillFeedback),
-          onPick: pick, onAction: control, onClose: () => set(preview, null)
-        }} />
-        <TestView probe={probe} />
-      </Stack>
-    </Tab>
-    <Tab value="worktrees" label="Worktrees" icon="branch">
-      <WorktreesView data={data} onSelect={inspectWorktree} />
-    </Tab>
-    <Tab value="health" label="Health" icon="gauge">
-      <HealthView data={data} diagnostics={<DoctorDiagnostics />}
-        onOpenWebUi={data.uiUrl ? () => openWebUi(data.uiUrl) : undefined} />
-    </Tab>
-    <Tab value="settings" label="Settings" icon="settings"><PluginSettings /></Tab>
-  </Tabs>
+  return (
+    <Tabs label="Dashboard views" value={read(tab)} onChange={value => set(tab, value)}>
+      <Tab value="sessions" label="Sessions" icon="layers">
+        <Stack gap="md">
+          <SessionsView view={{
+            data, selected: selectedSession(data.sessions, read(selection)), skills: read(skills), loading: read(sessionLoading),
+            refreshing: read(refreshing), busy: read(skillBusy), preview: read(preview), feedback: read(skillFeedback),
+            onPick: pick, onAction: control, onClose: () => set(preview, null)
+          }} />
+          <TestView probe={probe} />
+        </Stack>
+      </Tab>
+      <Tab value="worktrees" label="Worktrees" icon="branch">
+        <WorktreesView data={data} onSelect={inspectWorktree} />
+      </Tab>
+      <Tab value="health" label="Health" icon="gauge">
+        <HealthView data={data} diagnostics={<Diagnostics busy={read(doctorBusy)} report={read(doctorReport)} />}
+          onOpenWebUi={!data.remote && data.uiUrl ? () => openWebUi(data.uiUrl) : undefined} />
+      </Tab>
+      <Tab value="settings" label="Settings" icon="settings"><PluginSettings /></Tab>
+    </Tabs>
+  )
 }
 
 function PluginSettings() {
-  return <SettingsView form={{
-    harness: read(harness), binary: read(binary), setup: read(setupMode),
-    planning: read(planBusy), saving: read(saving), plan: read(planReport), saved: read(settingsFeedback),
-    onHarness: value => { set(harness, value); set(planReport, null) },
-    onBinary: value => { set(binary, value); set(settingsFeedback, null) },
-    onSetup: value => { set(setupMode, value === 'off' ? 'off' : 'suggest'); set(settingsFeedback, null) },
-    onPlan: planSetup, onSave: saveSettings
-  }} />
-}
-
-function DoctorDiagnostics() {
-  return <Diagnostics busy={read(doctorBusy)} report={read(doctorReport)} />
-}
-
-function Offline({ error }: { error: string }) {
-  return <Callout tone="warning" title="Dashboard offline">
-    <Stack gap="sm">
-      <Text>Run skill-issue ui in a terminal, then press Refresh.</Text>
-      <Text muted size="sm">{error}</Text>
-    </Stack>
-  </Callout>
+  const clearRemote = () => set(settingsFeedback, null)
+  return (
+    <SettingsView form={{
+      harness: read(harness), binary: read(binary), setup: read(setupMode),
+      wslDistro: read(wslDistro), remoteHosts: read(remoteHosts),
+      wslError: read(wslError), remoteHostsError: read(remoteHostsError),
+      planning: read(planBusy), saving: read(saving), plan: read(planReport), saved: read(settingsFeedback),
+      onHarness: value => { set(harness, value); set(planReport, null) },
+      onBinary: value => { set(binary, value); clearRemote() },
+      onSetup: value => { set(setupMode, value === 'off' ? 'off' : 'suggest'); clearRemote() },
+      onWslDistro: value => { set(wslDistro, value); set(wslError, null); clearRemote() },
+      onRemoteHosts: value => { set(remoteHosts, value); set(remoteHostsError, null); clearRemote() },
+      onPlan: planSetup, onSave: saveSettings
+    }} />
+  )
 }
 
 export default function Panel() {
   flushVisibleSync()
   const data = read(dashboard)
   const error = read(failure)
-  return <Stack gap="md">
-    <Header data={data} />
-    {!data && error ? <Offline error={error} /> : null}
-    {data && <DashboardTabs data={data} />}
-    {!data && !error && !read(refreshing) && <Text muted>Focus a local worktree.</Text>}
-    {!data && (read(doctorBusy) || read(doctorReport)) && <DoctorDiagnostics />}
-  </Stack>
+  const showDoctor = read(doctorBusy) || read(doctorReport) !== null
+  const diagnostics = showDoctor ? <Diagnostics busy={read(doctorBusy)} report={read(doctorReport)} /> : null
+  return (
+    <Stack gap="md">
+      <PanelHeader props={{
+        data, refreshing: read(refreshing), doctorBusy: read(doctorBusy), failure: error,
+        refreshedAt: read(refreshedAt), webError: read(webFailure),
+        onRefresh: () => refresh(false), onDoctor: runDoctor, onWebUi: openWebUi, onBack: backToFocused
+      }} />
+      {data
+        ? <LoadedPanelBody notice={data.remoteNotice} onOpenSettings={() => set(tab, 'settings')} tabs={<DashboardTabs data={data} />} />
+        : <EmptyPanelBody error={error} refreshing={read(refreshing)} diagnostics={diagnostics} />}
+    </Stack>
+  )
 }

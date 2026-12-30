@@ -427,3 +427,36 @@ test('Orca switches to a sibling worktree, returns to focused, and scores a live
   expect(screen.getByText('motion-router')).toBeTruthy();
   expect(screen.getByText('38 ms')).toBeTruthy();
 });
+
+test('Orca panel renders remote host badge, disables Web UI, and validates WSL/SSH settings inline', async () => {
+  const configure = vi.fn(input => input);
+  const user = await mountPanel({
+    'skill-issue.dashboard': () => sampleDashboard([], {
+      uiUrl: '', hostLabel: 'WSL: Ubuntu', remote: true,
+      remoteNotice: 'Map ssh:mybox=dev@mybox.internal in Remote hosts settings.',
+    }),
+    'skill-issue.settings': () => ({ binary: 'skill-issue', setup: 'suggest', wslDistro: '', remoteHosts: '' }),
+    'skill-issue.configure': configure,
+  });
+  const headerState = [screen.getByText('WSL: Ubuntu').textContent, screen.getByRole('button', { name: 'Web UI' }).disabled];
+  const alertText = screen.getByRole('alert').textContent;
+  await user.click(screen.getByRole('button', { name: 'Open Settings' }));
+  const wslInput = screen.getByRole('textbox', { name: 'WSL distribution (paired server)' });
+  const remoteInput = screen.getByRole('textbox', { name: 'Remote hosts (SSH mapping)' });
+  await user.type(wslInput, 'local=Ubuntu');
+  await user.type(remoteInput, 'ssh:box=-oProxyCommand=bad');
+  await user.click(screen.getByRole('button', { name: 'Save settings' }));
+  const invalidState = [configure.mock.calls.length, wslInput.getAttribute('aria-invalid'), remoteInput.getAttribute('aria-invalid')];
+  await user.clear(wslInput);
+  await user.type(wslInput, 'Ubuntu-24.04');
+  await user.clear(remoteInput);
+  await user.type(remoteInput, 'ssh:box=dev@box.internal:2222');
+  await user.click(screen.getByRole('button', { name: 'Save settings' }));
+
+  expect([headerState, invalidState]).toEqual([['WSL: Ubuntu', true], [0, 'true', 'true']]);
+  expect(alertText).toContain('Remote worktree unavailable');
+  expect(configure).toHaveBeenCalledWith({
+    binary: 'skill-issue', setup: 'suggest', wslDistro: 'Ubuntu-24.04', remoteHosts: 'ssh:box=dev@box.internal:2222',
+  });
+  expect(screen.getByText('Settings saved.')).toBeTruthy();
+});

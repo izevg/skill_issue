@@ -65,8 +65,8 @@ export function Tabs({ label, value, onChange, children }) {
     {tabs.find(tab => tab.props.value === value)}
   </>;
 }
-export const Button = ({ children, onPress, disabled, variant }) =>
-  <button type="button" data-variant={variant} onClick={onPress} disabled={disabled}>{children}</button>;
+export const Button = ({ children, onPress, disabled, variant, tooltip }) =>
+  <button type="button" data-variant={variant} title={tooltip} onClick={onPress} disabled={disabled}>{children}</button>;
 export const List = ({ label, children }) => <ul aria-label={label}>{children}</ul>;
 export const ListItem = ({ title, description, current, disabled, onPress }) =>
   <li><button type="button" aria-current={current ? 'true' : undefined} disabled={disabled} onClick={onPress}>
@@ -74,8 +74,9 @@ export const ListItem = ({ title, description, current, disabled, onPress }) =>
   </button></li>;
 export const IconButton = ({ label, onPress, disabled }) =>
   <button type="button" aria-label={label} onClick={onPress} disabled={disabled} />;
-export const Input = ({ label, value, onChange, disabled }) =>
-  <label>{label}<input value={value} disabled={disabled} onChange={event => onChange(event.target.value)} /></label>;
+export const Input = ({ label, value, onChange, disabled, placeholder, invalid }) =>
+  <label>{label}<input value={value} placeholder={placeholder} aria-invalid={invalid ? 'true' : undefined}
+    disabled={disabled} onChange={event => onChange(event.target.value)} /></label>;
 export const Select = ({ label, options, value, onChange, disabled }) =>
   <label>{label}<select value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
     {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
