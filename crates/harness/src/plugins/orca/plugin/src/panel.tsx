@@ -3,7 +3,7 @@ import {
   Tab, Tabs, Text, Toolbar, type Atom, type PanelContext
 } from 'orca'
 import {
-  controlTarget, dashboardFromWorker, errorMessage, preferredKey, selectedSession,
+  canonicalJson, controlTarget, dashboardFromWorker, errorMessage, preferredKey, selectedSession,
   type Control, type Dashboard, type LookupResult, type Skill
 } from './protocol'
 import {
@@ -37,12 +37,26 @@ const setupMode = atom<'suggest' | 'off'>('suggest')
 const harness = atom('codex')
 const tab = atom('sessions')
 const webFailure = atom('')
+const defaultVisibility = atom(true)
 let revision = 0
 let focusRevision = 0
+let visibility: PanelContext['visible'] = defaultVisibility
+let pendingSilentSync = false
+let silentSyncRunning = false
+
+function setIfChanged<T>(cell: Atom<T>, value: T): boolean {
+  if (canonicalJson(read(cell)) === canonicalJson(value)) return false
+  set(cell, value)
+  return true
+}
 
 function clearSelection() {
   set(selection, '')
-  set(skills, [])
+  setIfChanged(skills, [])
+  clearSkillFeedback()
+}
+
+function clearSkillFeedback() {
   set(preview, null)
   set(skillFeedback, null)
 }
@@ -62,38 +76,56 @@ function resetFocus() {
   clearSelection()
 }
 
-async function loadSession(data: Dashboard, key: string, request: number) {
-  if (!key) return
-  try {
-    const rows = await plugin.request('skill-issue.session', { workspaceId: data.workspaceId, key })
-    if (request === revision) {
-      set(skills, rows)
-      if (read(skillFeedback)?.error) set(skillFeedback, null)
-    }
-  } catch (error) {
-    if (request === revision) set(skillFeedback, { text: errorMessage(error), error: true })
-  }
+function requestSession(data: Dashboard, key: string, background = false) {
+  return plugin.request('skill-issue.session', { workspaceId: data.workspaceId, key }).then(rows => ({ rows }), error => {
+    if (background) throw error
+    return { error: errorMessage(error) }
+  })
 }
 
-async function loadDashboard(key: string, workspace: string | undefined, request: number) {
-  const target = read(inspectedWorkspace)
-  const raw = target
-    ? await plugin.request('skill-issue.dashboard', { workspaceId: target })
-    : await plugin.request('skill-issue.dashboard')
-  const data = dashboardFromWorker(raw)
-  if (request !== revision) return
-  const remembered = data?.workspaceId === workspace ? key : ''
-  const next = data ? preferredKey(data.sessions, remembered) : ''
-  if (!next || next !== key || data?.workspaceId !== workspace) clearSelection()
-  set(dashboard, data)
-  set(selection, next)
-  set(failure, '')
-  if (!data) {
-    set(refreshedAt, null)
-    return
+function applySession(result: Awaited<ReturnType<typeof requestSession>>): boolean {
+  if ('error' in result) {
+    setIfChanged(skillFeedback, { text: result.error, error: true })
+    return false
   }
-  await loadSession(data, next, request)
-  if (request === revision) set(refreshedAt, Date.now())
+  if (read(skillFeedback)?.error) set(skillFeedback, null)
+  return setIfChanged(skills, result.rows)
+}
+
+async function requestDashboard(background: boolean) {
+  const target = read(inspectedWorkspace)
+  const raw = target || background
+    ? await plugin.request('skill-issue.dashboard', { ...(target && { workspaceId: target }), background })
+    : await plugin.request('skill-issue.dashboard')
+  return dashboardFromWorker(raw)
+}
+
+function applyDashboard(data: Dashboard | null, next: string, detail: Awaited<ReturnType<typeof requestSession>> | null) {
+  if (next !== read(selection) || data?.workspaceId !== read(dashboard)?.workspaceId) {
+    set(selection, next)
+    clearSkillFeedback()
+    if (!detail || 'error' in detail) setIfChanged(skills, [])
+  }
+  const dashboardChanged = setIfChanged(dashboard, data)
+  if (read(failure)) set(failure, '')
+  const skillsChanged = detail ? applySession(detail) : false
+  return dashboardChanged || skillsChanged
+}
+
+function selectionFor(data: Dashboard | null): string {
+  if (!data) return ''
+  const remembered = data.workspaceId === read(dashboard)?.workspaceId ? read(selection) : ''
+  return preferredKey(data.sessions, remembered)
+}
+
+async function loadDashboard(request: number, silent: boolean) {
+  const data = await requestDashboard(silent)
+  if (request !== revision) return
+  const next = selectionFor(data)
+  const detail = data && next ? await requestSession(data, next, silent) : null
+  if (request !== revision) return
+  const changed = applyDashboard(data, next, detail)
+  if (!data || !silent || changed) setIfChanged(refreshedAt, data ? Date.now() : null)
 }
 
 async function refresh(focusChanged = false) {
@@ -103,7 +135,7 @@ async function refresh(focusChanged = false) {
   set(sessionLoading, false)
   set(webFailure, '')
   try {
-    await loadDashboard(read(selection), read(dashboard)?.workspaceId, request)
+    await loadDashboard(request, false)
   } catch (error) {
     if (request !== revision) return
     clearSelection()
@@ -111,7 +143,35 @@ async function refresh(focusChanged = false) {
     set(failure, errorMessage(error))
     set(refreshedAt, null)
   } finally {
-    if (request === revision) set(refreshing, false)
+    if (request === revision) {
+      set(refreshing, false)
+      silentRefresh()
+    }
+  }
+}
+
+function flushVisibleSync() {
+  if (!read(visibility) || !pendingSilentSync) return
+  pendingSilentSync = false
+  const focus = focusRevision
+  queueMicrotask(() => {
+    if (focus === focusRevision) silentRefresh(true)
+  })
+}
+
+async function silentRefresh(resume = false): Promise<void> {
+  pendingSilentSync ||= resume
+  if (!pendingSilentSync || silentSyncRunning || read(refreshing) || read(sessionLoading) || !read(visibility)) return
+  pendingSilentSync = false
+  const request = revision
+  silentSyncRunning = true
+  try {
+    await loadDashboard(request, true)
+  } catch (error) {
+    if (request === revision) setIfChanged(failure, errorMessage(error))
+  } finally {
+    silentSyncRunning = false
+    await silentRefresh()
   }
 }
 
@@ -119,13 +179,18 @@ async function pick(key: string) {
   const data = read(dashboard)
   if (!data || read(refreshing)) return
   const request = ++revision
+  if (silentSyncRunning) pendingSilentSync = true
   clearSelection()
   set(selection, key)
   set(sessionLoading, Boolean(key))
   try {
-    await loadSession(data, key, request)
+    const result = key ? await requestSession(data, key) : null
+    if (result && request === revision) applySession(result)
   } finally {
-    if (request === revision) set(sessionLoading, false)
+    if (request === revision) {
+      set(sessionLoading, false)
+      silentRefresh()
+    }
   }
 }
 
@@ -180,12 +245,23 @@ async function control(skill: Skill, operation: Control['action'], enabled: bool
 }
 
 export function setup(ctx: PanelContext) {
-  ctx.subscriptions.push(plugin.on('skill-issue.changed', ({ focusChanged }) => refresh(focusChanged)))
+  visibility = ctx.visible ?? defaultVisibility
+  pendingSilentSync = false
+  ctx.subscriptions.push(plugin.on('skill-issue.changed', ({ focusChanged }) => {
+    pendingSilentSync = !focusChanged
+    return focusChanged ? refresh(true) : silentRefresh()
+  }))
   refresh(true)
   plugin.request('skill-issue.settings').then(config => {
     set(binary, config.binary)
     set(setupMode, config.setup)
   }).catch(error => set(settingsFeedback, { text: errorMessage(error), error: true }))
+  return () => {
+    visibility = defaultVisibility
+    pendingSilentSync = false
+    revision += 1
+    focusRevision += 1
+  }
 }
 
 function runDoctor() {
@@ -259,7 +335,8 @@ async function openWebUi(fallbackUrl: string) {
 function HeaderActions({ url, sibling }: { url: string | undefined; sibling: boolean }) {
   const tip = url ? 'Open the auto-authenticated Web UI in your browser' : 'Connect the dashboard to open the Web UI'
   return <Toolbar label="Panel actions" gap="xs">
-    <Button icon="refresh" size="sm" variant="outline" disabled={read(refreshing)} onPress={() => refresh()}>Refresh</Button>
+    <Button icon="refresh" size="sm" variant="outline" disabled={read(refreshing)} tooltip={read(failure) || undefined}
+      onPress={() => refresh(false)}>Refresh</Button>
     <Button icon="activity" size="sm" variant="outline" disabled={read(doctorBusy)} onPress={runDoctor}>Run doctor</Button>
     <Button icon="open-external" size="sm" variant="outline" disabled={!url} tooltip={tip}
       onPress={url ? () => openWebUi(url) : undefined}>Web UI</Button>
@@ -346,11 +423,12 @@ function Offline({ error }: { error: string }) {
 }
 
 export default function Panel() {
+  flushVisibleSync()
   const data = read(dashboard)
   const error = read(failure)
   return <Stack gap="md">
     <Header data={data} />
-    {error ? <Offline error={error} /> : null}
+    {!data && error ? <Offline error={error} /> : null}
     {data && <DashboardTabs data={data} />}
     {!data && !error && !read(refreshing) && <Text muted>Focus a local worktree.</Text>}
     {!data && <RecoveryDiagnostics />}

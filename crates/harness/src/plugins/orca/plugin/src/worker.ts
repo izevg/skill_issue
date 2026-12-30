@@ -5,13 +5,14 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
-  doctorReport, envelope, errorMessage, healthInfo, healthSummary, origin, parseLookup, parseSessions, parseSkills,
+  consumeEvents, doctorReport, envelope, errorMessage, healthInfo, healthSummary, origin, parseLookup, parseSessions, parseSkills,
   previewPath, record, selectedSession, settings, skillPath, tokenStats, tokenSummary,
   type Control, type Dashboard, type LookupResult, type Session, type WorktreeSummary
 } from './protocol'
 
 type Worktree = { id: string; name: string; path: string; projectId?: string | null }
-type Api = (path: string, body?: Record<string, unknown>, timeoutMs?: number) => Promise<Record<string, unknown>>
+type Api = (path: string, body?: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal) =>
+  Promise<Record<string, unknown>>
 type Launch = { agent: string; workspaceId: string | null; workspaceKind: string | null }
 
 const harnesses = new Set([
@@ -32,15 +33,16 @@ function invoke(binary: string, args: string[], cwd: string, json = false): Prom
   })
 }
 
-async function requestApi(url: string, token: string, body?: Record<string, unknown>, timeoutMs = 5000) {
+async function requestApi(url: string, token: string, body?: Record<string, unknown>, timeoutMs = 5000, signal?: AbortSignal) {
   const headers = new Headers({ Authorization: `Bearer ${token}` })
   if (body) {
     headers.set('Idempotency-Key', randomUUID())
     headers.set('Content-Type', 'application/json')
   }
+  const timeout = AbortSignal.timeout(timeoutMs)
   const response = await fetch(url, {
     method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body),
-    redirect: 'error', signal: AbortSignal.timeout(timeoutMs)
+    redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout
   })
   if (!response.ok) throw new Error(`skill-issue API request failed (HTTP ${response.status}).`)
   return envelope(await response.json())
@@ -61,9 +63,9 @@ function cacheDirectory(): string {
   return join(absoluteEnvironment('XDG_CACHE_HOME') ?? join(homedir(), '.cache'), 'skill-issue')
 }
 
-async function attachApi(): Promise<{ api: Api; uiUrl: string }> {
+async function attachApi(signal?: AbortSignal) {
   const location = join(cacheDirectory(), 'ui-session.json')
-  const contents = await readFile(location, 'utf8').catch((error: unknown) => {
+  const contents = await readFile(location, { encoding: 'utf8', signal }).catch((error: unknown) => {
     if (record(error).code === 'ENOENT') throw new Error('Start skill-issue ui to connect the dashboard.')
     throw error
   })
@@ -73,7 +75,84 @@ async function attachApi(): Promise<{ api: Api; uiUrl: string }> {
   if (typeof token !== 'string' || !/^[A-Za-z0-9_~+/=-]{32,512}$/.test(token)) {
     throw new Error('Invalid skill-issue UI capability.')
   }
-  return { uiUrl: address, api: (path, body, timeoutMs) => requestApi(address + path, token, body, timeoutMs) }
+  const api: Api = (path, body, timeoutMs, signal) => requestApi(address + path, token, body, timeoutMs, signal)
+  const events = (cursor: string, signal: AbortSignal) => fetch(address + '/api/v1/events/stream', {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream', 'Last-Event-ID': cursor },
+    redirect: 'error', signal
+  })
+  return { uiUrl: address, api, events }
+}
+
+async function streamCursor(api: Api, signal: AbortSignal): Promise<string> {
+  const { snapshot_event_seq: cursor } = await api('/api/v1/sessions', undefined, undefined, signal)
+  if (typeof cursor !== 'number' || !Number.isSafeInteger(cursor) || cursor < 0) {
+    throw new Error('Invalid skill-issue snapshot cursor.')
+  }
+  return String(cursor)
+}
+
+function followEvents(changed: () => void, log: (message: string) => void) {
+  const controller = new AbortController()
+  const { signal } = controller
+  const delays = [2000, 5000, 10_000]
+  let failures = 0
+  let cursor: string | undefined
+  let needsResync = false
+  let connecting = false
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let debounce: ReturnType<typeof setTimeout> | undefined
+
+  function notify() {
+    clearTimeout(debounce)
+    debounce = setTimeout(changed, 250).unref()
+  }
+
+  function opened() {
+    if (signal.aborted) return
+    if (failures > 0 || needsResync) notify()
+    failures = 0
+    needsResync = false
+  }
+
+  async function readFeed() {
+    const { api, events } = await attachApi(signal)
+    cursor ??= await streamCursor(api, signal)
+    const response = await events(cursor, signal)
+    const resync = await consumeEvents(response, opened, id => {
+      if (signal.aborted) return
+      cursor = id ?? cursor
+      notify()
+    })
+    if (resync) {
+      cursor = undefined
+      needsResync = true
+    }
+    return resync
+  }
+
+  async function follow() {
+    const resync = await readFeed().catch(error => {
+      if (!signal.aborted && failures === 0) log(`skill-issue events: ${errorMessage(error)}`)
+      return false
+    })
+    connecting = false
+    if (signal.aborted) return
+    retry = setTimeout(connect, delays[failures]).unref()
+    if (!resync) failures = Math.min(failures + 1, delays.length - 1)
+  }
+
+  function connect() {
+    if (signal.aborted || connecting) return
+    clearTimeout(retry)
+    connecting = true
+    follow()
+  }
+
+  return { connect, dispose() {
+    controller.abort()
+    clearTimeout(retry)
+    clearTimeout(debounce)
+  } }
 }
 
 async function localWorktrees(orca: OrcaWorkerApi, signal?: AbortSignal): Promise<Worktree[]> {
@@ -261,12 +340,9 @@ async function control(input: Control, { api, session }: { api: Api; session: Se
   return 'Session skill updated.'
 }
 
-export default function activate(orca: OrcaWorkerApi) {
-  const { dashboard, withSession, webUrl, lookup, doctor, planSetup } = workspaceRoutes(orca)
+function dashboardStatus(orca: OrcaWorkerApi, dashboard: ReturnType<typeof workspaceRoutes>['dashboard']) {
   let statusRevision = 0
-  let workspaceId: string | undefined
-
-  async function refreshStatus(): Promise<void> {
+  return async () => {
     const revision = ++statusRevision
     const data = await dashboard()
     if (revision !== statusRevision) return
@@ -275,13 +351,33 @@ export default function activate(orca: OrcaWorkerApi) {
       tooltip: data ? [...data.worktrees.slice(0, 12), data.health, data.metrics].join('\n').slice(0, 256) : 'No local worktree focused.'
     })
   }
+}
+
+let activeFeed: ReturnType<typeof followEvents> | undefined
+
+export function deactivate() {
+  activeFeed?.dispose()
+  activeFeed = undefined
+}
+
+export default function activate(orca: OrcaWorkerApi) {
+  deactivate()
+  const { dashboard, withSession, webUrl, lookup, doctor, planSetup } = workspaceRoutes(orca)
+  let workspaceId: string | undefined
+  const refreshStatus = dashboardStatus(orca, dashboard)
 
   function changed(focusChanged = false) {
     orca.panels.post('skill-issue.changed', { focusChanged })
-    refreshStatus().catch(error => orca.log(errorMessage(error)))
+    return refreshStatus().catch(error => orca.log(errorMessage(error)))
   }
 
-  orca.panels.handle('skill-issue.dashboard', input => dashboard(input))
+  const feed = followEvents(changed, message => orca.log(message))
+  activeFeed = feed
+  orca.panels.handle('skill-issue.dashboard', async input => {
+    const data = await dashboard(input)
+    if (data && !input?.background) feed.connect()
+    return data
+  })
   orca.panels.handle('skill-issue.session', async input => {
     const { api, session } = await withSession(input)
     return parseSkills(await api(`/api/v1/sessions/${session.pk}`))
@@ -304,15 +400,16 @@ export default function activate(orca: OrcaWorkerApi) {
     const data = await dashboard()
     return data ? [data.name, ...data.worktrees, data.health, data.metrics].join('\n') : 'No local worktree focused.'
   })
-  orca.events.on('agent.status.changed', () => changed())
   orca.events.on('workspace.changed', ({ context }) => {
-    const focusChanged = context?.workspaceId !== workspaceId
+    if (context?.workspaceId === workspaceId) return
     workspaceId = context?.workspaceId
-    changed(focusChanged)
+    feed.connect()
+    return changed(true)
   })
   orca.events.on('workspace.created', () => changed())
   orca.events.on('workspace.removed', () => changed())
   const observe = launchObserver(orca)
   orca.hooks.on('agent.launch.before', event => { observe(event) })
-  changed()
+  refreshStatus().catch(error => orca.log(errorMessage(error)))
+  feed.connect()
 }

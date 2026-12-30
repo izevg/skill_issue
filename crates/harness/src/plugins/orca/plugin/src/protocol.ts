@@ -274,6 +274,56 @@ export function dashboardFromWorker(data: Dashboard | null): Dashboard | null {
   }
 }
 
+export function canonicalJson(data: unknown): string {
+  return JSON.stringify(data, (_key: string, value: unknown) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
+    const fields = Object.fromEntries(Object.entries(value))
+    return Object.fromEntries(Object.keys(fields).sort().map(key => [key, fields[key]]))
+  })
+}
+
+function eventFrames(buffer: string) {
+  const frames = buffer.split(/\r?\n\r?\n/)
+  const rest = frames.pop() ?? ''
+  if (rest.length > 2 * 1024 * 1024) throw new Error('skill-issue event frame is too large.')
+  const events = frames.filter(frame => /^data:/m.test(frame)).map(frame => ({
+    id: /^id: *(\d+)\r?$/m.exec(frame)?.[1],
+    type: /^event: *([^\r\n]+)\r?$/m.exec(frame)?.[1]
+  }))
+  return { rest, events }
+}
+
+async function eventReader(response: Response) {
+  const mediaType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
+  if (response.status === 200 && response.body && mediaType === 'text/event-stream') {
+    return response.body.pipeThrough(new TextDecoderStream()).getReader()
+  }
+  await response.body?.cancel()
+  throw new Error(`skill-issue event stream unavailable (HTTP ${response.status}).`)
+}
+
+export async function consumeEvents(
+  response: Response, onOpen: () => void, onEvent: (id: string | undefined) => void
+): Promise<boolean> {
+  const reader = await eventReader(response)
+  let pending = ''
+  try {
+    onOpen()
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) return false
+      const { rest, events } = eventFrames(pending + value)
+      pending = rest
+      for (const { id, type } of events) {
+        if (type === 'resync_required') return true
+        if (id || type) onEvent(id)
+      }
+    }
+  } finally {
+    await reader.cancel()
+  }
+}
+
 function parseLookupHit(value: unknown): LookupHit {
   const data = record(value)
   const root = nonempty(data.scope_root_id)
@@ -329,7 +379,7 @@ export function errorMessage(error: unknown): string {
 
 declare module 'orca' {
   interface PluginRequests {
-    'skill-issue.dashboard': { input?: { workspaceId?: string }; output: Dashboard | null }
+    'skill-issue.dashboard': { input?: { workspaceId?: string; background?: boolean }; output: Dashboard | null }
     'skill-issue.session': { input: Selection; output: Skill[] }
     'skill-issue.control': { input: Control; output: string }
     'skill-issue.web-url': { output: string }

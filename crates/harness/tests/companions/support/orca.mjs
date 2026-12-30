@@ -33,3 +33,33 @@ export async function startOrca(path, binary) {
   await host.settled;
   return host;
 }
+
+export function clockedNetwork(paths, streamPath, requests, replies) {
+  const reads = [];
+  const streamReplies = replies[Symbol.iterator]();
+  const fetch = async (url, options) => {
+    const request = new Request(url, options);
+    if (request.url === streamPath) {
+      requests.push(request);
+      const { value: reply } = streamReplies.next();
+      if (!reply) throw new Error('Unexpected reconnect in Orca timer test.');
+      return reply(request);
+    }
+    reads.push(request.url);
+    return Response.json(paths.get(request.url));
+  };
+  return { fetch, reads };
+}
+
+export function heldEventStream(text) {
+  let sink;
+  const body = new ReadableStream({ start(controller) { sink = controller; } });
+  return {
+    response(request) {
+      request.signal.addEventListener('abort', () => sink.error(request.signal.reason), { once: true });
+      return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } });
+    },
+    send: () => sink.enqueue(new TextEncoder().encode(text)),
+    close: () => sink.close(),
+  };
+}

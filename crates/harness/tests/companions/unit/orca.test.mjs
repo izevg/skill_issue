@@ -1,19 +1,24 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HttpResponse, http } from 'msw';
 import { setupServer } from 'msw/node';
 import { afterAll, afterEach, beforeAll, expect, onTestFinished, test, vi } from 'vitest';
 import { doctorReport, origin, parseSession, parseSkills, previewPath, skillPath } from '../../../src/plugins/orca/plugin/src/protocol.ts';
-import { launchObserver } from '../../../src/plugins/orca/plugin/src/worker.ts';
+import activate, { deactivate, launchObserver } from '../../../src/plugins/orca/plugin/src/worker.ts';
 import { producerFixture } from '../fixtures/capture.mjs';
-import { orcaHost, startOrca } from '../support/orca.mjs';
+import { clockedNetwork, heldEventStream, orcaHost } from '../support/orca.mjs';
 import { write } from '../support/runtime.mjs';
 
 vi.mock('node:child_process', async importOriginal => {
   const original = await importOriginal();
   return { ...original, execFile: vi.fn(original.execFile) };
+});
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const original = await importOriginal();
+  return { ...original, readFile: vi.fn(original.readFile) };
 });
 
 const fixture = await producerFixture();
@@ -28,24 +33,267 @@ const selection = {
   root: 'global', skill: 'pdf-extract', action: 'preview', enabled: false,
 };
 const server = setupServer();
-beforeAll(() => server.listen({ onUnhandledFrame: 'error' }));
+beforeAll(() => server.listen({ onUnhandledRequest: 'error' }));
 afterAll(() => server.close());
-afterEach(() => { server.resetHandlers(); vi.unstubAllEnvs(); vi.useRealTimers(); });
+afterEach(() => {
+  deactivate();
+  server.resetHandlers();
+  vi.mocked(readFile).mockReset();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.useRealTimers();
+});
 
-async function attach(responses, binary) {
+const streamPath = address + '/api/v1/events/stream';
+const streamHeaders = { 'Content-Type': 'text/event-stream' };
+const watermark = fixture.http.sessions.snapshot_event_seq;
+const discovery = JSON.stringify({ url: address, token });
+const changePost = ['skill-issue.changed', { focusChanged: false }];
+const focusPost = ['skill-issue.changed', { focusChanged: true }];
+const heartbeat = () => HttpResponse.text(': heartbeat\n\n', { headers: streamHeaders });
+const resync = () => HttpResponse.text('event: resync_required\ndata: {"schema_version":"1"}\n\n', { headers: streamHeaders });
+const unavailable = () => HttpResponse.text('Unavailable', { status: 503 });
+const wait = milliseconds => vi.advanceTimersByTimeAsync(milliseconds);
+const apiPaths = { sessions: fixture.http.sessions, health: fixture.http.health, 'metrics/summary': fixture.http.metrics,
+  [detail]: fixture.http.detail, [preview]: fixture.http.preview };
+
+async function attach(responses, binary, ...streams) {
   const cache = await mkdtemp(join(tmpdir(), 'orca-companion-'));
   onTestFinished(() => rm(cache, { recursive: true, force: true }));
   vi.stubEnv('SKILL_ISSUE_CACHE_DIR', cache);
-  await write(join(cache, 'ui-session.json'), JSON.stringify({ url: address, token }));
+  await write(join(cache, 'ui-session.json'), discovery);
+  return attachHttp(responses, binary, streams);
+}
+
+async function attachHttp(responses, binary, streams) {
   const reads = [];
-  const paths = { sessions: fixture.http.sessions, health: fixture.http.health, 'metrics/summary': fixture.http.metrics,
-    [detail]: fixture.http.detail, [preview]: fixture.http.preview, ...responses };
-  server.use(...Object.entries(paths).map(([path, data]) => http.get(address + '/api/v1/' + path, ({ request }) => {
+  const paths = Object.entries({ ...apiPaths, ...responses });
+  server.use(...streams, http.get(streamPath, heartbeat), ...paths.map(([path, data]) => http.get(address + '/api/v1/' + path, ({ request }) => {
     reads.push([path, request.headers.get('authorization')]);
     return HttpResponse.json(data);
   })));
-  return { ...await startOrca(worktree, binary), reads };
+  return { ...await bootWorker(binary), reads };
 }
+
+async function bootWorker(binary) {
+  const host = orcaHost(worktree, binary);
+  const posts = [];
+  host.api.panels.post = (...post) => { posts.push(post); };
+  activate(host.api);
+  await host.settled;
+  return { ...host, posts };
+}
+
+async function withFakeClock(start) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  vi.mocked(readFile).mockResolvedValue(discovery);
+  const host = await start();
+  await wait(0);
+  return host;
+}
+
+async function attachFeed(requests, ...replies) {
+  const paths = new Map(Object.entries(apiPaths).map(([path, data]) => [address + '/api/v1/' + path, data]));
+  const network = clockedNetwork(paths, streamPath, requests, replies);
+  const host = await withFakeClock(() => { vi.stubGlobal('fetch', network.fetch); return bootWorker(); });
+  return { ...host, reads: network.reads };
+}
+
+async function atRetryBoundary(requests, milliseconds) {
+  await wait(milliseconds - 1);
+  const before = requests.length;
+  await wait(1);
+  return [before, requests.length];
+}
+
+test('Orca ignores routine agent status events', async () => {
+  const host = await attach();
+
+  await host.events.get('agent.status.changed')?.({ status: 'running', workspaceId: 'workspace' });
+
+  expect(host.posts).toEqual([]);
+});
+
+test('Orca posts only once for duplicate workspace context events', async () => {
+  const host = await attach();
+  const context = { workspaceId: 'workspace' };
+  const changed = host.events.get('workspace.changed');
+
+  await changed({ context });
+  await changed({ context: { ...context, terminals: [] } });
+
+  expect(host.posts).toEqual([focusPost]);
+});
+
+test('Orca reports a second distinct workspace as a focus change', async () => {
+  const host = await attach();
+  const changed = host.events.get('workspace.changed');
+  await changed({ context: { workspaceId: 'workspace' } });
+
+  await changed({ context: { workspaceId: 'other-workspace' } });
+
+  expect(host.posts).toEqual([focusPost, focusPost]);
+});
+
+test('Orca leaves the panel alone on a heartbeat-only stream', async () => {
+  const host = await attachFeed([], heartbeat);
+
+  await wait(320);
+
+  expect(host.posts).toEqual([]);
+});
+
+test('Orca coalesces authenticated event frames into one background update', async () => {
+  const encoder = new TextEncoder();
+  const requests = [];
+  const stream = () => {
+    const body = new ReadableStream({
+      start(sink) {
+        sink.enqueue(encoder.encode(': heartbeat\r\n\r\n' + 'id: ' + (watermark + 1) + '\r\nevent: session.'));
+        sink.enqueue(encoder.encode('updated\r\ndata: {}\r\n\r\n' +
+          'id: ' + (watermark + 2) + '\nevent: skill.updated\ndata: {}\n\n'));
+        sink.close();
+      },
+    });
+    return new HttpResponse(body, { headers: streamHeaders });
+  };
+  const host = await attachFeed(requests, stream);
+
+  await wait(249);
+  const early = host.posts.slice();
+  await wait(1);
+
+  expect(requests[0].headers.get('authorization')).toBe('Bearer ' + token);
+  expect(early).toEqual([]);
+  expect(host.posts).toEqual([changePost]);
+});
+
+test('Orca reconnects at the last streamed event ID', async () => {
+  const requests = [];
+  const events = () => HttpResponse.text(
+    `id: ${watermark + 1}\nevent: session.updated\ndata: {}\n\nid: ${watermark + 2}\nevent: skill.updated\ndata: {}\n\n`,
+    { headers: streamHeaders },
+  );
+  await attachFeed(requests, events, heartbeat);
+
+  await wait(2000);
+
+  expect(requests.map(request => request.headers.get('last-event-id'))).toEqual([String(watermark), String(watermark + 2)]);
+});
+
+test('Orca caps reconnect backoff across consecutive stream failures', async () => {
+  const requests = [];
+  await attachFeed(requests, unavailable, unavailable, unavailable, unavailable, heartbeat);
+
+  const first = await atRetryBoundary(requests, 2000);
+  const second = await atRetryBoundary(requests, 5000);
+  const third = await atRetryBoundary(requests, 10_000);
+  const fourth = await atRetryBoundary(requests, 10_000);
+
+  expect([first, second, third, fourth]).toEqual([[1, 2], [2, 3], [3, 4], [4, 5]]);
+});
+
+test('Orca resets its retry delay when a healthy idle stream opens', async () => {
+  const requests = [];
+  const idle = heldEventStream(': heartbeat\n\n');
+  await attachFeed(requests, unavailable, unavailable, idle.response, heartbeat);
+  await wait(7000);
+  idle.send();
+
+  idle.close();
+  await wait(0);
+  const retry = await atRetryBoundary(requests, 2000);
+
+  expect(retry).toEqual([3, 4]);
+});
+
+test('Orca revalidates on a heartbeat-only reconnect with an existing cursor', async () => {
+  const requests = [];
+  const idle = heldEventStream(': heartbeat\n\n');
+  const host = await attachFeed(requests, unavailable, idle.response);
+
+  await wait(2000);
+  idle.send();
+  await wait(250);
+
+  expect(requests.map(request => request.headers.get('last-event-id'))).toEqual([String(watermark), String(watermark)]);
+  expect(host.posts).toEqual([changePost]);
+});
+
+test('Orca reseeds a rejected cursor without increasing the next retry delay', async () => {
+  const requests = [];
+  const host = await attachFeed(requests, resync, unavailable, heartbeat);
+
+  const reseed = await atRetryBoundary(requests, 2000);
+  const retry = await atRetryBoundary(requests, 2000);
+  const sessionReads = host.reads.filter(url => url.endsWith('/sessions'));
+  await wait(250);
+
+  expect([reseed, retry, sessionReads.length]).toEqual([[1, 2], [2, 3], 3]);
+  expect(host.posts).toEqual([changePost]);
+});
+
+test('Orca notifies the panel after reseeding a cursor on a healthy stream', async () => {
+  const host = await attachFeed([], resync, heartbeat);
+
+  await wait(2000);
+  await wait(250);
+
+  expect(host.posts).toEqual([changePost]);
+});
+
+test('Orca rejects a non-event-stream response even if its body contains an event', async () => {
+  const invalid = () => HttpResponse.text('id: 15\nevent: session.updated\ndata: {}\n\n');
+  const host = await attachFeed([], invalid);
+
+  await wait(250);
+
+  expect(host.logs).toEqual(['skill-issue events: skill-issue event stream unavailable (HTTP 200).']);
+  expect(host.posts).toEqual([]);
+});
+
+test('Orca refuses an HTTP redirect from the event stream endpoint', async () => {
+  const redirected = [];
+  const target = address + '/api/v1/redirected';
+  const host = await withFakeClock(() => attachHttp({}, undefined, [
+    http.get(streamPath, () => HttpResponse.redirect(target, 302)),
+    http.get(target, ({ request }) => { redirected.push(request.url); return heartbeat(); }),
+  ]));
+
+  await wait(250);
+
+  expect(redirected).toEqual([]);
+  expect(host.logs).toEqual(['skill-issue events: fetch failed']);
+});
+
+test('Orca deactivation aborts an open stream and drops its pending panel update', async () => {
+  const requests = [];
+  const stream = heldEventStream('id: 15\nevent: session.updated\ndata: {}\n\n');
+  const host = await attachFeed(requests, stream.response, heartbeat);
+  stream.send();
+  await wait(0);
+  const queued = vi.getTimerCount();
+
+  deactivate();
+  await wait(10_000);
+
+  expect(queued).toBe(1);
+  expect(requests.map(request => request.signal.aborted)).toEqual([true]);
+  expect(host.posts).toEqual([]);
+});
+
+test('Orca deactivation cancels a queued reconnect', async () => {
+  const requests = [];
+  const host = await attachFeed(requests, unavailable, heartbeat);
+  const queued = vi.getTimerCount();
+
+  deactivate();
+  const remaining = vi.getTimerCount();
+  await wait(10_000);
+
+  expect([queued, remaining, requests.length]).toEqual([1, 0, 1]);
+  expect(host.posts).toEqual([]);
+});
 
 test('Orca dashboard decodes the binary session summary and authenticates its requests', async () => {
   const hosts = fixture.http.sessions.sessions.map(row => ({ ...row, tokens_saved_est: -1 }));

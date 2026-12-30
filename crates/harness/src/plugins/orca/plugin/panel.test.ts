@@ -28,6 +28,32 @@ const dashboard: Dashboard = {
   tokenStats: tokenStats({ scorer_tokens_est: 0 })
 }
 
+test('Opening the panel applies its deferred background update', async () => {
+  let rows = [skill]
+  const reads: string[] = []
+  const host = mockHost({
+    requests: {
+      'skill-issue.dashboard': dashboard,
+      'skill-issue.settings': { binary: 'skill-issue', setup: 'suggest' },
+      'skill-issue.session': () => { reads.push(rows[0].id); return rows }
+    }
+  })
+  const rendered = await mount(panel, { host, visible: false })
+  const updated = { type: 'Progress', label: 'Relevance 40%' }
+  rows = [{ ...skill, probability: 4000 }]
+
+  await rendered.post('skill-issue.changed', { focusChanged: false })
+  const hidden = rendered.find(updated)
+  const readsWhileHidden = reads.length
+  await rendered.setVisible(true)
+  const visible = rendered.find(updated)
+  await rendered.unmount()
+
+  assert.equal(hidden, null)
+  assert.equal(readsWhileHidden, 1)
+  assert.equal(visible?.props.value, 40)
+})
+
 test('The connected panel renders every native tab and opens read-only actions', async () => {
   const handoffUrl = `${dashboard.uiUrl}/#bootstrap=one-time-token`
   const host = mockHost({

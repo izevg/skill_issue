@@ -2,6 +2,7 @@
 
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { Profiler } from 'react';
 import { afterEach, expect, test, vi } from 'vitest';
 import Panel, { setup } from '../../../src/plugins/orca/plugin/src/panel.tsx';
 import { healthInfo, parseSessions, parseSkills, tokenStats } from '../../../src/plugins/orca/plugin/src/protocol.ts';
@@ -9,8 +10,16 @@ import producer from '../fixtures/producer-v1.json';
 import { Host, mountRequests } from './panel-host.jsx';
 
 const { http: fixture } = producer;
+const panelEvents = new Map();
+vi.mock('orca', async importOriginal => {
+  const host = await importOriginal();
+  return { ...host, plugin: { ...host.plugin, on: (event, handler) => {
+    panelEvents.set(event, handler);
+    return { dispose: () => panelEvents.delete(event) };
+  } } };
+});
 afterEach(cleanup);
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { panelEvents.clear(); vi.restoreAllMocks(); });
 
 function sampleDashboard(sessions = [], patch = {}) {
   return {
@@ -20,35 +29,47 @@ function sampleDashboard(sessions = [], patch = {}) {
   };
 }
 
-async function mountPanel(handlers) {
+async function mountPanel(handlers, { ctx = { subscriptions: [] }, onRender = () => undefined } = {}) {
   mountRequests({
     'skill-issue.settings': () => ({ binary: 'skill-issue', setup: 'suggest' }),
     ...handlers,
   });
-  render(<Host Panel={Panel} />);
-  await act(async () => setup({ subscriptions: [] }));
-  return userEvent.setup();
+  render(<Profiler id="Orca panel" onRender={onRender}><Host Panel={Panel} /></Profiler>);
+  await act(async () => setup(ctx));
+  return userEvent.setup({ delay: null, skipHover: true });
+}
+
+const panelChange = focusChanged => panelEvents.get('skill-issue.changed')({ focusChanged });
+const backgroundChange = () => panelChange(false);
+
+function livePanel() {
+  const [session] = parseSessions(fixture.sessions);
+  const [skill] = parseSkills(fixture.detail);
+  const snapshot = sampleDashboard([session]);
+  const dashboard = vi.fn().mockResolvedValue(snapshot);
+  const skills = vi.fn().mockResolvedValue([skill]);
+  return {
+    snapshot, session, skill, dashboard, skills,
+    handlers: { 'skill-issue.dashboard': dashboard, 'skill-issue.session': skills },
+  };
 }
 
 test('Orca panel renders live session counts and pins the explicitly selected child', async () => {
   const sessions = parseSessions(fixture.sessions);
   const child = sessions.findIndex(session => session.child === 'agent');
   const requests = [];
-  mountRequests({
+  const user = await mountPanel({
     'skill-issue.dashboard': () => ({ workspaceId: 'workspace', name: 'Fixture', sessions,
       worktrees: [], health: 'Scorer closed', metrics: 'Session metrics' }),
-    'skill-issue.settings': () => ({ binary: 'skill-issue', setup: 'suggest' }),
     'skill-issue.session': () => parseSkills(fixture.detail),
     'skill-issue.control': payload => { requests.push(payload); return 'Session skill updated.'; },
   });
-  render(<Host Panel={Panel} />);
-  await act(async () => setup({ subscriptions: [] }));
-  const user = userEvent.setup();
-  const picker = screen.getByRole('combobox', { name: 'Session' });
-  const before = screen.queryByRole('button', { name: 'Pin', exact: true });
+  const picker = screen.getByLabelText('Session');
+  const pin = { selector: 'button', exact: true };
+  const before = screen.queryByText('Pin', pin);
 
   await user.selectOptions(picker, 'session-' + child);
-  await user.click(await screen.findByRole('button', { name: 'Pin', exact: true }));
+  await user.click(await screen.findByText('Pin', pin));
 
   const expectedSaved = 'Session tokens saved: ' + sessions[child].saved;
   expect(before).toBeNull();
@@ -82,6 +103,110 @@ test('Orca refresh announces the request and updates the timestamp even without 
   expect(screen.queryByRole('status')).toBeNull();
   expect(screen.getByText(/Updated/).querySelector('time').dateTime).not.toBe(initial);
   expect(dashboard).toHaveBeenCalledTimes(2);
+});
+
+test('Orca background refresh keeps the loaded timestamp and actions available', async () => {
+  const { snapshot, dashboard, handlers } = livePanel();
+  const pending = Promise.withResolvers();
+  await mountPanel(handlers);
+  dashboard.mockReturnValue(pending.promise);
+
+  let completion;
+  await act(async () => { completion = backgroundChange(); });
+  const status = screen.queryByRole('status');
+  const timestamp = screen.getByText(/Updated/).querySelector('time');
+  const disabled = [
+    screen.getByRole('button', { name: 'Refresh' }).disabled,
+    screen.getByRole('combobox', { name: 'Session' }).disabled,
+    screen.getByRole('button', { name: 'Preview' }).disabled,
+    screen.getByRole('button', { name: 'Pin', exact: true }).disabled,
+    screen.getByRole('button', { name: 'Mute', exact: true }).disabled,
+  ];
+  await act(async () => { pending.resolve(snapshot); await completion; });
+
+  expect(status).toBeNull();
+  expect(timestamp).toBe(screen.getByText(/Updated/).querySelector('time'));
+  expect(disabled).toEqual([false, false, false, false, false]);
+});
+
+test('Orca recovers a missing dashboard silently on a background update', async () => {
+  const dashboard = vi.fn().mockResolvedValue(null);
+  const pending = Promise.withResolvers();
+  await mountPanel({ 'skill-issue.dashboard': dashboard });
+  dashboard.mockReturnValue(pending.promise);
+
+  let completion;
+  await act(async () => { completion = backgroundChange(); });
+  const spinner = screen.queryByRole('status');
+  const disabled = screen.getByRole('button', { name: 'Refresh' }).disabled;
+  await act(async () => { pending.resolve(sampleDashboard()); await completion; });
+
+  expect([spinner, disabled]).toEqual([null, false]);
+  expect(screen.getByRole('heading', { name: 'Fixture' }).textContent).toBe('Fixture');
+});
+
+test('Orca resets the current view and shows loading controls on a focus change', async () => {
+  const { dashboard, handlers } = livePanel();
+  const pending = Promise.withResolvers();
+  const user = await mountPanel(handlers);
+  await user.click(screen.getByRole('tab', { name: 'Worktrees' }));
+  dashboard.mockReturnValue(pending.promise);
+
+  let completion;
+  await act(async () => { completion = panelChange(true); });
+  const loading = {
+    spinner: screen.queryByRole('status')?.textContent,
+    disabled: screen.getByRole('button', { name: 'Refresh' }).disabled,
+    previousView: screen.queryByRole('tabpanel', { name: 'Worktrees' }),
+  };
+  await act(async () => {
+    pending.resolve(sampleDashboard([], { workspaceId: 'other-workspace', name: 'Other worktree' }));
+    await completion;
+  });
+
+  expect(loading).toEqual({ spinner: 'Refreshing status…', disabled: true, previousView: null });
+  expect(screen.getByRole('tabpanel', { name: 'Sessions' }).getAttribute('aria-label')).toBe('Sessions');
+});
+
+test('Orca skips rendering equivalent background payloads with reordered keys', async () => {
+  const { snapshot, skill, dashboard, skills, handlers } = livePanel();
+  const onRender = vi.fn();
+  await mountPanel(handlers, { onRender });
+  const reordered = value => Object.fromEntries(Object.entries(value).reverse());
+  dashboard.mockResolvedValue(reordered(snapshot));
+  skills.mockResolvedValue([reordered(skill)]);
+  onRender.mockClear();
+
+  await act(backgroundChange);
+
+  expect(onRender).toHaveBeenCalledTimes(0);
+});
+
+test('Orca displays updated counts and skills after background sync', async () => {
+  const { session, skill, dashboard, skills, handlers } = livePanel();
+  await mountPanel(handlers);
+  dashboard.mockResolvedValue(sampleDashboard([{ ...session, counts: { ...session.counts, delivered: 8 } }]));
+  skills.mockResolvedValue([{ ...skill, id: 'updated-skill' }]);
+
+  await act(backgroundChange);
+
+  expect(screen.getByText(/Delivered 8 · Recommended/).textContent).toContain('Delivered 8');
+  expect(screen.getByText('updated-skill').textContent).toBe('updated-skill');
+});
+
+test('Orca keeps the last loaded snapshot visible when a background request fails', async () => {
+  const { session, skill, dashboard, skills, handlers } = livePanel();
+  await mountPanel(handlers);
+  dashboard.mockResolvedValue(sampleDashboard([{ ...session, counts: { ...session.counts, delivered: 8 } }]));
+  skills.mockRejectedValue(new Error('Session unavailable'));
+  const previousCounts = screen.getByText(/Delivered 0 · Recommended/);
+  const previousSkill = screen.getByText(skill.id);
+
+  await act(backgroundChange);
+
+  expect(screen.getByText(/Delivered 0 · Recommended/)).toBe(previousCounts);
+  expect(screen.getByText(skill.id)).toBe(previousSkill);
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 
 test('Orca explains how to start tracking sessions and shows only known accounting values', async () => {
@@ -201,7 +326,8 @@ test('Orca switches to a sibling worktree, returns to focused, and scores a live
   const backButton = screen.getByRole('button', { name: 'Back to focused' });
   await user.click(backButton);
   const backAfterReturn = screen.queryByRole('button', { name: 'Back to focused' });
-  await user.type(screen.getByRole('textbox', { name: 'Prompt' }), 'animate svg icon');
+  await user.click(screen.getByRole('textbox', { name: 'Prompt' }));
+  await user.paste('animate svg icon');
   await user.click(screen.getByRole('button', { name: 'Score prompt' }));
 
   expect(backAfterReturn).toBeNull();
