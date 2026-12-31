@@ -242,6 +242,43 @@ fn an_empty_uninstall_reports_no_plans() -> TestResult {
 }
 
 #[test]
+fn uninstall_all_dry_run_reports_multiple_installed_harness_plans() -> TestResult {
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let project = temp.path();
+    let env = setup_env(project);
+    fs::create_dir_all(project.join("home"))?;
+    let antigravity = HarnessId::Antigravity;
+    let scope = Scope::Project;
+    install(&codex_setup(&env, project)?)?;
+    install(&plan_setup(
+        &env,
+        project,
+        antigravity,
+        scope,
+        &Program::new("skill-issue")?,
+    )?)?;
+    let codex_plan = plan_uninstall(&env, project, HarnessId::Codex, scope, false)?;
+    let agy_plan = plan_uninstall(&env, project, antigravity, scope, false)?;
+    let expected_ids = [Some(codex_plan.plan_id()), Some(agy_plan.plan_id())];
+    let args = uninstall_args(&["--dry-run"])?;
+
+    // Act
+    let output = checked(uninstall_in(args, &env, project))?;
+    let value = report(output)?;
+    let plans = value["plans"]
+        .as_array()
+        .ok_or("Expected uninstall plans")?;
+    let plan_ids: Vec<_> = plans.iter().map(|plan| plan["plan_id"].as_str()).collect();
+
+    // Assert
+    assert_eq!(value["schema_version"], "1");
+    assert_eq!(value["applied"], false);
+    assert_eq!(plan_ids, expected_ids);
+    Ok(())
+}
+
+#[test]
 fn confirmed_uninstall_applies_the_selected_plan() -> TestResult {
     // Arrange
     let temp = tempfile::tempdir()?;

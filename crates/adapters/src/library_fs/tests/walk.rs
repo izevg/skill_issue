@@ -11,6 +11,21 @@ fn code<T>(result: Result<T, ApplicationError>) -> Option<&'static str> {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_walk_reports_a_missing_target_without_a_symlink_escape() -> TestResult {
+    // Arrange
+    let dir = tempfile::tempdir()?;
+    let root = Node::anchor(dir.path())?;
+
+    // Act
+    let result = resolve(root, "missing");
+
+    // Assert
+    assert_eq!(code(result), Some("BROKEN_SYMLINK"));
+    Ok(())
+}
+
 #[test]
 fn file_read_enforces_the_size_limit_without_truncation() -> TestResult {
     // Arrange
