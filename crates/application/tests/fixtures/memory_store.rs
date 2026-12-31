@@ -13,8 +13,8 @@ use skill_issue_application::ports::{
     LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit,
     LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission, PostDebitRequest,
     PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest, RetrievalSkill,
-    ScopedSkillRoot, ScoredTurnCommit, SessionSnapshot, SkippedTurnCommit, StateStorePort,
-    StoreHealth,
+    ScopedSkillRoot, ScoredTurnCommit, SessionSnapshot, SkillIssueRecord, SkippedTurnCommit,
+    StateStorePort, StoreHealth,
 };
 use skill_issue_domain::breaker::BreakerState;
 use skill_issue_domain::governor::TouchSet;
@@ -44,6 +44,7 @@ pub struct MemoryStore {
     pub skills: RefCell<Vec<IndexedSkillRecord>>,
     pub list_eligible_calls: RefCell<usize>,
     pub roots: RefCell<Vec<ScopedSkillRoot>>,
+    pub issues: RefCell<Vec<SkillIssueRecord>>,
     pub evidence: EvidenceTable,
     pub debounce: Routes<SessionRef, Result<Option<DebounceMark>, ApplicationError>>,
     pub debounce_calls: RefCell<Vec<SessionRef>>,
@@ -303,6 +304,19 @@ impl StateStorePort for MemoryStore {
         expected_revision: u64,
     ) -> Result<Vec<LexicalCandidateHit>, ApplicationError> {
         self.lexical_reply(project_root, query, expected_revision, RetrievalMode::Pull)
+    }
+
+    fn list_skill_issues(
+        &self,
+        scope_root_id: Option<&str>,
+    ) -> Result<Vec<SkillIssueRecord>, ApplicationError> {
+        Ok(self
+            .issues
+            .borrow()
+            .iter()
+            .filter(|row| scope_root_id.is_none_or(|scope| row.scope_root_id == scope))
+            .cloned()
+            .collect())
     }
 
     fn load_skill_record(

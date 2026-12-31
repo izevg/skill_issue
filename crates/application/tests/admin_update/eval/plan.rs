@@ -1,5 +1,5 @@
 use super::*;
-use skill_issue_application::admin::run_parity_case;
+use skill_issue_application::admin::{ParityCaseResult, run_parity_case};
 use skill_issue_application::ports::{ScorerChunkResult, ScorerWireOutcome};
 use skill_issue_domain::governor::CachedObservation;
 
@@ -199,6 +199,34 @@ fn stale_catalog_publish_during_large_eval_shortlist_fails_without_posting() -> 
         Err(ApplicationError::SessionBindingConflict(
             "Catalog revision changed".into()
         ))
+    );
+    assert_eq!(f.scorer.total_posts(), 0);
+    Ok(())
+}
+
+#[test]
+fn baseline_case_ranks_only_keyword_matches_with_the_scorer_disabled() -> Result<(), String> {
+    // Arrange
+    let mut f = EvalFixture::new(3)?;
+    f.cfg.global.scorer_enabled = false;
+    let case = ParityCaseRequest {
+        query: "skill-001".into(),
+        arm: EvalArmMode::BaselineE1,
+        ..sample_cases().remove(0)
+    };
+
+    // Act
+    let output = run_parity_case(&f.deps(), &case);
+
+    // Assert
+    assert_eq!(
+        output,
+        Ok(ParityCaseResult {
+            ranked_skill_ids: vec!["skill-001".into()],
+            arm: EvalArmMode::BaselineE1,
+            case_id: case.case_id,
+            posts_sent: 0,
+        })
     );
     assert_eq!(f.scorer.total_posts(), 0);
     Ok(())
