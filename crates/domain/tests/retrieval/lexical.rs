@@ -274,3 +274,4 @@ fn topic_drift_tokenizer_remains_strictly_isolated_on_surface_tokens() {
     assert_eq!(ru_drift, 10_000);
     assert_eq!(same_drift, 0);
 }
+mod boundaries;

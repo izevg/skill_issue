@@ -109,6 +109,30 @@ fn rational_exact_half_tie_rounds_up() -> Result<(), DomainError> {
 }
 
 #[test]
+fn rational_fraction_below_half_does_not_round_up() {
+    // Arrange
+    let (numerator, denominator) = (1, 30_000);
+
+    // Act
+    let bps = quantize_rational_bps(numerator, denominator);
+
+    // Assert
+    assert_eq!(bps, Ok(0));
+}
+
+#[test]
+fn decimal_rejects_whitespace_before_the_number() {
+    // Arrange
+    let lexeme = " 0.25";
+
+    // Act
+    let actual = quantize_json_decimal_bps(lexeme);
+
+    // Assert
+    assert_eq!(actual, Err(DomainError::InvalidDecimal(lexeme.into())));
+}
+
+#[test]
 fn json_decimal_0_64995_rounds_half_up_to_6500() -> Result<(), DomainError> {
     // Arrange
     let lexeme = "0.64995";

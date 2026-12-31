@@ -1,3 +1,5 @@
+mod checkpoints;
+mod generations;
 mod retirement;
 
 use super::require_applied;

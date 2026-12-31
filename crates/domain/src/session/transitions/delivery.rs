@@ -183,7 +183,7 @@ fn terminal_checks_pass(
 fn catalog_available_for(catalog: &ActiveCatalog, target: &SessionRef, key: &SkillKey) -> bool {
     catalog
         .active_winner(&target.scope.project_root, &key.skill_id)
-        .is_some_and(|cat| cat.available && cat.key == *key)
+        .is_some_and(|cat| cat.key == *key)
 }
 
 impl SessionRegistry {

@@ -139,9 +139,6 @@ fn parse_rfc8259_mantissa(mantissa: &str, full: &str) -> Result<(Vec<u8>, i128),
 }
 
 fn parse_json_decimal(lexeme: &str) -> Result<DecimalParts, DomainError> {
-    if lexeme.is_empty() || lexeme.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err(DomainError::InvalidDecimal(lexeme.to_string()));
-    }
     let (negative, rest) = match lexeme.strip_prefix('-') {
         Some(s) => (true, s),
         None => (false, lexeme),

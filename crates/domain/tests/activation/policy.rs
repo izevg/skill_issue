@@ -7,7 +7,7 @@ use skill_issue_domain::activation::{
 };
 use skill_issue_domain::identity::is_valid_session_token;
 
-fn cand(scope: &str, id: &str, score: u16, priority: u16) -> Candidate {
+pub(super) fn cand(scope: &str, id: &str, score: u16, priority: u16) -> Candidate {
     Candidate {
         scope_root_id: scope.to_string(),
         skill_id: id.to_string(),

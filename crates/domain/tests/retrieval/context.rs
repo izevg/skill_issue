@@ -1,5 +1,6 @@
 use skill_issue_domain::retrieval::{
-    ApprovedContext, JudgeContextInput, JudgeStateError, pack_judge_state, redact_secrets,
+    ApprovedContext, JudgeContextInput, JudgeStateError, pack_judge_state,
+    pack_judge_state_with_signals, redact_secrets,
 };
 
 #[test]
@@ -253,3 +254,121 @@ unchanged_redaction_case!(
     "Bearer , continuing"
 );
 unchanged_redaction_case!(bearer_after_underscore_is_preserved, "fake_bearer word");
+unchanged_redaction_case!(
+    beginning_marker_without_key_label_stays_visible,
+    "BEGIN SECTION\nsafe"
+);
+
+#[test]
+fn dialogue_budget_keeps_the_newest_complete_turn() {
+    // Arrange
+    let (req, role, latest) = boundary_bodies(65);
+    let old = "o".repeat(65);
+    let turns = [old.as_str(), latest.as_str()];
+    let input = budget_input(&req, &role, &turns);
+    let (role, req) = fixed_sections();
+    let expected = format!("{role}\n\nRECENT DIALOGUE:\n{latest}\n\n{req}");
+
+    // Act
+    let result = pack_judge_state(&input);
+
+    // Assert
+    assert_eq!(result, Ok(expected));
+}
+
+#[test]
+fn dialogue_reserves_separator_for_a_lone_request() {
+    // Arrange
+    let request = "r".repeat(483);
+    let turn = "d".repeat(482);
+    let turns = [turn.as_str()];
+    let input = budget_input(&request, "", &turns);
+
+    // Act
+    let result = pack_judge_state(&input);
+
+    // Assert
+    assert_eq!(result, Ok(format!("CURRENT REQUEST:\n{request}")));
+}
+
+#[test]
+fn role_receives_unused_request_space_plus_its_fractional_budget() {
+    // Arrange
+    let request = "r".repeat(458);
+    let role = "p".repeat(500);
+    let input = JudgeContextInput {
+        state_max_chars: 1_051,
+        ..budget_input(&request, &role, &[])
+    };
+    let side = "p".repeat(201);
+    let expected = format!("AGENT ROLE:\n{side} … {side}\n\nCURRENT REQUEST:\n{request}");
+
+    // Act
+    let result = pack_judge_state(&input);
+
+    // Assert
+    assert_eq!(result, Ok(expected));
+}
+
+macro_rules! signal_budget_case {
+    ($name:ident, $dialogue_chars:literal, $suffix:literal, $used_mask:literal) => {
+        #[test]
+        fn $name() {
+            // Arrange
+            let (req, role, turn) = boundary_bodies($dialogue_chars);
+            let turns = [turn.as_str()];
+            let mut input = budget_input(&req, &role, &turns);
+            input.approved.allow_read_signals = true;
+            input.approved.read_domain_mask = (1 << 63) | 1;
+            let (role, req) = fixed_sections();
+            let expected = format!("{role}\n\nRECENT DIALOGUE:\n{turn}\n\n{req}{}", $suffix);
+
+            // Act
+            let result = pack_judge_state_with_signals(&input);
+
+            // Assert
+            assert_eq!(result, Ok((expected, $used_mask)));
+        }
+    };
+}
+
+#[test]
+fn dialogue_only_state_uses_its_entire_budget_without_a_section_gap() {
+    // Arrange
+    let older = "o".repeat(382);
+    let newer = "n".repeat(600);
+    let turns = [older.as_str(), newer.as_str()];
+    let input = budget_input("", "", &turns);
+    let expected = format!("RECENT DIALOGUE:\n{older}\n{newer}");
+
+    // Act
+    let actual = pack_judge_state(&input);
+
+    // Assert
+    assert_eq!(actual, Ok(expected));
+}
+
+#[test]
+fn pem_redaction_runs_until_the_full_end_marker() {
+    // Arrange
+    let raw = "before\n-----BEGIN PRIVATE KEY-----\nEND metadata\nsynthetic material\n-----END PRIVATE KEY-----\nafter";
+
+    // Act
+    let actual = redact_secrets(raw, &[]);
+
+    // Assert
+    assert_eq!(actual, "before\n[REDACTED_KEY]\nafter");
+}
+
+signal_budget_case!(
+    read_signal_fits_at_exact_budget,
+    109,
+    "\n\nREAD DOMAINS: rust",
+    1
+);
+signal_budget_case!(
+    read_signal_omitted_when_one_character_over_budget,
+    110,
+    "",
+    0
+);

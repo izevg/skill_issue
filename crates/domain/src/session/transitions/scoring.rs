@@ -23,7 +23,7 @@ use crate::governor::touch_set::{
 fn active_winner_matches(catalog: &ActiveCatalog, target: &SessionRef, key: &SkillKey) -> bool {
     catalog
         .active_winner(&target.scope.project_root, &key.skill_id)
-        .is_some_and(|entry| entry.available && entry.key == *key)
+        .is_some_and(|entry| entry.key == *key)
 }
 
 fn valid_candidates(catalog: &ActiveCatalog, target: &SessionRef, turn: ScoredTurn<'_>) -> bool {
