@@ -157,9 +157,6 @@ fn has_delimited_segments(
     allow_empty_edges: bool,
     seg_ok: impl Fn(&str) -> bool,
 ) -> bool {
-    if !allow_empty_edges && (lower.starts_with(sep) || lower.ends_with(sep)) {
-        return false;
-    }
     let mut count = 0usize;
     for seg in lower.split(sep) {
         if seg.is_empty() {

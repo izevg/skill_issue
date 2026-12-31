@@ -61,11 +61,10 @@ pub fn reduce_batch_outcomes(outcomes: &[BatchChunkOutcome]) -> BatchReduction {
         return BatchReduction::BadResponse;
     }
     let mut best_fatal = None;
-    let mut valid = 0_usize;
     let mut bad = 0_usize;
     for &outcome in outcomes {
         match outcome {
-            BatchChunkOutcome::Valid => valid += 1,
+            BatchChunkOutcome::Valid => {}
             BatchChunkOutcome::BadChunk => bad += 1,
             other => update_fatal(&mut best_fatal, other),
         }
@@ -75,7 +74,7 @@ pub fn reduce_batch_outcomes(outcomes: &[BatchChunkOutcome]) -> BatchReduction {
     }
     if bad == 0 {
         BatchReduction::Complete
-    } else if valid > 0 && bad * 2 < outcomes.len() {
+    } else if bad * 2 < outcomes.len() {
         BatchReduction::PartialBatch
     } else {
         BatchReduction::BadResponse

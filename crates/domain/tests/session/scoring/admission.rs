@@ -1,10 +1,110 @@
-use super::{candidate_input, compact, require_applied, reserve_first, scored, setup_scoring};
+use super::{
+    candidate_input, compact, eligible, require_applied, reserve_first, scored, setup_scoring,
+};
 use skill_issue_domain::DomainError;
 use skill_issue_domain::activation::PolicyParams;
+use skill_issue_domain::governor::TouchSet;
 use skill_issue_domain::session::{
-    ActiveCatalog, EventReceipt, ScoredTurn, ScoredTurnOutcome, SessionRef, TransitionOutcome,
-    TurnReservation,
+    ActiveCatalog, EventReceipt, ScoredTurn, ScoredTurnOutcome, SessionRef, SkippedTurn,
+    TransitionOutcome, TurnReservation,
 };
+
+#[test]
+fn prompt_reservation_rejects_the_inclusive_replay_watermark() -> Result<(), DomainError> {
+    // Arrange
+    let (mut registry, target, _) = setup_scoring()?;
+    registry.prune_before(skill_issue_domain::session::PRUNE_HORIZON_MS + 1_500);
+
+    // Act
+    let result = registry.reserve_turn(&target, "p1", "d1", 1_500, 1_501);
+
+    // Assert
+    assert_eq!(result, None);
+    Ok(())
+}
+
+#[test]
+fn skipped_turn_cannot_finalize_a_different_reservation_sequence() -> Result<(), DomainError> {
+    // Arrange
+    let (mut registry, target, _) = setup_scoring()?;
+    let seq = reserve_first(&mut registry, &target)?;
+    let skip = SkippedTurn {
+        prompt_id: "p1",
+        turn_seq: seq + 1,
+        topic_reset: false,
+        event_ts_ms: 1_600,
+        now_ms: 1_600,
+    };
+
+    // Act
+    let actual = registry.apply_turn_skipped(&target, skip);
+
+    // Assert
+    assert_eq!(actual, TransitionOutcome::NoOp);
+    Ok(())
+}
+
+#[test]
+fn scored_turn_preserves_new_weak_touches_outside_its_snapshot() -> Result<(), DomainError> {
+    // Arrange
+    let (mut registry, target, key) = setup_scoring()?;
+    let seq = reserve_first(&mut registry, &target)?;
+    registry.record_touch(
+        &target,
+        TouchSet {
+            strong: 0,
+            weak: 0b0011,
+        },
+        1_600,
+        1_600,
+    );
+    let focus = registry
+        .snapshot_focus(&target, 1_650)
+        .ok_or(DomainError::EmptyField("fixture snapshot"))?;
+    registry.record_touch(
+        &target,
+        TouchSet {
+            strong: 0,
+            weak: 0b0100,
+        },
+        1_700,
+        1_700,
+    );
+    let inputs = [candidate_input(&key, eligible())];
+    let turn = ScoredTurn {
+        focus: Some(&focus),
+        used_weak_mask: 0b0101,
+        consume_focus: true,
+        ..scored(&inputs, 1_800)
+    };
+
+    // Act
+    let outcome = registry.apply_turn_scored(&target, "p1", seq, turn);
+    let weak = registry
+        .snapshot_focus(&target, 1_900)
+        .map(|snapshot| snapshot.weak());
+
+    // Assert
+    assert!(matches!(outcome, ScoredTurnOutcome::Applied(_)));
+    assert_eq!(weak, Some(0b0110));
+    Ok(())
+}
+
+#[test]
+fn scoring_requires_current_fingerprint_for_known_skill() -> Result<(), DomainError> {
+    // Arrange
+    let (mut registry, target, _) = setup_scoring()?;
+    let seq = reserve_first(&mut registry, &target)?;
+    let stale = skill_issue_domain::session::SkillKey::new("global", "rust", "v0");
+    let inputs = [candidate_input(&stale, eligible())];
+
+    // Act
+    let actual = registry.apply_turn_scored(&target, "p1", seq, scored(&inputs, 1_600));
+
+    // Assert
+    assert_eq!(actual, ScoredTurnOutcome::NoOp);
+    Ok(())
+}
 
 macro_rules! replay_case {
     ($test:ident, $prompt:literal, $digest:literal, $stamp:literal, $expected:expr) => {

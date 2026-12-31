@@ -4,6 +4,8 @@ use skill_issue_domain::retrieval::{
     build_fts_terms, normalize_lexical_scores, scoped_bm25_score, select_shortlist, tokenize_query,
 };
 
+mod scoring;
+
 fn item(scope: &str, id: &str, lex_bps: u16) -> ShortlistCandidate {
     ShortlistCandidate {
         scope_root_id: scope.to_string(),

@@ -207,19 +207,12 @@ pub fn topic_drift_bps(current: &BTreeSet<String>, previous: Option<&BTreeSet<St
     let Some(prev) = previous else {
         return 10_000;
     };
-    if current.is_empty() && prev.is_empty() {
+    let union_len = current.union(prev).count() as u128;
+    if union_len == 0 {
         return 0;
     }
-    if current.is_empty() || prev.is_empty() {
-        return 10_000;
-    }
-    let union_len = current.union(prev).count();
-    let inter_len = current.intersection(prev).count();
-    let diff = union_len.saturating_sub(inter_len);
-    let num = 2_usize
-        .saturating_mul(10_000)
-        .saturating_mul(diff)
-        .saturating_add(union_len);
-    let bps = num / (2 * union_len);
-    u16::try_from(bps.min(10_000)).unwrap_or(10_000)
+    let inter_len = current.intersection(prev).count() as u128;
+    let diff = union_len - inter_len;
+    let bps = (20_000 * diff + union_len) / (2 * union_len);
+    u16::try_from(bps).unwrap_or(10_000)
 }

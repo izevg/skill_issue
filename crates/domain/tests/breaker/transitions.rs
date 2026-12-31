@@ -1,9 +1,80 @@
 use skill_issue_domain::DomainError;
 use skill_issue_domain::breaker::{
     BatchChunkOutcome, BatchReduction, BreakerMode, BreakerParams, BreakerState, CompletionOutcome,
-    FailureClass, TripOrigin, allow_request, claim_probe, complete_fenced, record_failure,
-    record_http_429, record_success, reduce_batch_outcomes,
+    FailureClass, ProbeLease, TripOrigin, allow_request, claim_probe, complete_fenced,
+    record_failure, record_http_429, record_success, reduce_batch_outcomes,
 };
+
+fn probe_state() -> BreakerState {
+    BreakerState {
+        mode: BreakerMode::HalfOpen(ProbeLease {
+            owner: "probe-a".into(),
+            epoch: 2,
+            lease_until_ms: 5_000,
+        }),
+        epoch: 2,
+        ..BreakerState::closed()
+    }
+}
+
+macro_rules! admission_at {
+    ($name:ident, $now:literal, $expected:literal) => {
+        #[test]
+        fn $name() {
+            // Arrange
+            let state = probe_state();
+
+            // Act
+            let allowed = allow_request(&state, $now);
+
+            // Assert
+            assert_eq!(allowed, $expected);
+        }
+    };
+}
+
+admission_at!(half_open_admits_requests_after_lease_expiry, 5_001, true);
+admission_at!(half_open_denies_requests_at_lease_expiry, 5_000, false);
+
+#[test]
+fn half_open_assigns_the_next_epoch_after_lease_expiry() {
+    // Arrange
+    let state = probe_state();
+    let params = BreakerParams::default();
+
+    // Act
+    let actual = claim_probe(&state, params, "probe-b", 5_001).map(|next| next.mode);
+
+    // Assert
+    assert_eq!(
+        actual,
+        Some(BreakerMode::HalfOpen(ProbeLease {
+            owner: "probe-b".into(),
+            epoch: 3,
+            lease_until_ms: 15_001,
+        }))
+    );
+}
+
+macro_rules! stale_completion {
+    ($name:ident, $owner:literal, $epoch:literal, $now:literal) => {
+        #[test]
+        fn $name() {
+            // Arrange
+            let state = probe_state();
+
+            // Act
+            let actual = record_success(&state, Some($owner), $epoch, $now);
+
+            // Assert
+            assert_eq!(actual, None);
+        }
+    };
+}
+
+stale_completion!(completion_requires_the_lease_owner, "probe-b", 2, 5_000);
+stale_completion!(completion_requires_the_lease_epoch, "probe-a", 1, 5_000);
+stale_completion!(completion_requires_an_unexpired_lease, "probe-a", 2, 5_001);
 
 fn open_with(
     params: BreakerParams,

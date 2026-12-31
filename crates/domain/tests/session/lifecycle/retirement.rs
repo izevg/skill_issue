@@ -1,7 +1,8 @@
 use super::started_registry;
 use skill_issue_domain::DomainError;
 use skill_issue_domain::session::{
-    EventReceipt, PRUNE_HORIZON_MS, SESSION_RETIRE_TTL_MS, TransitionOutcome,
+    EventReceipt, NativeOriginKey, PRUNE_HORIZON_MS, PendingNativeOrigin, SESSION_RETIRE_TTL_MS,
+    TerminalClass, TransitionOutcome,
 };
 
 fn receipt(generation: u64, source: &str) -> EventReceipt {
@@ -80,6 +81,7 @@ fn retirement_rejects_event_at_replay_watermark() -> Result<(), DomainError> {
 
 #[test]
 fn retirement_removes_only_retired_session_records() -> Result<(), DomainError> {
+    // Arrange
     let (mut registry, target) = started_registry("s1")?;
     let (other_registry, other) = started_registry("s2")?;
     registry.sessions.extend(other_registry.sessions);
@@ -91,13 +93,37 @@ fn retirement_removes_only_retired_session_records() -> Result<(), DomainError> 
         .reserve_turn(&other, "first", "digest", 1_500, 1_500)
         .ok_or(DomainError::EmptyField("remaining session reservation"))?;
     let other_reservation = (other.key.clone(), 1, "first".into());
+    let removed_origin = NativeOriginKey {
+        session: target.key.clone(),
+        generation: 1,
+        tool_id: "native-read".into(),
+    };
+    let kept_origin = NativeOriginKey {
+        session: other.key,
+        ..removed_origin.clone()
+    };
+    let terminal = PendingNativeOrigin {
+        invocation_id: 9,
+        terminal: Some(TerminalClass::FullSuccess),
+    };
+    registry.pending_native_origins.extend([
+        (removed_origin, terminal.clone()),
+        (kept_origin.clone(), terminal),
+    ]);
     let expire_at = 1_500 + SESSION_RETIRE_TTL_MS;
 
+    // Act
     let result = registry.retire_session(&target, receipt(1, "retire"), expire_at, expire_at);
     let reservation_keys = registry.reservations.into_keys().collect::<Vec<_>>();
+    let origin_keys = registry
+        .pending_native_origins
+        .into_keys()
+        .collect::<Vec<_>>();
 
+    // Assert
     assert_eq!(result, TransitionOutcome::Applied);
     assert_eq!(registry.receipts, other_registry.receipts);
     assert_eq!(reservation_keys, [other_reservation]);
+    assert_eq!(origin_keys, [kept_origin]);
     Ok(())
 }

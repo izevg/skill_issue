@@ -1,4 +1,7 @@
 mod admission;
+mod emissions;
+mod observations;
+mod reentry;
 
 use super::{compact, require_applied, setup_started_registry as setup_scoring};
 use skill_issue_domain::DomainError;
@@ -184,6 +187,7 @@ fn compaction_rejects_replay_of_reserved_prompt_in_prior_generation() -> Result<
 fn scored_push_consumes_only_used_snapshot_bits_and_preserves_concurrent_touches()
 -> Result<(), DomainError> {
     use skill_issue_domain::governor::map_workspace_path;
+    // Arrange
     let (mut reg, target, key) = setup_scoring()?;
     let seq = reserve_first(&mut reg, &target)?;
     let rust = map_workspace_path("src/lib.rs");
@@ -196,16 +200,18 @@ fn scored_push_consumes_only_used_snapshot_bits_and_preserves_concurrent_touches
     let inputs = [candidate_input(&key, eligible())];
     let turn = ScoredTurn {
         focus: Some(&focus),
-        used_strong_mask: rust.strong,
+        used_strong_mask: rust.strong | sql.strong,
         consume_focus: true,
         ..scored(&inputs, 1_800)
     };
 
+    // Act
     let result = reg.apply_turn_scored(&target, "p1", seq, turn);
     let remaining = reg
         .snapshot_focus(&target, 1_900)
         .map(|snapshot| snapshot.strong());
 
+    // Assert
     assert!(matches!(result, ScoredTurnOutcome::Applied(_)));
     assert_eq!(remaining, Some(sql.strong));
     Ok(())
