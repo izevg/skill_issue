@@ -191,8 +191,8 @@ test('installed T3 preview hands off once and controls a real session from Chrom
   expect(unauthenticated.status()).toBe(401);
   expect(Object.hasOwn(denied, 'sessions')).toBe(false);
   expect(savings).toEqual([
-    { width: 320, percent: '-960.0%', fits: true },
-    { width: 816, percent: '-960.0%', fits: true },
+    { width: 320, percent: '-130.0%', fits: true },
+    { width: 816, percent: '-130.0%', fits: true },
   ]);
   expect(library.routingReason).toBe('required_match');
   expect(library.preview).toBe(skillSource);

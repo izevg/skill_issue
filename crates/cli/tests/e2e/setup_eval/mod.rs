@@ -221,6 +221,13 @@ fn replay_runs_duplicate_suppression_through_the_runtime() -> TestResult {
     let report = json_response(&result)?;
 
     // Assert
+    let metrics = &report["cases"][0]["metrics"];
+    let baseline = metrics["static_baseline_est"]
+        .as_i64()
+        .ok_or("replay static baseline")?;
+    let frame = metrics["runtime_recommendations_est"]
+        .as_i64()
+        .ok_or("replay recommendation tokens")?;
     assert_eq!(result.status.code(), Some(0));
     assert_eq!(report["passed"], 1);
     assert_eq!(
@@ -228,5 +235,10 @@ fn replay_runs_duplicate_suppression_through_the_runtime() -> TestResult {
         true
     );
     assert_eq!(report["cases"][0]["events"][1]["scorer_calls_delta"], 0);
+    assert!(baseline > 0);
+    assert_eq!(
+        metrics["net_tokens_saved_est"].as_i64(),
+        Some(baseline - frame)
+    );
     Ok(())
 }

@@ -1,6 +1,6 @@
 use skill_issue_adapters::sqlite_store::{FeedReplay, StateEvent, session_primary_key};
 use skill_issue_application::ports::{
-    LifecycleCommitOutcome, LifecycleTransition, SessionEventMeta, StateStorePort,
+    LifecycleCommitOutcome, LifecycleTransition, RuntimeTelemetry, SessionEventMeta, StateStorePort,
 };
 use skill_issue_domain::{governor::TouchSet, session::SessionRef};
 
@@ -29,6 +29,17 @@ fn session_dashboard_projects_live_scoring_and_savings_without_crossing_fork_sco
     let in_flight = store.read_ui_snapshot()?;
     clock.set(10_024);
     let decision = scored_turn::accepted(&store, &turn)?;
+    store.record_telemetry(
+        Some(&parent),
+        RuntimeTelemetry::LoadedSkill { tokens_est: 240 },
+    )?;
+    store.record_telemetry(
+        Some(&parent),
+        RuntimeTelemetry::ScorerCall {
+            latency_ms: 15,
+            tokens_est: 90,
+        },
+    )?;
     let after = store.read_ui_snapshot()?;
     let only_parent = store.read_ui_dashboard("/project", Some(&parent_pk))?;
     let only_child = store.read_ui_dashboard("/project", Some(&child_pk))?;

@@ -8,7 +8,13 @@
 
 Documentation for **skill-issue**: continuous dynamic skill activation for AI coding agents.
 
-Browse the published [Documentation Site](https://izevg.github.io/skill_issue/), or start from the [README](../README.md) (or the [Russian overview](ru/overview.md)) for installation, quick start, shipped `v0.1.0` capabilities, and measured offline Stage 1 benchmark results.
+Browse the published [Documentation Site](https://izevg.github.io/skill_issue/), or start from the [README](../README.md) (or the [Russian overview](ru/overview.md)) for installation, quick start, shipped `v0.1.0` capabilities, honest applicability trade-offs, and measured offline Stage 1 benchmark results.
+
+<div align="center">
+
+<img src="assets/demo.gif" width="960" alt="Live skill-issue run: SessionStart token, UserPromptSubmit recommendation, unbound MCP load_skill delivery confirmation over loopback SSE, topic shift with duplicate suppression, and Governance health">
+
+</div>
 
 ## Repository documentation map
 
@@ -22,7 +28,7 @@ Browse the published [Documentation Site](https://izevg.github.io/skill_issue/),
 | [`benchmarks/`](benchmarks/phase2-retrieval-benchmark.md) | [Phase 2 Retrieval Benchmark](benchmarks/phase2-retrieval-benchmark.md), [Methodology](benchmarks/methodology.md), [Replay Scenarios](benchmarks/replay-scenarios.md), [Parity Protocol](benchmarks/parity-protocol.md) | Measured offline Stage 1 EN/RU retrieval benchmark, cold CLI latency/RSS, and evaluation protocol |
 | [`recipes/`](recipes/) | [Formal Verification](recipes/formal-verification.md), [Anti-Slop](recipes/anti-slop.md), [Testing & Mutants](recipes/testing-and-mutants.md), [Gitflow & Releases](recipes/gitflow-and-release.md) | Binding engineering recipes for formal proofs, anti-slop, testing, sharded mutation testing, and releases |
 | [`research/`](research/h2-2026-sota.md) | [H2 2026 SOTA](research/h2-2026-sota.md), [External Systems Audit](research/external-systems-audit.md), [Algorithmic Deltas](research/algorithmic-deltas.md) | Literature review, prior-art comparisons, and algorithmic design trade-offs |
-| [`assets/`](assets/) | [`banner.svg`](assets/banner.svg), [`icon.svg`](assets/icon.svg), [`icon.png`](assets/icon.png) | Brand assets for README, mdBook favicon, companion UI, VS Code/Cursor, and Orca plugin |
+| [`assets/`](assets/) | [`banner.svg`](assets/banner.svg), [`demo.gif`](assets/demo.gif), [`icon.svg`](assets/icon.svg), [`icon.png`](assets/icon.png) | Brand and demo assets for README, mdBook docs site, companion UI, VS Code/Cursor, and Orca plugin |
 | [`ru/`](ru/) | [Обзор на русском](ru/overview.md) | Russian overview |
 
 ## Engineering recipes

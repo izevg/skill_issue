@@ -34,6 +34,16 @@ It ships as one static Rust binary (`skill-issue`, Rust edition 2024) with embed
 - **Pull (stdio MCP and CLI JSON):** delivers the full, unmodified original `SKILL.md` and linked resources (`references/`, `scripts/`, `assets/`) when the agent loads a skill, and records confirmed delivery so the same `(skill_id, version)` is not recommended again in the active context generation.
 - **Zero project-local config files:** all user settings and per-project tightening-only overrides live centrally in `~/.config/skill-issue/config.toml` (`$XDG_CONFIG_HOME/skill-issue/config.toml` on Unix/macOS; `%APPDATA%\skill-issue\config.toml`, fallback `%LOCALAPPDATA%\skill-issue\config.toml`, on Windows). `skill-issue` never creates, writes, or reads a config file inside your repositories.
 
+## Live demo
+
+<div align="center">
+
+<img src="docs/assets/demo.gif" width="960" alt="Live skill-issue run: SessionStart token, UserPromptSubmit recommendation, unbound MCP load_skill delivery confirmation over loopback SSE, topic shift with duplicate suppression, and Governance health">
+
+</div>
+
+*Recorded from a live `skill-issue` runtime (`hook codex` + unbound stdio `mcp` + `skill-issue ui` over loopback SSE): generation-bound `session_token` delivery attribution (`Recommended -> Delivered`), duplicate suppression across a topic shift, honest context-window token accounting, and 3-axis Governance health.*
+
 ## How push and pull work together
 
 ```text
@@ -53,6 +63,17 @@ Turn 2: User asks for a backoff helper on the same task.
 Turn 3: User switches to writing boundary tests.
         Context shifts -> hook recommends the testing skill without re-advertising sqlite-migrations.
 ```
+
+## When `skill-issue` helps (and when it does not)
+
+`skill-issue` is built for concrete operational trade-offs rather than universal adoption:
+
+- **Where it pays off:** libraries with **50–200+ skills**, multilingual prompts (such as Russian prompts against English skills), long sessions with topic shifts and compaction, shared catalogs across multiple harnesses (Codex, Antigravity, Claude Code, Cursor, Orca), or teams needing automated library health audits and governance.
+- **Where it is overkill:** small catalogs of **5–15 skills in a single harness**. Built-in harness scanners have zero external scorer latency and require no extra runtime when a small static list already fits cleanly in the system prompt.
+- **Honest token accounting and native scanner isolation:**
+  - `net_tokens_saved_est` measures **agent context-window discovery overhead saved** (`static_baseline_est - runtime_recommendations_est`). Realized context savings require isolating or disabling the harness's built-in skill directory scan (for example via native root isolation during setup); if the host harness still injects its full static skill list on every turn, `static_baseline_est` represents *potential* savings rather than reduced prompt spend.
+  - `loaded_skills_est` (full `SKILL.md` bodies fetched on demand) and `scorer_tokens_est` (tokens processed by the external `/v1/systemone` classifier, typically adding ~1.0–1.7 s on a cache miss) are reported **separately** rather than subtracted from `net_tokens_saved_est`: loaded skill bodies are required under any delivery method, and external scorer calls do not consume the coding agent's context window.
+- **Offline proofs vs live quality:** Lean 4, Z3/Z3py, Specular TLC, and the offline EN/RU holdout benchmark verify the state machine, containment guarantees, and Stage 1 recall. Real-world routing quality on your own prompts should still be validated against live sessions and `skill-issue eval`.
 
 ## Shipped `v0.1.0` capabilities
 
@@ -127,7 +148,7 @@ Formal proofs under `formal/` and quality gates in [`.github/workflows/ci.yml`](
 - **Lean 4:** `61` verified theorems in `formal/lean/theorem-inventory.txt`, `0` `sorry`, `0` custom axioms (only `propext`, `Classical.choice`, `Quot.sound`).
 - **Z3 / Z3py:** `41` SMT-LIB2 obligations (`unsat`) across 7 models plus `38` Z3py theorems (`unsat`), `41` negative controls (`sat`), and `7` positive witnesses (`sat`) across 8 modules.
 - **Specular (TLA+/TLC):** `7` TLA+ models, `8` positive TLC configs, and `12` negative-control fault configs under Java 21 (`temurin-21`).
-- **Automated test suite:** `1,311` Rust tests + `180` companion and Chromium tests + `14` Orca SDK tests.
+- **Automated test suite:** `1,314` Rust tests + `180` companion and Chromium tests + `14` Orca SDK tests.
 - **Structural and mutation gates:** Hookah Sloppiness Index `0` (`hookah slop --max-score 0` + JSON and test-source audit), Polyscan `0` issues, Rule of Four (`<= 4` files, `<= 8` subdirectories), and sharded PR-scoped `cargo-mutants` in CI (`mutation-plan` -> `mutation-shard` -> `mutation (changed code)`).
 
 See [`docs/recipes/formal-verification.md`](docs/recipes/formal-verification.md) and [`docs/recipes/testing-and-mutants.md`](docs/recipes/testing-and-mutants.md) for commands and traceability.

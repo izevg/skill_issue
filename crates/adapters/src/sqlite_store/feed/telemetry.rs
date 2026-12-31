@@ -183,12 +183,9 @@ pub(super) fn metrics(db: &Connection, cutoff: u64, hours: u64) -> Result<Value,
         |row| row.get(0),
     )?);
     let tokens = totals.tokens;
-    let saved = tokens.baseline.map(|baseline| {
-        [tokens.recommendations, tokens.loaded, tokens.scorer]
-            .into_iter()
-            .flatten()
-            .fold(baseline, i64::saturating_sub)
-    });
+    let saved = tokens
+        .baseline
+        .map(|baseline| baseline.saturating_sub(tokens.recommendations.unwrap_or(0)));
     Ok(json!({
         "window_hours": hours,
         "scorer_calls": totals.scorer_calls,
