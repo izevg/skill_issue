@@ -43,6 +43,7 @@ fn cache_error(error: impl std::fmt::Display) -> CacheLookupError {
     }
 }
 
+#[cfg(windows)]
 fn check_missing_ancestors(path: &Path, not_found: &io::Error) -> Result<(), CacheLookupError> {
     for ancestor in path.ancestors().skip(1) {
         match fs::metadata(ancestor) {
@@ -53,6 +54,18 @@ fn check_missing_ancestors(path: &Path, not_found: &io::Error) -> Result<(), Cac
         }
     }
     Ok(())
+}
+
+fn cache_file_exists(path: &Path) -> Result<bool, CacheLookupError> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            check_missing_ancestors(path, &error)?;
+            Ok(false)
+        }
+        Err(error) => Err(cache_error(error)),
+    }
 }
 
 impl ScorerCachePort for SqliteScorerCache {
@@ -72,13 +85,8 @@ impl ScorerCachePort for SqliteScorerCache {
         &self,
         key: &AbstractCacheKey,
     ) -> Result<Option<CacheBatch>, CacheLookupError> {
-        match fs::metadata(&self.path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                check_missing_ancestors(&self.path, &error)?;
-                return Ok(None);
-            }
-            Err(error) => return Err(cache_error(error)),
+        if !cache_file_exists(&self.path)? {
+            return Ok(None);
         }
         let connection = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(cache_error)?;
@@ -223,7 +231,7 @@ pub(crate) fn key_hash(key: &AbstractCacheKey) -> [u8; 32] {
     hash.finalize().into()
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use std::{fs, io};
 
