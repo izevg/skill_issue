@@ -46,7 +46,7 @@ fn is_cyrillic_char(ch: char) -> bool {
 }
 
 fn is_ascii_latin_word(word: &str) -> bool {
-    !word.is_empty() && word.chars().all(|ch| ch.is_ascii_alphabetic())
+    word.chars().all(|ch| ch.is_ascii_alphabetic())
 }
 
 fn is_cyrillic_word(word: &str) -> bool {
@@ -62,13 +62,8 @@ fn clean_natural_span(raw: &str) -> Option<String> {
         .trim_start_matches(OUTER_PUNCT)
         .trim_end_matches(OUTER_PUNCT)
         .trim_end_matches('.');
-    if outer.is_empty()
-        || outer.starts_with('`')
-        || outer.ends_with('`')
-        || outer.starts_with('-')
-        || outer.contains(['/', '.', '-', '_', '+', '#'])
-        || !extract_protected_literals(raw).is_empty()
-    {
+    // The natural-language predicate below already rejects empty and punctuated spans.
+    if !extract_protected_literals(raw).is_empty() {
         return None;
     }
     let normalized = normalize_for_lexical(outer);

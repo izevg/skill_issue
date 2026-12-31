@@ -113,3 +113,7 @@ fn wire_error(error: io::Error, timeout: NextTimeout) -> Error {
         _ => Error::Io(error),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/loopback.rs"]
+mod tests;

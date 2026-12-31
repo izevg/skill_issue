@@ -15,3 +15,20 @@ impl ClockPort for SystemClock {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wall_clock_uses_unix_epoch_milliseconds() -> Result<(), std::time::SystemTimeError> {
+        // Arrange
+        let lower = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        // Act
+        let actual = SystemClock.now_ms();
+        let upper = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        // Assert
+        assert!((lower.as_millis()..=upper.as_millis()).contains(&u128::from(actual)));
+        Ok(())
+    }
+}

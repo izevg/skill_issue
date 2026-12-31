@@ -3,6 +3,9 @@
 mod backup;
 mod codec;
 
+#[cfg(test)]
+mod tests;
+
 use std::{
     fs,
     hash::{BuildHasher, RandomState},

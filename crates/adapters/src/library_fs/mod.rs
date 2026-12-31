@@ -4,6 +4,9 @@ mod repair;
 mod scan;
 mod walk;
 
+#[cfg(test)]
+mod tests;
+
 pub use repair::{RollbackRepair, prune_backups};
 
 use std::{
@@ -150,9 +153,10 @@ impl LibraryFsPort for ContainedLibraryFs {
         let anchor = self.registered(root)?;
         let anchor_id = anchor.id;
         match walk::resolve(anchor, rel_path) {
-            Ok(resolved) => Ok(!resolved.components.is_empty()
-                && resolved.node.id != anchor_id
-                && (!rel_path.ends_with('/') || resolved.node.is_dir)),
+            Ok(resolved) => {
+                Ok(resolved.node.id != anchor_id
+                    && (!rel_path.ends_with('/') || resolved.node.is_dir))
+            }
             Err(ApplicationError::ContainmentDenied { .. }) => Ok(false),
             Err(error) => Err(error),
         }

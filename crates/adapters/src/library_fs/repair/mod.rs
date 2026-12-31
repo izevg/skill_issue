@@ -2,6 +2,9 @@ mod backups;
 mod prune;
 mod rollback;
 
+#[cfg(test)]
+mod tests;
+
 pub use prune::prune_backups;
 pub use rollback::RollbackRepair;
 pub(super) use rollback::rollback;

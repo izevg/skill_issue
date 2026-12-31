@@ -5,6 +5,9 @@ mod overlay;
 mod paths;
 mod settings;
 
+#[cfg(test)]
+mod tests;
+
 use std::{
     collections::BTreeMap,
     env, fs, io,
@@ -78,7 +81,12 @@ fn read_settings(path: &Path) -> Result<Settings, ApplicationError> {
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(ApplicationError::IoError(error.to_string())),
+            Err(error) => {
+                return Err(ApplicationError::IoError(format!(
+                    "Cannot inspect repository marker in {}: {error}",
+                    ancestor.display()
+                )));
+            }
         }
     }
     if path
