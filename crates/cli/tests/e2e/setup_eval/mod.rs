@@ -2,7 +2,11 @@ mod live_eval;
 mod live_parity;
 mod replay_validity;
 
-use std::{fs, path::Path, process::Output};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Output,
+};
 
 use serde_json::{Value, json};
 
@@ -142,23 +146,55 @@ fn parity_smoke_evaluates_all_checked_in_cases() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+fn replay_fixture(_sandbox: &Sandbox) -> TestResult<(PathBuf, u64)> {
+    Ok((
+        PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/benchmarks/fixtures/replay-v1.jsonl"
+        )),
+        23,
+    ))
+}
+
+#[cfg(not(unix))]
+fn replay_fixture(sandbox: &Sandbox) -> TestResult<(PathBuf, u64)> {
+    // R16 exercises Unix symlink cycles/escapes (`fixture_symlink` is `#[cfg(unix)]` because
+    // unprivileged Windows runners cannot create symlinks).
+    let filtered = include_str!("../../../../../docs/benchmarks/fixtures/replay-v1.jsonl")
+        .lines()
+        .filter(|line| !line.contains("\"scenario_id\":\"R16\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok((sandbox.write("replay-non-unix.jsonl", filtered)?, 22))
+}
+
 #[test]
 fn replay_evaluates_all_checked_in_scenarios() -> TestResult {
     // Arrange
     let sandbox = Sandbox::new()?;
-    let fixture = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/benchmarks/fixtures/replay-v1.jsonl"
-    );
+    let (fixture, expected) = replay_fixture(&sandbox)?;
 
     // Act
-    let output = sandbox.run(&["eval", "--cases", fixture, "--mode", "hybrid", "--offline"])?;
-    let report = json_response(&output)?;
+    let output = sandbox.run(&[
+        "eval",
+        "--cases",
+        fixture.to_str().ok_or("fixture path")?,
+        "--mode",
+        "hybrid",
+        "--offline",
+    ])?;
 
     // Assert
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(report["passed"], 23);
-    assert_eq!(report["total"], 23);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "replay eval failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = json_response(&output)?;
+    assert_eq!(report["passed"], expected);
+    assert_eq!(report["total"], expected);
     Ok(())
 }
 

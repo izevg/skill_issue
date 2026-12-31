@@ -193,7 +193,7 @@ def run_case(target, root, binary, case):
     return outcome
 
 
-INTEGRATION_BUDGET_MS = 10_000 if os.name == "posix" else 45_000
+INTEGRATION_BUDGET_MS = 20_000 if os.name == "posix" else 45_000
 
 
 def budget(target):

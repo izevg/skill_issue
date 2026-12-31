@@ -221,7 +221,7 @@ fn production_frame(
 }
 
 pub(super) fn paired(engine: &Engine<'_>, row: &Value, event: &Value) -> Result<Value, Failure> {
-    let root = project(engine.dir.path(), event)?;
+    let root = project(&engine.base, event)?;
     let catalog = engine.store.list_eligible_skills(&root.to_string_lossy())?;
     let candidates = redact_and_build_candidates(&catalog, &Default::default())?;
     scoring::observe_pair(

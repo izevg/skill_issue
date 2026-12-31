@@ -45,7 +45,7 @@ fn report(output: Output, calls: u64) -> Result<Value, Failure> {
 }
 
 fn invoke(engine: &Engine<'_>, event: &Value, url: &str) -> Result<Output, Failure> {
-    let base = engine.dir.path();
+    let base = &engine.base;
     let mut command = Command::new(std::env::current_exe()?);
     let id = field(event, "session_id")?;
     let prompt = field(event, "prompt")?;

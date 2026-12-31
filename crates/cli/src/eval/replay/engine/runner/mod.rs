@@ -111,9 +111,7 @@ impl Engine<'_> {
             .as_str()
             .and_then(HarnessId::from_slug)
             .unwrap_or(HarnessId::Codex);
-        let root = project(self.dir.path(), event)?
-            .to_string_lossy()
-            .into_owned();
+        let root = project(&self.base, event)?.to_string_lossy().into_owned();
         let scope = ScopeKey::new(&root, &root);
         let session =
             SessionRef::try_root(harness.into(), scope, id).map_err(ApplicationError::from)?;
@@ -206,7 +204,7 @@ impl Engine<'_> {
     }
 
     pub(super) fn project_instructions(&self, event: &Value) -> Result<Option<String>, Failure> {
-        let path = project(self.dir.path(), event)?.join("AGENTS.md");
+        let path = project(&self.base, event)?.join("AGENTS.md");
         match fs::read_to_string(path) {
             Ok(value) => Ok(Some(value)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -215,9 +213,7 @@ impl Engine<'_> {
     }
 
     fn lookup(&mut self, event: &Value) -> Result<Value, Failure> {
-        let project = project(self.dir.path(), event)?
-            .to_string_lossy()
-            .into_owned();
+        let project = project(&self.base, event)?.to_string_lossy().into_owned();
         let result = search_skills(
             &self.search(),
             &SearchRequest {

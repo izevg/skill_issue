@@ -90,7 +90,8 @@ impl ConfigPort for Config {
 }
 
 pub(super) struct Engine<'a> {
-    pub dir: TempDir,
+    _dir: TempDir,
+    pub base: PathBuf,
     pub store: SqliteStore,
     pub fs: ContainedLibraryFs,
     pub roots: Vec<ScopedSkillRoot>,
@@ -112,17 +113,19 @@ impl<'a> Engine<'a> {
     ) -> Result<Self, Failure> {
         let offline = budget.is_none();
         let dir = tempfile::tempdir()?;
-        let (roots, skill_paths) = materialize_catalog(dir.path(), row)?;
-        materialize_projects(dir.path(), row)?;
-        let fs = ContainedLibraryFs::new(roots.clone(), dir.path().join("backups"))?
-            .with_cache_dir(dir.path().join("cache"))?;
+        let base = dunce::canonicalize(dir.path())?;
+        let (roots, skill_paths) = materialize_catalog(&base, row)?;
+        materialize_projects(&base, row)?;
+        let fs = ContainedLibraryFs::new(roots.clone(), base.join("backups"))?
+            .with_cache_dir(base.join("cache"))?;
         let clock = Arc::new(ReplayClock::default());
-        let store = SqliteStore::open_with_clock(dir.path().join("state.db"), clock.clone())?;
-        let cache = SqliteScorerCache::new(dir.path().join("cache/scores.db"));
+        let store = SqliteStore::open_with_clock(base.join("state.db"), clock.clone())?;
+        let cache = SqliteScorerCache::new(base.join("cache/scores.db"));
         let config = configuration(local, row, offline)?;
         let live = budget.map(|budget| LiveScorer::new(Arc::clone(&clock), budget));
         let engine = Self {
-            dir,
+            _dir: dir,
+            base,
             store,
             fs,
             roots,
@@ -275,6 +278,21 @@ pub(super) fn project(base: &Path, event: &Value) -> Result<PathBuf, Failure> {
     };
     let worktree = field(event, "worktree_id")?;
     rooted(base, &format!("{root}/{worktree}"))
+}
+
+pub(in crate::eval::replay::engine) fn to_fixture_path(
+    base: &Path,
+    path: &Path,
+) -> Result<String, Failure> {
+    let relative = match path.strip_prefix(base) {
+        Ok(relative) => relative.to_path_buf(),
+        Err(_) => dunce::canonicalize(path)?
+            .strip_prefix(base)
+            .map(Path::to_path_buf)
+            .map_err(|_| Failure::usage("Replay path escapes fixture base"))?,
+    };
+    let normalized = relative.to_string_lossy().replace('\\', "/");
+    Ok(format!("/fixture/{normalized}"))
 }
 
 fn skill_file(base: &Path, skill: &Value) -> Result<(PathBuf, ScopedSkillRoot), Failure> {
