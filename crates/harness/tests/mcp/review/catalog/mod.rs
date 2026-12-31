@@ -126,5 +126,14 @@ fn tool_list_advertises_the_actual_argument_and_window_contracts() -> Result<(),
     );
     assert_eq!(schemas[5]["required"], json!(["query"]));
     assert_eq!(schemas[6]["required"], json!(["skill_key"]));
+    let token_tools = [schemas[0], schemas[1], schemas[2], schemas[6]];
+    assert!(token_tools.iter().all(|schema| {
+        let token = &schema["properties"]["session_token"];
+        token["type"] == "string"
+            && token["pattern"] == "^st_[0-9a-f]{32}$"
+            && token["description"]
+                .as_str()
+                .is_some_and(|desc| !desc.is_empty())
+    }));
     Ok(())
 }

@@ -11,8 +11,8 @@ use serde_json::Value;
 use skill_issue_application::{
     ApplicationError,
     ports::{
-        BindingSnapshot, LifecycleTransition, LoadStageCommit, LoadStageOutcome, RootKind,
-        ScopedSkillRoot, UpdatePort,
+        BindingSnapshot, LifecycleTransition, LoadStageCommit, LoadStageOutcome,
+        LoadTerminalCommit, RootKind, ScopedSkillRoot, UpdatePort,
     },
     pull::{LoadDeps, SearchDeps},
     push::{LifecycleDeps, ToolObserveDeps},
@@ -32,6 +32,7 @@ pub const BODY: &str = "---\nname: sql-opt\n---\nOptimize SQL.é\n";
 pub const A: &str = "# Shared\nOne.\n";
 pub const B: &str = "# Shared\nTwo.\n";
 pub const CATALOG: &str = "sha256:14aaf58aced0562d4c756257d2944a7c4866fb810186aa39c052d50087def6b6";
+pub const FILE_SHA: &str = fs::FILE_SHA;
 
 pub type Error = Box<dyn std::error::Error>;
 
@@ -155,6 +156,26 @@ impl Fixture {
         self
     }
 
+    pub fn with_worktree(mut self, worktree_id: &str) -> Self {
+        self.store.session.scope.worktree_id = worktree_id.into();
+        self
+    }
+
+    pub fn with_delivery_token(mut self, session: SessionRef, token: &str) -> Self {
+        self.store.delivery_tokens.push((session, token.into()));
+        self
+    }
+
+    pub fn with_token_lookup(mut self, token: &str, session: SessionRef) -> Self {
+        self.store.token_sessions.insert(token.into(), session);
+        self
+    }
+
+    pub fn with_token_error(mut self, error: ApplicationError) -> Self {
+        self.store.token_error = Some(error);
+        self
+    }
+
     pub fn deps(&self) -> McpDeps<'_> {
         McpDeps {
             search: SearchDeps {
@@ -236,6 +257,14 @@ impl Fixture {
         self.store.staged.borrow().clone()
     }
 
+    pub fn terminals(&self) -> Vec<LoadTerminalCommit> {
+        self.store.terminals.borrow().clone()
+    }
+
+    pub fn session_ref(&self) -> SessionRef {
+        self.store.session.clone()
+    }
+
     pub fn lifecycle(&self) -> Vec<LifecycleTransition> {
         self.store.lifecycle.borrow().clone()
     }
@@ -278,6 +307,24 @@ impl Fixture {
         parent: Option<SessionRef>,
         update: Option<&dyn UpdatePort>,
     ) -> Response {
+        let evidence = HookEventEvidence {
+            binding,
+            parent,
+            event_id: event_id.to_owned(),
+            host_turn_id: None,
+            event_ts_ms: 1000,
+            mcp_insertion: None,
+        };
+        self.run_hook_evidence(harness, stdin, evidence, update)
+    }
+
+    pub fn run_hook_evidence(
+        &self,
+        harness: HarnessId,
+        stdin: &str,
+        evidence: HookEventEvidence,
+        update: Option<&dyn UpdatePort>,
+    ) -> Response {
         let deps = HookDeps {
             push: self.deps().search,
             tool_observe: ToolObserveDeps {
@@ -290,16 +337,8 @@ impl Fixture {
                 update,
             },
         };
-        let event_id = event_id.to_owned();
         run_hook(adapter_for(harness).as_ref(), stdin, &deps, |_| {
-            Some(HookEventEvidence {
-                binding,
-                parent,
-                event_id,
-                host_turn_id: None,
-                event_ts_ms: 1000,
-                mcp_insertion: None,
-            })
+            Some(evidence)
         })
     }
 

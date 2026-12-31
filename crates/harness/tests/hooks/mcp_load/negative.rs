@@ -136,6 +136,7 @@ fn truncated_content_text_never_falls_back_to_structured_content() -> Result<(),
     // Assert
     assert!(obs.has_raw_response);
     assert_eq!(obs.response, None);
+    assert_eq!(obs.ranged_or_partial, None);
     assert_eq!(obs.diagnostic, Some("malformed_mcp_text_json"));
     Ok(())
 }

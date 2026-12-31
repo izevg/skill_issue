@@ -130,7 +130,7 @@ pub(super) fn load(scope: &Scope<'_>, input: LoadArgs) -> Result<ToolCallOutput,
         verify_read_only_scope(&effective)?;
     }
     let output = stage_skill_load(&effective.server.deps.load, &request)?;
-    let (mut value, whole_returned) = render_load(
+    let mut value = render_load(
         &effective,
         &target,
         &output,
@@ -145,7 +145,7 @@ pub(super) fn load(scope: &Scope<'_>, input: LoadArgs) -> Result<ToolCallOutput,
         &target,
         &output,
         request.invocation_id,
-        resolved.token_bound && whole_returned,
+        resolved.token_bound,
     );
     Ok(ToolCallOutput {
         value,
@@ -158,9 +158,9 @@ fn build_pending_confirm(
     target: &Target,
     output: &skill_issue_application::pull::LoadSkillOutput,
     invocation_id: u64,
-    eligible: bool,
+    token_bound: bool,
 ) -> Option<ConfirmLoadRequest> {
-    if !eligible || !output.load_staged {
+    if !token_bound || !output.load_staged {
         return None;
     }
     let session = scope.session?.clone();
@@ -236,14 +236,13 @@ fn render_load(
     output: &skill_issue_application::pull::LoadSkillOutput,
     window: &Window,
     invocation_id: u64,
-) -> Result<(Value, bool), ApplicationError> {
+) -> Result<Value, ApplicationError> {
     let offset = window.offset();
     let (content, next_offset, truncated) = slice(
         &output.content,
         offset,
         window.max_bytes.unwrap_or(LOAD_CAP),
     )?;
-    let whole_returned = offset == 0 && !truncated && content.len() as u64 == output.total_bytes;
     let mut value = load_json(scope, target, output);
     value["content"] = json!(content);
     value["offset_bytes"] = json!(offset);
@@ -259,7 +258,7 @@ fn render_load(
             value["invocation_id"] = json!(invocation_id);
         }
     }
-    Ok((value, whole_returned))
+    Ok(value)
 }
 
 fn load_json(

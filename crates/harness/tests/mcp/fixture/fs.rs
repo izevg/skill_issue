@@ -113,10 +113,17 @@ impl LibraryFsPort for Files {
     }
     fn stat_skill_artifact(
         &self,
-        _root: &str,
-        _path: &str,
+        root: &str,
+        path: &str,
     ) -> Result<Option<ArtifactStat>, ApplicationError> {
-        Err(unused_port())
+        Ok(
+            (root == "global" && path == format!("/library/{SKILL_PATH}")).then(|| ArtifactStat {
+                digest: format!("sha256:{}", self.sha256_hex(self.skill_body.as_bytes())),
+                file_handle: 5,
+                utf8_bytes: self.skill_body.len() as u64,
+                canonical_path: path.into(),
+            }),
+        )
     }
 }
 

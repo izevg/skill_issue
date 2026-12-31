@@ -19,9 +19,10 @@ use skill_issue_domain::{
     session::{CommittedTurnDecision, SessionRef, SessionRegistry, SkillKey, TransitionOutcome},
 };
 
-use super::{BODY, CATALOG, Error, PROJECT, SKILL, fs, session, unused_port};
+use super::{CATALOG, Error, PROJECT, SKILL, session, unused_port};
 
 mod catalog;
+mod setup;
 use catalog::{CatalogRoutes, Mode};
 
 pub struct Store {
@@ -36,9 +37,13 @@ pub struct Store {
     pub scored_decision: FenceResult<CommittedTurnDecision>,
     pub breaker: BreakerState,
     pub healthy: bool,
+    pub delivery_tokens: Vec<(SessionRef, String)>,
+    pub token_sessions: BTreeMap<String, SessionRef>,
+    pub token_error: Option<ApplicationError>,
     pub prompts: RefCell<Vec<ReservePromptRequest>>,
     pub touches: RefCell<Vec<(String, TouchSet)>>,
     pub staged: RefCell<Vec<LoadStageCommit>>,
+    pub terminals: RefCell<Vec<LoadTerminalCommit>>,
     pub lifecycle: RefCell<Vec<LifecycleTransition>>,
 }
 
@@ -46,7 +51,7 @@ impl Store {
     pub fn new(root: ScopedSkillRoot) -> Result<Self, Error> {
         let mut store = Self {
             routes: BTreeMap::new(),
-            records: BTreeMap::from([(SKILL.into(), record())]),
+            records: BTreeMap::from([(SKILL.into(), setup::record())]),
             roots: BTreeMap::from([(root.scope_root_id.clone(), root)]),
             session: session()?,
             snapshot_generation: 1,
@@ -63,9 +68,13 @@ impl Store {
             }),
             breaker: BreakerState::closed(),
             healthy: true,
+            delivery_tokens: Vec::new(),
+            token_sessions: BTreeMap::new(),
+            token_error: None,
             prompts: RefCell::default(),
             touches: RefCell::default(),
             staged: RefCell::default(),
+            terminals: RefCell::default(),
             lifecycle: RefCell::default(),
         };
         store.refresh_routes();
@@ -316,9 +325,31 @@ impl StateStorePort for Store {
     }
     fn apply_load_terminal_report(
         &self,
-        _req: &LoadTerminalCommit,
+        req: &LoadTerminalCommit,
     ) -> Result<TransitionOutcome, ApplicationError> {
-        Err(unused_port())
+        self.terminals.borrow_mut().push(req.clone());
+        Ok(TransitionOutcome::Applied)
+    }
+    fn ensure_session_delivery_token(
+        &self,
+        session: &SessionRef,
+        _now_ms: u64,
+    ) -> Result<Option<String>, ApplicationError> {
+        if let Some(error) = &self.token_error {
+            return Err(error.clone());
+        }
+        Ok(self
+            .delivery_tokens
+            .iter()
+            .find(|(key, _)| key == session)
+            .map(|(_, token)| token.clone()))
+    }
+    fn resolve_session_delivery_token(
+        &self,
+        token: &str,
+        _now_ms: u64,
+    ) -> Result<Option<SessionRef>, ApplicationError> {
+        Ok(self.token_sessions.get(token).cloned())
     }
     fn apply_native_read_event(
         &self,
@@ -331,70 +362,5 @@ impl StateStorePort for Store {
         _req: &CatalogPublishRequest,
     ) -> Result<CatalogPublishOutcome, ApplicationError> {
         Err(unused_port())
-    }
-}
-
-impl Store {
-    pub fn with_catalog_names(&mut self, catalog: &[(&str, &str)]) {
-        self.records = catalog
-            .iter()
-            .map(|&(id, display)| {
-                let mut record = record();
-                record.key.skill_id = id.into();
-                record.name = display.into();
-                (id.into(), record)
-            })
-            .collect();
-        self.refresh_routes();
-    }
-
-    pub fn replace_content(&mut self, bytes: u64, digest: &str, fingerprint: &str) {
-        self.records.values_mut().for_each(|record| {
-            record.bytes = bytes;
-            record.digest = digest.into();
-            record.key.version_hash = fingerprint.into();
-        });
-        self.refresh_routes();
-    }
-
-    pub fn add_resources(&mut self, paths: &[&str]) {
-        self.records.values_mut().for_each(|record| {
-            record.resources.extend(paths.iter().map(|path| {
-                skill_issue_application::ports::ResourceEntry {
-                    rel_path: (*path).into(),
-                    kind: "reference".into(),
-                    bytes: 0,
-                    sha256: "0".repeat(64),
-                }
-            }));
-            record.resource_count = record.resources.len();
-        });
-        self.refresh_routes();
-    }
-}
-
-fn record() -> IndexedSkillRecord {
-    IndexedSkillRecord {
-        key: SkillKey::new("global", SKILL, CATALOG),
-        rel_path: fs::SKILL_PATH.into(),
-        scope_priority: 10,
-        name: "SQL optimization".into(),
-        description: "Optimize SQL".into(),
-        version: "1.0.0".into(),
-        keywords: vec!["sql".into()],
-        tags: vec![],
-        requires: vec![],
-        conflicts_with: vec![],
-        workflow_only: false,
-        pinned: false,
-        muted: false,
-        digest: format!("sha256:{}", fs::FILE_SHA),
-        bytes: BODY.len() as u64,
-        available: true,
-        recommendable: true,
-        token_estimate: 9,
-        resource_count: 2,
-        resources: fs::resources(),
-        governance: Default::default(),
     }
 }
