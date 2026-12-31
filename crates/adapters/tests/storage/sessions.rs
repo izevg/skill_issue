@@ -213,6 +213,25 @@ fn database_opens_real_wal_and_fts5() -> TestResult {
 }
 
 #[test]
+fn opening_a_store_creates_its_parent_directories() -> TestResult {
+    // Arrange
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("state/profiles/state.db");
+    let clock = crate::TestClock::new(1);
+
+    // Act
+    let store = SqliteStore::open_with_clock(&path, clock)?;
+    let debug = format!("{store:?}");
+    let health = store.health_check()?;
+
+    // Assert
+    assert!(health.wal_and_fts_ok);
+    assert!(path.is_file());
+    assert!(debug.contains("SqliteStore") && debug.contains("state.db"));
+    Ok(())
+}
+
+#[test]
 fn fts5_returns_only_the_scoped_winner_with_bm25_evidence() -> TestResult {
     // Arrange
     let (dir, store, _clock) = database()?;

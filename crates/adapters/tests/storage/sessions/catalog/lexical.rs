@@ -8,6 +8,34 @@ use super::{
     retrieval_root, write_custom_skill, write_named_skill,
 };
 
+#[test]
+fn morphology_fills_missing_stems_without_double_counting_exact_matches() -> TestResult {
+    // Arrange
+    use skill_issue_domain::retrieval::RetrievalArmConfig;
+    let (_dir, store) = indexed_docs(&[
+        ("exact", "Planning", "Guide", "Instructions"),
+        ("fallback", "Plan", "Guide", "Instructions"),
+    ])?;
+    let base = RetrievalArmConfig::baseline();
+    let morphology = RetrievalArmConfig {
+        morphology: true,
+        ..base
+    };
+
+    // Act
+    let surface = store.query_lexical_candidates_with_arms("/project", "planning", base)?;
+    let expanded = store.query_lexical_candidates_with_arms("/project", "planning", morphology)?;
+    let exact = score(&expanded, "exact")?;
+    let stem = score(&expanded, "fallback")?;
+
+    // Assert
+    assert_only_hit(&surface, "exact");
+    assert_eq!(exact, surface[0].evidence.bm25);
+    assert_eq!(expanded.len(), 2);
+    assert!(stem < 0.0);
+    Ok(())
+}
+
 fn indexed_docs(rows: &[(&str, &str, &str, &str)]) -> TestResult<(tempfile::TempDir, SqliteStore)> {
     let (dir, store, _) = database()?;
     let root = dir.path().join("global");

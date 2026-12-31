@@ -124,3 +124,21 @@ pub(super) fn parse_concepts(
     }
     Ok(concepts)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_emoji_without_indexable_tokens_creates_no_phrase() -> Result<(), ApplicationError> {
+        // Arrange
+        let normalizer = SqliteNormalizer::new()?;
+
+        // Act
+        let concept = classify_normalized_term(&normalizer, "\"⚙\"")?;
+
+        // Assert
+        assert!(concept.is_none());
+        Ok(())
+    }
+}

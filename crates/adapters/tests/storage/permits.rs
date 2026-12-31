@@ -4,8 +4,12 @@ use std::{
     thread,
 };
 
+#[path = "permits/fences.rs"]
+mod fences;
 #[path = "permits/guards.rs"]
 mod guards;
+#[path = "permits/topics.rs"]
+mod topics;
 
 use skill_issue_adapters::{scorer_cache::SqliteScorerCache, sqlite_store::SqliteStore};
 use skill_issue_application::ports::{

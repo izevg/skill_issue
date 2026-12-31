@@ -2,6 +2,8 @@
 mod lexical;
 #[path = "catalog/precedence.rs"]
 mod precedence;
+#[path = "catalog/publication.rs"]
+mod publication;
 #[path = "catalog/shortlist.rs"]
 mod shortlist;
 

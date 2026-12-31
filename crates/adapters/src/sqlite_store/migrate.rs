@@ -7,6 +7,10 @@ use skill_issue_domain::retrieval::{ANALYZER_VERSION, DocumentTextFields, GLOSSA
 use super::{SqliteStore, session, sql_error};
 use crate::lexical::Phase2LexicalAnalyzer;
 
+#[cfg(test)]
+#[path = "connection/migration_cleanup.rs"]
+mod cleanup_tests;
+
 pub(super) fn run(db: &Connection, now_ms: i64) -> Result<(), ApplicationError> {
     let version = db
         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
@@ -101,7 +105,9 @@ fn run_wal_truncate(db: &Connection) -> Result<bool, ApplicationError> {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .map_err(sql_error)?;
-    if busy != 0 || (log > 0 && checkpointed < log) {
+    // In TRUNCATE mode an incomplete checkpoint reports SQLITE_BUSY in the
+    // first column, even if all frames were copied and only truncation is blocked.
+    if busy != 0 {
         eprintln!(
             "skill-issue: sqlite_cleanup_incomplete stage=checkpoint busy={busy} log={log} checkpointed={checkpointed}"
         );

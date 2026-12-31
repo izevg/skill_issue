@@ -16,7 +16,17 @@ use skill_issue_application::{
 use super::{SqliteStore, catalog, migrate, session, sql_error};
 use crate::clock::SystemClock;
 
+#[cfg(test)]
+mod tests;
+
 impl SqliteStore {
+    pub(in crate::sqlite_store) fn without_busy_wait(&self) -> Self {
+        Self {
+            busy_timeout: Duration::ZERO,
+            ..self.clone()
+        }
+    }
+
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, ApplicationError> {
         Self::open_with_timeout_and_clock(path, Duration::from_millis(2_000), Arc::new(SystemClock))
     }

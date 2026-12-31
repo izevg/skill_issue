@@ -10,6 +10,52 @@ use skill_issue_domain::session::{
 
 use super::super::{TestResult, catalog::inspect_canonical_schema, database};
 
+#[test]
+fn reopening_current_schema_does_not_write_the_version_again() -> TestResult {
+    // Arrange
+    let (_dir, store, clock) = database()?;
+    let observer = Connection::open(store.path())?;
+    let revision = || observer.pragma_query_value(None, "data_version", |r| r.get::<_, u64>(0));
+    let before = revision()?;
+
+    // Act
+    SqliteStore::open_with_clock(store.path(), clock)?;
+    let after = revision()?;
+
+    // Assert
+    assert_eq!(after, before);
+    Ok(())
+}
+
+#[test]
+fn reopening_rebuilds_analysis_when_either_version_is_stale() -> TestResult {
+    // Arrange
+    let (dir, store, clock) = database()?;
+    crate::sessions::indexed_session(&store, dir.path())?;
+    let canonical = store.load_analyzer_versions()?;
+    let db = Connection::open(store.path())?;
+    let changes = [
+        "UPDATE catalog_meta SET analyzer_version = 'outdated'",
+        "UPDATE catalog_meta SET glossary_version = 'outdated'",
+    ];
+    let reopen = |sql| -> TestResult<_> {
+        db.execute(sql, [])?;
+        SqliteStore::open_with_clock(store.path(), clock.clone())?
+            .load_analyzer_versions()
+            .map_err(Into::into)
+    };
+
+    // Act
+    let versions = changes
+        .map(reopen)
+        .into_iter()
+        .collect::<TestResult<Vec<_>>>()?;
+
+    // Assert
+    assert_eq!(versions, [canonical.clone(), canonical]);
+    Ok(())
+}
+
 fn create_v7_db(path: &std::path::Path, clean_path: &std::path::Path) -> TestResult<Connection> {
     std::fs::copy(clean_path, path)?;
     let db = Connection::open(path)?;

@@ -56,11 +56,8 @@ impl StateStorePort for SqliteStore {
         target: Option<&SessionRef>,
         observation: RuntimeTelemetry,
     ) -> StoreResult<()> {
-        let best_effort = Self {
-            busy_timeout: Duration::ZERO,
-            ..self.clone()
-        };
-        best_effort.record_telemetry(target, observation)
+        self.without_busy_wait()
+            .record_telemetry(target, observation)
     }
 
     fn admit_and_consume_post_permit(
