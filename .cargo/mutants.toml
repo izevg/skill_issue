@@ -19,4 +19,7 @@ exclude_re = [
     "check_missing_ancestors",
     "forward_system_env",
     "identity_from_created",
+    # Each ECE bin starts at zero. Subtracting every finite residual negates its
+    # sum, and the bin's absolute value removes that sign before aggregation.
+    '^crates/application/src/admin/parity/metrics\.rs(:[0-9]+:[0-9]+)?: replace \+= with -= in ece\z',
 ]

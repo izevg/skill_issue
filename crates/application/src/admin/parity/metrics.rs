@@ -142,7 +142,8 @@ pub fn score_metrics(turns: &[PairedTurn<'_>]) -> PairedMetrics {
         nonempty_top3: mean(turns.iter().filter(nonempty).map(top3)),
         pooled_spearman: spearman(&scores),
         spearman_quartiles: quartiles(&vectors),
-        quadratic_kappa: kappa(&cls, |i, j| i.abs_diff(j).pow(2) as f64 / 4.0),
+        // A common scale on the weights cancels in the observed-to-expected ratio.
+        quadratic_kappa: kappa(&cls, |i, j| i.abs_diff(j).pow(2) as f64),
         nominal_alpha: alpha(&cls),
         abstention_agreement: fraction(matches, turns.len()),
         abstention_kappa: kappa(

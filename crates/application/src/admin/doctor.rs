@@ -253,9 +253,6 @@ fn run_single_probe(
     req: &DoctorRequest,
     posts_sent: &mut u32,
 ) -> Result<ProbeStatus, ApplicationError> {
-    if !cfg.scorer_enabled {
-        return Ok(ProbeStatus::SkippedDisabled);
-    }
     let ep_key = endpoint.canonical_identity();
     let privacy = deps.config.load_endpoint_privacy(ep_key)?;
     if !privacy.allow_doctor_probe {

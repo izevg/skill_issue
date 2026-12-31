@@ -24,7 +24,9 @@ struct DoctorHarness {
 }
 
 mod admission;
+mod diagnostics;
 mod hosts;
+mod wire;
 
 #[test]
 fn doctor_reports_a_missing_global_root_with_remediation() -> Result<(), String> {
