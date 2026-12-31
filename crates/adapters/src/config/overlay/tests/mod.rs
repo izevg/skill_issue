@@ -49,6 +49,25 @@ fn overlay_construction_rejects_relative_and_repository_locations() -> TestResul
     Ok(())
 }
 
+#[test]
+fn overlay_construction_rejects_an_absolute_dotfile() -> TestResult {
+    // Arrange
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".aliases.toml");
+
+    // Act
+    let result =
+        CentralAliasOverlayStore::new(path, dir.path().join("backups"), dir.path().join("cache"));
+
+    // Assert
+    assert!(matches!(
+        result,
+        Err(ApplicationError::InvalidArgs(detail))
+            if detail == "Central alias overlay must be an absolute non-dotfile path"
+    ));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn overlay_path_does_not_follow_a_symbolic_link() -> TestResult {

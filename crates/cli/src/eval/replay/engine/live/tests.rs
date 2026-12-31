@@ -88,6 +88,7 @@ fn the_session_post_cap_allows_the_exact_preflight_estimate() -> TestResult {
 fn admission_skip_reasons_preserve_the_public_diagnosis() -> TestResult {
     // Arrange
     let reasons = [
+        SkipReason::AuthFailed,
         SkipReason::DeadlineExpired,
         SkipReason::DurableUnavailable,
         SkipReason::PreflightDenied,
@@ -105,6 +106,7 @@ fn admission_skip_reasons_preserve_the_public_diagnosis() -> TestResult {
     assert_eq!(
         labels,
         [
+            Some("auth"),
             Some("timeout"),
             Some("store_unavailable"),
             Some("preflight_denied")

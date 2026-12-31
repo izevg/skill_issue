@@ -49,3 +49,19 @@ fn sessions_lists_only_the_requested_project() -> Result<(), Failure> {
     assert_eq!(scopes, Some(vec![(json!("selected"), json!("one"))]));
     Ok(())
 }
+
+#[test]
+fn metrics_accept_a_thirty_day_window() -> Result<(), Failure> {
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let runtime = Runtime::open(crate::runtime::test_local(temp.path()))?;
+    let request =
+        Request::read(&b"GET /api/v1/metrics/summary?window_hours=720 HTTP/1.1\r\n\r\n"[..])?;
+
+    // Act
+    let response = metrics(&runtime, &request)?;
+
+    // Assert
+    assert_eq!(response["window_hours"], 720);
+    Ok(())
+}

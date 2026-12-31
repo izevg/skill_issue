@@ -63,6 +63,22 @@ fn session_start_requests_the_update_only_when_enabled() -> TestResult {
 }
 
 #[test]
+fn background_update_reports_a_missing_executable() -> TestResult {
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let executable = temp.path().join("missing.exe");
+
+    // Act
+    let error = spawn_background_update(&executable)
+        .err()
+        .ok_or("Expected a spawn error for the missing executable")?;
+
+    // Assert
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    Ok(())
+}
+
+#[test]
 fn non_start_event_does_not_read_update_configuration() -> TestResult {
     // Arrange
     let stop = SkillEvent::Stop {
@@ -166,6 +182,24 @@ fn scope_frames_nonblank_child_ids() -> TestResult {
         key.host,
         HostIdentity::Child("12:host-sessionchild-2".into())
     );
+    Ok(())
+}
+
+#[test]
+fn scope_treats_a_whitespace_child_id_as_a_root_session() -> TestResult {
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let input = SessionHint {
+        cwd: Some(temp.path().display().to_string()),
+        child_id_opt: Some(" \t ".into()),
+        ..hint()
+    };
+
+    // Act
+    let (_, key, _) = build_hook_scope(&input).ok_or("Expected a root session scope")?;
+
+    // Assert
+    assert_eq!(key.host, HostIdentity::Root("host-session".into()));
     Ok(())
 }
 

@@ -107,3 +107,42 @@ fn operation_conflict_requires_confirmation() -> TestResult {
     assert_eq!(stored["status"], "needs_confirmation");
     Ok(())
 }
+
+#[test]
+fn startup_recovery_marks_a_running_job_as_needing_confirmation() -> TestResult {
+    // Arrange
+    let (_dir, store, clock) = database()?;
+    apply(
+        &store,
+        "key",
+        queue("job", OperationKind::Reindex { full: false }),
+    )?;
+    let job = store
+        .claim_ui_operation("operator")?
+        .ok_or("Missing running job")?;
+    clock.set(10_001);
+
+    // Act
+    store.recover_ui_operations("operator")?;
+    let operation = store.ui_operation("operator", &job.id)?;
+    let completed = events(store.replay_state_events(Some(1))?)?;
+
+    // Assert
+    assert_eq!(
+        operation,
+        Some(json!({
+            "operation_id":"job", "status":"needs_confirmation", "created_at_ms":10000,
+            "updated_at_ms":10001, "result":{"error":{
+                "code":"OPERATION_INTERRUPTED",
+                "message":"Inspect the live target before retrying the interrupted operation"
+            }}
+        }))
+    );
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].event_type, "operation_completed");
+    assert_eq!(
+        completed[0].payload,
+        json!({"operation_id":"job","status":"needs_confirmation"})
+    );
+    Ok(())
+}

@@ -48,17 +48,19 @@ fn explicit_non_global_scan_includes_nested_siblings_of_skills() -> TestResult {
 }
 
 #[test]
-fn scan_classifies_scripts_and_assets_without_flagging_unrelated_directories() -> TestResult {
+fn scan_classifies_resources_without_flagging_unrelated_directories() -> TestResult {
     // Arrange
     let dir = tempfile::tempdir()?;
     let (adapter, root) = library(dir.path(), "extra")?;
     let skill = dir.path().join("skill");
     fs::create_dir_all(skill.join("scripts"))?;
     fs::create_dir_all(skill.join("assets"))?;
+    fs::create_dir_all(skill.join("references"))?;
     fs::create_dir_all(dir.path().join("unrelated/notes"))?;
     fs::write(skill.join("SKILL.md"), "example")?;
     fs::write(skill.join("scripts/prepare"), "prepare")?;
     fs::write(skill.join("assets/template"), "template")?;
+    fs::write(skill.join("references/guide.md"), "guide")?;
     // Act
     let (skills, issues) = adapter.scan_root_with_issues(&root)?;
     let found = skills.first().ok_or("missing scanned skill")?;
@@ -71,7 +73,11 @@ fn scan_classifies_scripts_and_assets_without_flagging_unrelated_directories() -
     assert!(issues.is_empty());
     assert_eq!(
         kinds,
-        [("assets/template", "asset"), ("scripts/prepare", "script")]
+        [
+            ("assets/template", "asset"),
+            ("references/guide.md", "reference"),
+            ("scripts/prepare", "script"),
+        ]
     );
     Ok(())
 }

@@ -178,6 +178,28 @@ fn a_nonempty_setup_plan_demands_confirmation() -> TestResult {
 }
 
 #[test]
+fn a_nonempty_setup_requires_explicit_apply() -> TestResult {
+    // Arrange
+    let temp = tempfile::tempdir()?;
+    let env = setup_env(temp.path());
+    let plan = codex_setup(&env, temp.path())?;
+    let guard = uninstall_args(&[])?.guard;
+
+    // Act
+    let error = apply_plan(&plan, &guard, apply_setup)
+        .err()
+        .ok_or("Expected an explicit apply requirement")?;
+
+    // Assert
+    assert_eq!(error.envelope["error"]["code"], "GUARDED_WRITE_REQUIRED");
+    assert_eq!(
+        error.envelope["error"]["details"]["plan_id"],
+        plan.plan_id()
+    );
+    Ok(())
+}
+
+#[test]
 fn a_single_installed_harness_yields_one_uninstall_plan() -> TestResult {
     // Arrange
     let temp = tempfile::tempdir()?;

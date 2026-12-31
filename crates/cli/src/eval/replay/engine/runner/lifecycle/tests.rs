@@ -55,3 +55,19 @@ fn fork_cannot_claim_a_different_child_id() {
     // Assert
     assert_eq!(code, "INVALID_ARGS");
 }
+
+#[test]
+fn resume_cannot_claim_a_different_host_session_id() {
+    // Arrange
+    let payload = json!({
+        "hook_event_name":"SessionStart",
+        "session_id":"actual-host",
+        "source":"resume",
+    });
+
+    // Act
+    let code = error_code(parse_start(&payload.to_string(), "different-host"));
+
+    // Assert
+    assert_eq!(code, "INVALID_ARGS");
+}

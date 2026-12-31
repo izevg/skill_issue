@@ -167,3 +167,23 @@ fn rejects_policy_observations_at_the_context_stage() -> TestResult {
     assert_eq!(case["failures"][0]["passed"], false);
     Ok(())
 }
+
+#[test]
+fn a_lookup_exclusion_fails_when_the_observations_include_the_excluded_skill() -> TestResult {
+    // Arrange
+    let row = case_for("E3", "retrieval", "lookup_excludes", json!(["pdf-extract"]));
+    let result = replay(vec![json!({"E3":{"skills":["pdf-extract","git-rebase"]}})]);
+
+    // Act
+    let case = success(report(&row, ReplayMode::BaselineSearch, &result))?;
+
+    // Assert
+    assert_eq!(
+        case["failures"],
+        json!([{
+            "arm":"E3", "seq":1, "pipeline_stage":"retrieval", "check":"lookup_excludes",
+            "expected":["pdf-extract"], "actual":["pdf-extract","git-rebase"], "passed":false,
+        }])
+    );
+    Ok(())
+}

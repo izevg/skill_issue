@@ -71,8 +71,8 @@ fn schedule_update(
     Ok(())
 }
 
-fn spawn_background_update() -> io::Result<()> {
-    let mut command = Command::new(env::current_exe()?);
+fn spawn_background_update(executable: &Path) -> io::Result<()> {
+    let mut command = Command::new(executable);
     command
         .args(["update", "--background"])
         .stdin(Stdio::null())
@@ -109,7 +109,7 @@ pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
     if let Err(error) = schedule_update(
         &event,
         || runtime.local.config.load_global_config(),
-        spawn_background_update,
+        || spawn_background_update(&env::current_exe()?),
     ) {
         diagnostic(
             error.envelope["error"]["message"]

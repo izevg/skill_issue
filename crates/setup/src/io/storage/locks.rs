@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -5,11 +6,27 @@ use super::{Identity, hash, metadata};
 use crate::{Result, SetupError};
 
 pub(in crate::io) fn lock_all(paths: impl Iterator<Item = PathBuf>) -> Result<Vec<File>> {
-    let mut paths: Vec<PathBuf> = paths.collect();
-    paths.sort_unstable();
-    paths.dedup();
     let directory = lock_directory()?;
-    paths.iter().map(|path| lock(&directory, path)).collect()
+    lock_paths(&directory, paths, hash)
+        .iter()
+        .map(|path| lock(path))
+        .collect()
+}
+
+fn lock_paths(
+    directory: &Path,
+    targets: impl Iterator<Item = PathBuf>,
+    key: impl Fn(&[u8]) -> String,
+) -> Vec<PathBuf> {
+    // Keep the target order used by older setup processes sharing these locks.
+    let mut targets: Vec<_> = targets.collect();
+    targets.sort_unstable();
+    let mut seen = HashSet::new();
+    targets
+        .into_iter()
+        .map(|target| directory.join(key(target.as_os_str().as_encoded_bytes())))
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
 }
 
 fn lock_directory() -> Result<PathBuf> {
@@ -69,21 +86,19 @@ fn create_lock_directory(builder: &fs::DirBuilder, path: &Path) -> Result<()> {
     }
 }
 
-fn lock(directory: &Path, target: &Path) -> Result<File> {
-    let key = hash(target.as_os_str().as_encoded_bytes());
-    let path = directory.join(key);
-    if metadata(&path)?.is_some_and(|entry| !entry.is_file()) {
-        return Err(SetupError::InvalidFileType(path));
+fn lock(path: &Path) -> Result<File> {
+    if metadata(path)?.is_some_and(|entry| !entry.is_file()) {
+        return Err(SetupError::InvalidFileType(path.into()));
     }
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(&path)
-        .map_err(|error| SetupError::io(&path, error))?;
-    file.lock().map_err(|error| SetupError::io(&path, error))?;
-    verify_lock(&path, &file)?;
+        .open(path)
+        .map_err(|error| SetupError::io(path, error))?;
+    file.lock().map_err(|error| SetupError::io(path, error))?;
+    verify_lock(path, &file)?;
     Ok(file)
 }
 

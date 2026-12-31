@@ -212,3 +212,28 @@ fn grant_retry_and_inclusive_deadline_use_the_store_clock() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn grant_retry_allows_admission_at_the_release_millisecond() -> TestResult {
+    // Arrange
+    let (_dir, store, clock) = database()?;
+    let release = 10_001;
+    let mut request = permit_request(unbound("released"), DebitSessionFence::Unbound, release);
+    request.grant.retry_until_ms = release;
+    clock.set(release);
+
+    // Act
+    let permit = spent(store.admit_and_consume_post_permit(&request)?)?;
+
+    // Assert
+    assert_eq!(
+        permit,
+        CommittedPermit {
+            id: 1,
+            scope: unbound("released"),
+            charged_ms: release,
+            consumed: true,
+        }
+    );
+    Ok(())
+}

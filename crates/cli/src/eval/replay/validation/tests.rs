@@ -60,6 +60,20 @@ fn rejects_missing_manifest_resources() -> TestResult {
 }
 
 #[test]
+fn rejects_initial_anchor_markdown_with_a_stale_digest() -> TestResult {
+    // Arrange
+    let mut row = scenario("R19")?;
+    row["initial_anchors"][0]["prior_raw_markdown"] = json!("Changed anchor text");
+
+    // Act
+    let error = failure(verify(&row))?;
+
+    // Assert
+    assert_eq!(error["code"], "FINGERPRINT_MISMATCH");
+    Ok(())
+}
+
+#[test]
 fn rejects_noncontiguous_event_sequences() -> TestResult {
     // Arrange
     let mut row = scenario("R01")?;
