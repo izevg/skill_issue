@@ -94,7 +94,7 @@ fn populated_window_uses_observed_telemetry_and_persisted_verdict_latency() -> T
             "scorer_calls": 2, "abstention_rate": 0.5,
             "latency_p50_ms": 25.0, "latency_p95_ms": 91.0,
             "static_baseline_est": 100, "runtime_recommendations_est": 11,
-            "loaded_skills_est": 28, "scorer_tokens_est": 15, "net_tokens_saved_est": 46,
+            "loaded_skills_est": 28, "scorer_tokens_est": 15, "net_tokens_saved_est": 89,
         })
     );
     Ok(())

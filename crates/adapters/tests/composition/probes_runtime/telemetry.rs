@@ -171,7 +171,7 @@ fn stored_metrics_aggregate_production_cache_scoring_and_delivery_observations()
             "latency_p50_ms": 30.0, "latency_p95_ms": 60.0,
             "static_baseline_est": baseline, "runtime_recommendations_est": frame,
             "loaded_skills_est": loaded, "scorer_tokens_est": scorer,
-            "net_tokens_saved_est": baseline - frame - loaded - scorer,
+            "net_tokens_saved_est": baseline - frame,
         })
     );
     Ok(())

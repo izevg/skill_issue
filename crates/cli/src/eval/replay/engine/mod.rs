@@ -108,6 +108,6 @@ fn metrics(observations: &[Value], row: &Value) -> Value {
         "latency_p50_ms":quantile(50),"latency_p95_ms":quantile(95),
         "static_baseline_est":baseline,"runtime_recommendations_est":frame,
         "loaded_skills_est":loaded,"scorer_tokens_est":scored,
-        "net_tokens_saved_est":baseline as i128 - i128::from(frame) - i128::from(loaded) - i128::from(scored),
+        "net_tokens_saved_est":baseline as i128 - i128::from(frame),
     })
 }

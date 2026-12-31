@@ -40,7 +40,7 @@ pub(super) fn sessions(
                    SUM(tokens_saved_est) FILTER (WHERE event_kind = 'static_baseline') AS baseline,
                    SUM(tokens_saved_est) FILTER (WHERE event_kind = 'static_baseline')
                    - COALESCE(SUM(tokens_spent_est) FILTER (
-                        WHERE event_kind IN ('recommendation', 'loaded_skill', 'scorer_call')
+                        WHERE event_kind = 'recommendation'
                      ), 0) AS net
             FROM telemetry_events WHERE session_pk IS NOT NULL GROUP BY session_pk
          ), events AS (

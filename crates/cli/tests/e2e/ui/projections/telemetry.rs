@@ -53,7 +53,7 @@ fn dashboard_projects_real_token_totals_and_latency_percentiles() -> TestResult 
     assert_eq!(health["p95_ms"], 38.0);
     let expected = json!({
         "window_hours":24,"static_baseline_est":140,"runtime_recommendations_est":15,
-        "loaded_skills_est":30,"scorer_tokens_est":11,"net_tokens_saved_est":84,
+        "loaded_skills_est":30,"scorer_tokens_est":11,"net_tokens_saved_est":125,
         "cache_hit_rate":0.5,"duplicate_suppressions":2,"scorer_calls":2,
         "p50_ms":9.0,"p95_ms":28.0,"latency_p50_ms":9.0,"latency_p95_ms":28.0,"abstention_rate":null,
     });
@@ -148,7 +148,7 @@ fn fork(store: &SqliteStore, parent: &SessionRef) -> TestResult<SessionRef> {
 #[test]
 fn parent_and_child_summaries_agree_across_cli_sessions_and_snapshot() -> TestResult {
     // Arrange
-    use RuntimeTelemetry::{Recommendation, StaticBaseline};
+    use RuntimeTelemetry::{LoadedSkill, Recommendation, ScorerCall, StaticBaseline};
     let sandbox = Sandbox::new()?;
     sandbox.skill()?;
     sandbox.run(&["index", "refresh"])?;
@@ -156,6 +156,14 @@ fn parent_and_child_summaries_agree_across_cli_sessions_and_snapshot() -> TestRe
     let child = fork(&store, &parent)?;
     store.record_telemetry(Some(&parent), StaticBaseline { tokens_est: 90 })?;
     store.record_telemetry(Some(&parent), Recommendation { tokens_est: 20 })?;
+    store.record_telemetry(Some(&parent), LoadedSkill { tokens_est: 250 })?;
+    store.record_telemetry(
+        Some(&parent),
+        ScorerCall {
+            latency_ms: 14,
+            tokens_est: 80,
+        },
+    )?;
     store.record_telemetry(Some(&child), StaticBaseline { tokens_est: 40 })?;
     let parent_pk = session_primary_key(&parent.key);
     let child_pk = session_primary_key(&child.key);

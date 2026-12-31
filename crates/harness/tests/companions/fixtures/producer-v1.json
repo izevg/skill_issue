@@ -42,8 +42,8 @@
             "stale": 0
           },
           "static_baseline_est": 10,
-          "net_tokens_saved_est": -96,
-          "tokens_saved_est": -96,
+          "net_tokens_saved_est": -13,
+          "tokens_saved_est": -13,
           "last_event_at_ms": 1,
           "is_pinned": false,
           "skills": [
@@ -85,8 +85,8 @@
             "stale": 0
           },
           "static_baseline_est": 10,
-          "net_tokens_saved_est": -96,
-          "tokens_saved_est": -96,
+          "net_tokens_saved_est": -13,
+          "tokens_saved_est": -13,
           "last_event_at_ms": 1,
           "is_pinned": false,
           "skills": [
@@ -135,8 +135,8 @@
             "stale": 0
           },
           "static_baseline_est": 10,
-          "net_tokens_saved_est": -96,
-          "tokens_saved_est": -96,
+          "net_tokens_saved_est": -13,
+          "tokens_saved_est": -13,
           "last_event_at_ms": 1,
           "is_pinned": false,
           "skills": [
@@ -178,8 +178,8 @@
             "stale": 0
           },
           "static_baseline_est": 10,
-          "net_tokens_saved_est": -96,
-          "tokens_saved_est": -96,
+          "net_tokens_saved_est": -13,
+          "tokens_saved_est": -13,
           "last_event_at_ms": 1,
           "is_pinned": false,
           "skills": [
@@ -235,7 +235,7 @@
         "runtime_recommendations_est": 46,
         "loaded_skills_est": null,
         "scorer_tokens_est": 166,
-        "net_tokens_saved_est": -192,
+        "net_tokens_saved_est": -26,
         "p50_ms": 1,
         "p95_ms": 1
       },
@@ -419,7 +419,7 @@
       "runtime_recommendations_est": 46,
       "loaded_skills_est": null,
       "scorer_tokens_est": 166,
-      "net_tokens_saved_est": -192,
+      "net_tokens_saved_est": -26,
       "p50_ms": 1,
       "p95_ms": 1,
       "schema_version": "1",
@@ -443,8 +443,8 @@
         "stale": 0
       },
       "static_baseline_est": 10,
-      "net_tokens_saved_est": -96,
-      "tokens_saved_est": -96,
+      "net_tokens_saved_est": -13,
+      "tokens_saved_est": -13,
       "last_event_at_ms": 1,
       "is_pinned": false,
       "skills": [
