@@ -134,10 +134,9 @@ pub fn map_workspace_path(rel_path: &str) -> TouchSet {
         return TouchSet::EMPTY;
     };
     let lower_file = file.to_ascii_lowercase();
-    if lower_file == "skill.md"
-        || dirs
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(".agents") || d.eq_ignore_ascii_case("skills"))
+    if dirs
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(".agents") || d.eq_ignore_ascii_case("skills"))
     {
         return TouchSet::EMPTY;
     }

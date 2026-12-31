@@ -85,114 +85,67 @@ struct Token<'a> {
     quote: QuoteKind,
 }
 
-fn scan_single_quoted<'a>(bytes: &[u8], src: &'a str, start: usize) -> Option<(&'a str, usize)> {
-    let mut idx = start + 1;
-    while idx < bytes.len() {
-        if bytes[idx] == b'\'' {
-            return Some((&src[start + 1..idx], idx + 1));
-        }
-        idx += 1;
-    }
-    None
-}
-
-fn scan_double_quoted<'a>(bytes: &[u8], src: &'a str, start: usize) -> Option<(&'a str, usize)> {
-    let mut idx = start + 1;
+fn scan_double_quoted(src: &str) -> Option<(&str, &str)> {
     let mut escaped = false;
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        if !escaped && (b == b'$' || b == b'`') {
-            return None;
+    for (idx, ch) in src.char_indices() {
+        match ch {
+            '$' | '`' if !escaped => return None,
+            '"' if !escaped => {
+                let (inner, closing) = src.split_at(idx);
+                return Some((inner, closing.strip_prefix('"')?));
+            }
+            _ => escaped = ch == '\\' && !escaped,
         }
-        if b == b'\\' && !escaped {
-            escaped = true;
-            idx += 1;
-            continue;
-        }
-        if b == b'"' && !escaped {
-            return Some((&src[start + 1..idx], idx + 1));
-        }
-        escaped = false;
-        idx += 1;
     }
     None
 }
 
-fn is_horizontal_ws(b: u8) -> bool {
-    b == b' ' || b == b'\t'
+fn is_horizontal_ws(ch: char) -> bool {
+    matches!(ch, ' ' | '\t')
 }
 
-fn is_token_boundary(b: u8) -> bool {
-    is_horizontal_ws(b) || SHELL_OPERATORS.contains(&(b as char))
+fn is_token_boundary(ch: char) -> bool {
+    is_horizontal_ws(ch) || SHELL_OPERATORS.contains(&ch)
 }
 
-fn scan_next_token<'a>(cmd: &'a str, bytes: &[u8], idx: usize) -> Result<(Token<'a>, usize), ()> {
-    let b = bytes[idx];
-    if SHELL_OPERATORS.contains(&(b as char)) {
-        return Ok((
-            Token {
-                raw: &cmd[idx..idx + 1],
-                quote: QuoteKind::Unquoted,
-            },
-            idx + 1,
-        ));
-    }
-    if b == b'\'' {
-        let (inner, next) = scan_single_quoted(bytes, cmd, idx).ok_or(())?;
-        return Ok((
-            Token {
-                raw: inner,
-                quote: QuoteKind::Single,
-            },
-            next,
-        ));
-    }
-    if b == b'"' {
-        let (inner, next) = scan_double_quoted(bytes, cmd, idx).ok_or(())?;
-        return Ok((
-            Token {
-                raw: inner,
-                quote: QuoteKind::Double,
-            },
-            next,
-        ));
-    }
-    let mut end = idx;
-    while end < bytes.len() && !is_token_boundary(bytes[end]) {
-        if bytes[end] == b'\'' || bytes[end] == b'"' {
-            return Err(());
+fn scan_next_token(cmd: &str) -> Option<(Token<'_>, &str)> {
+    let first = cmd.chars().next()?;
+    let (leading, tail) = cmd.split_at(first.len_utf8());
+    let (raw, remaining, quote) = match first {
+        '\'' => {
+            let (inner, remaining) = tail.split_once('\'')?;
+            (inner, remaining, QuoteKind::Single)
         }
-        end += 1;
-    }
-    Ok((
-        Token {
-            raw: &cmd[idx..end],
-            quote: QuoteKind::Unquoted,
-        },
-        end,
-    ))
+        '"' => {
+            let (inner, remaining) = scan_double_quoted(tail)?;
+            (inner, remaining, QuoteKind::Double)
+        }
+        ch if SHELL_OPERATORS.contains(&ch) => (leading, tail, QuoteKind::Unquoted),
+        _ => {
+            let (raw, remaining) = cmd.split_at(cmd.find(is_token_boundary).unwrap_or(cmd.len()));
+            if raw.contains(['\'', '"']) {
+                return None;
+            }
+            (raw, remaining, QuoteKind::Unquoted)
+        }
+    };
+    Some((Token { raw, quote }, remaining))
 }
 
-fn tokenize_shell(cmd: &str) -> Result<Vec<Token<'_>>, ()> {
-    if cmd.len() > MAX_SCAN_BYTES {
-        return Err(());
-    }
-    let bytes = cmd.as_bytes();
+fn tokenize_shell(mut cmd: &str) -> Option<Vec<Token<'_>>> {
     let mut tokens = Vec::new();
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if is_horizontal_ws(bytes[idx]) {
-            idx += 1;
-            continue;
+    for _ in 0..MAX_TOKENS {
+        cmd = cmd.trim_start_matches(is_horizontal_ws);
+        if cmd.is_empty() {
+            return Some(tokens);
         }
-        if tokens.len() >= MAX_TOKENS {
-            return Err(());
-        }
-        let (tok, next) = scan_next_token(cmd, bytes, idx)?;
-        tokens.push(tok);
-        idx = next;
+        let (token, remaining) = scan_next_token(cmd)?;
+        tokens.push(token);
+        cmd = remaining;
     }
-    Ok(tokens)
+    cmd.trim_start_matches(is_horizontal_ws)
+        .is_empty()
+        .then_some(tokens)
 }
 
 fn has_pipe_or_redirect(tokens: &[Token<'_>]) -> bool {
@@ -208,15 +161,9 @@ fn has_command_separator(tokens: &[Token<'_>]) -> bool {
 }
 
 fn has_unquoted_expansion(tokens: &[Token<'_>]) -> bool {
-    tokens.iter().any(|t| {
-        t.quote == QuoteKind::Unquoted
-            && (t.raw.contains('*')
-                || t.raw.contains('?')
-                || t.raw.contains('[')
-                || t.raw.contains('$')
-                || t.raw.contains('~')
-                || t.raw.contains('`'))
-    })
+    tokens
+        .iter()
+        .any(|t| t.quote == QuoteKind::Unquoted && t.raw.contains(['*', '?', '[', '$', '~']))
 }
 
 fn is_partial_cat(args: &[Token<'_>]) -> bool {
@@ -260,7 +207,7 @@ fn classify_tokens<'a>(tokens: &[Token<'a>], visible: Visibility) -> ReadClass<&
     {
         return ReadClass::PartialOrFilteredRead(first.raw);
     }
-    if first.raw != "cat" || has_pipe_or_redirect(tokens) {
+    if first.raw != "cat" {
         return ReadClass::UnverifiableRead;
     }
     let args = &tokens[1..];
@@ -283,10 +230,10 @@ pub fn classify_shell_command(
     success: Option<bool>,
     visible: Visibility,
 ) -> ReadClass<&str> {
-    if success != Some(true) || cmd.is_empty() || cmd.len() > MAX_SCAN_BYTES {
+    if success != Some(true) || cmd.len() > MAX_SCAN_BYTES {
         return ReadClass::UnverifiableRead;
     }
-    let Ok(tokens) = tokenize_shell(cmd) else {
+    let Some(tokens) = tokenize_shell(cmd) else {
         return ReadClass::UnverifiableRead;
     };
     classify_tokens(&tokens, visible)

@@ -45,7 +45,7 @@ fn resolve_namespaces(
             if let Some(root) = roots.into_iter().next() {
                 unique.insert(ns, root);
             }
-        } else if roots.len() > 1 {
+        } else {
             ambiguous.insert(ns, roots);
         }
     }

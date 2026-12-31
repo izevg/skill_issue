@@ -3,6 +3,9 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+#[cfg(test)]
+mod tests;
+
 use super::{
     FieldSpan, FrontmatterSpan, INVALID_YAML, KeywordEdit, ParseError, SkillFrontmatter,
     SkillIssueCode, SkillIssueSeverity, SkillValidationReport, ValueSpans, error_report,

@@ -148,22 +148,14 @@ fn fold_lines(lines: &[&str]) -> String {
         .take_while(|line| line.is_empty())
         .count();
     let active = &lines[..lines.len() - trailing];
-    let mut out = String::new();
-    let mut index = 0;
-    while index < active.len() {
-        let line = active[index];
-        if index > 0 {
-            let prev = active[index - 1];
-            let prev_more = prev.starts_with([' ', '\t']);
-            let curr_more = line.starts_with([' ', '\t']);
-            if line.is_empty() || prev.is_empty() || prev_more || curr_more {
-                out.push('\n');
-            } else {
-                out.push(' ');
-            }
-        }
+    let mut out = active.first().copied().unwrap_or_default().to_owned();
+    for pair in active.windows(2) {
+        let [prev, line] = [pair[0], pair[1]];
+        let preserve_break = [prev, line]
+            .iter()
+            .any(|row| row.is_empty() || row.starts_with([' ', '\t']));
+        out.push(if preserve_break { '\n' } else { ' ' });
         out.push_str(line);
-        index += 1;
     }
     out.push_str(&"\n".repeat(trailing));
     out

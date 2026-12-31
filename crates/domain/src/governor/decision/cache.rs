@@ -143,7 +143,7 @@ fn is_choice_mode(mode: &str) -> bool {
 /// `0 <= now_ms - created_ms < min(batch.ttl_ms, effective_ttl_ms)`.
 pub fn cache_is_fresh(batch: &CacheBatch, now_ms: u64, effective_ttl_ms: u64) -> bool {
     let ttl = batch.ttl_ms.min(effective_ttl_ms);
-    ttl > 0 && now_ms >= batch.created_ms && (now_ms - batch.created_ms) < ttl
+    now_ms >= batch.created_ms && (now_ms - batch.created_ms) < ttl
 }
 
 fn choice_group_valid(group: &ChoiceGroup, observations: &[CachedObservation]) -> bool {

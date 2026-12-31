@@ -1,3 +1,7 @@
+mod mcp;
+mod native;
+mod shell;
+
 use skill_issue_domain::governor::{
     MAX_SCAN_BYTES, ReadClass, TOUCH_WINDOW_MS, TouchFocus, Visibility, classify_shell_command,
     consume_snapshot, map_workspace_path, observe_touch, snapshot_domains,
@@ -238,7 +242,16 @@ fn mcp_load_guard_mints_witness_for_exact_full_content_match() {
     let witness = verify_mcp_load_promotion(&facts);
 
     // Assert
-    assert!(witness.is_some());
+    assert_eq!(
+        witness.as_ref().map(|w| (
+            w.session(),
+            w.skill_key(),
+            w.utf8_bytes(),
+            w.digest(),
+            w.tool_id()
+        )),
+        Some((&session, &key, 128, "sha256:file1", "call-1")),
+    );
 }
 
 #[test]
@@ -399,9 +412,14 @@ fn mcp_invocation_id_is_generation_independent_and_tool_specific() {
     let id_other = derive_mcp_invocation_id(&gen_one, "call-2");
 
     // Assert
-    assert_ne!(id_gen_one, 0);
-    assert_eq!(id_gen_one, id_gen_two);
-    assert_ne!(id_gen_one, id_other);
+    assert_eq!(
+        [id_gen_one, id_gen_two, id_other],
+        [
+            0x3ea5_88c3_bac6_41d9,
+            0x3ea5_88c3_bac6_41d9,
+            0x1a75_2836_016e_579f
+        ],
+    );
 }
 
 #[test]

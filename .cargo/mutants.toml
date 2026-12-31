@@ -22,4 +22,7 @@ exclude_re = [
     # Each ECE bin starts at zero. Subtracting every finite residual negates its
     # sum, and the bin's absolute value removes that sign before aggregation.
     '^crates/application/src/admin/parity/metrics\.rs(:[0-9]+:[0-9]+)?: replace \+= with -= in ece\z',
+    # TouchFocus::empty(0) and its derived Default both set all integer fields
+    # and both integer fields of the pending TouchSet to zero.
+    '^crates/domain/src/governor/touch_set\.rs(:[0-9]+:[0-9]+)?: replace fork_focus -> TouchFocus with Default::default\(\)\z',
 ]

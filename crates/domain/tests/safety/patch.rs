@@ -1,6 +1,6 @@
 use skill_issue_domain::DomainError;
 use skill_issue_domain::safety::{
-    Doc, Entry, FileImage, GuardedTargetSnapshot, ObjId, PatchOutcome, PatchPlan,
+    Doc, Entry, FileImage, GuardedTargetSnapshot, ObjId, Ownership, PatchOutcome, PatchPlan,
     ReplacementCapability, ScopedEntry, apply_patch, plan_patch, remove_patch,
     verify_guarded_replace,
 };
@@ -114,4 +114,76 @@ fn guarded_replace_applies_only_when_post_image_matches() {
     // Assert
     assert_eq!(ok, PatchOutcome::Applied);
     assert_eq!(bad, PatchOutcome::PostImageMismatch);
+}
+
+fn container(path: &[&str]) -> Vec<String> {
+    path.iter().map(|segment| (*segment).to_owned()).collect()
+}
+
+#[test]
+fn owned_entry_is_visible_at_its_target_after_apply() -> Result<(), DomainError> {
+    // Arrange
+    let target = container(&["hooks", "agent"]);
+    let entry = Entry {
+        key: "skill-issue".into(),
+        payload: "command".into(),
+    };
+    let patch = plan_patch(target.clone(), vec![entry.clone()], vec![target.clone()])?;
+
+    // Act
+    let (applied, _) = apply_patch(&patch, &Doc::default());
+
+    // Assert
+    assert_eq!(
+        applied.entries,
+        vec![ScopedEntry {
+            container: target,
+            entry
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn removal_prunes_owned_containers_only_when_empty_and_childless() {
+    // Arrange
+    let vacant = container(&["vacant"]);
+    let owned_child = container(&["vacant", "child"]);
+    let occupied = container(&["occupied"]);
+    let with_child = container(&["with-child"]);
+    let foreign_child = container(&["with-child", "foreign"]);
+    let foreign = ScopedEntry {
+        container: occupied.clone(),
+        entry: Entry {
+            key: "foreign".into(),
+            payload: "keep".into(),
+        },
+    };
+    let doc = Doc {
+        entries: vec![foreign.clone()],
+        existing_containers: vec![
+            vacant.clone(),
+            owned_child.clone(),
+            occupied.clone(),
+            with_child.clone(),
+            foreign_child.clone(),
+        ],
+    };
+    let own = Ownership {
+        target_container: vacant.clone(),
+        owned_keys: vec![],
+        created_containers: vec![vacant, owned_child, occupied.clone(), with_child.clone()],
+    };
+
+    // Act
+    let pruned = remove_patch(&own, &doc);
+
+    // Assert
+    assert_eq!(
+        pruned,
+        Doc {
+            entries: vec![foreign],
+            existing_containers: vec![occupied, with_child, foreign_child]
+        }
+    );
 }

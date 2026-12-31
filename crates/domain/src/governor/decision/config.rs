@@ -188,15 +188,8 @@ const STABLE_ACKS: &[&str] = &[
 
 /// Returns true iff `text` exactly matches the versioned EN/RU whole-message allowlist.
 pub fn is_stable_ack(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('?') {
-        return false;
-    }
-    let lowered = trimmed.to_lowercase();
-    let stripped = lowered.trim_end_matches(['.', '!']).trim();
-    if stripped.is_empty() {
-        return false;
-    }
+    let lowered = text.trim().to_lowercase();
+    let stripped = lowered.trim_end_matches(['.', '!']);
     let collapsed = stripped.split_whitespace().collect::<Vec<&str>>().join(" ");
     STABLE_ACKS.contains(&collapsed.as_str())
 }
