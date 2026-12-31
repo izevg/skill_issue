@@ -9,12 +9,12 @@ use routes::{Admission, DebitKey, EvidenceTable, RetrievalMode, Routes};
 use skill_issue_application::ApplicationError;
 use skill_issue_application::ports::{
     BreakerFinalizeRequest, CatalogPublishOutcome, CatalogPublishRequest, ClaimProbeRequest,
-    ClaimPromptOwnerRequest, ClaimedProbe, DebounceMark, FenceResult, IndexedSkillRecord,
-    LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition, LoadStageCommit,
-    LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission, PostDebitRequest,
-    PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest, RetrievalSkill,
-    ScopedSkillRoot, ScoredTurnCommit, SessionSnapshot, SkillIssueRecord, SkippedTurnCommit,
-    StateStorePort, StoreHealth,
+    ClaimPromptOwnerRequest, ClaimedProbe, DebounceMark, FenceResult, GovernanceAuditSnapshot,
+    IndexedSkillRecord, LexicalCandidateHit, LifecycleCommitOutcome, LifecycleTransition,
+    LoadStageCommit, LoadStageOutcome, LoadTerminalCommit, NativeReadCommit, PermitAdmission,
+    PostDebitRequest, PromptOwnerOutcome, PromptReservationOutcome, ReservePromptRequest,
+    RetrievalSkill, ScopedSkillRoot, ScoredTurnCommit, SessionSnapshot, SkillIssueRecord,
+    SkippedTurnCommit, StateStorePort, StoreHealth,
 };
 use skill_issue_domain::breaker::BreakerState;
 use skill_issue_domain::governor::TouchSet;
@@ -63,6 +63,13 @@ pub struct MemoryStore {
     pub lifecycle: Routes<LifecycleTransition, Result<LifecycleCommitOutcome, ApplicationError>>,
     pub lifecycle_calls: RefCell<Vec<LifecycleTransition>>,
     pub finalized: RefCell<Vec<BreakerFinalizeRequest>>,
+    pub telemetry: RefCell<
+        Vec<(
+            Option<SessionRef>,
+            skill_issue_application::ports::RuntimeTelemetry,
+        )>,
+    >,
+    pub governance_audits: Routes<String, GovernanceAuditSnapshot>,
     pub scored_commits: RefCell<Vec<ScoredTurnCommit>>,
     pub finished: RefCell<Vec<SkippedTurnCommit>>,
     pub skipped_commits: RefCell<Vec<SkippedTurnCommit>>,
@@ -70,6 +77,24 @@ pub struct MemoryStore {
 }
 
 impl StateStorePort for MemoryStore {
+    fn load_governance_audit_snapshot(
+        &self,
+        project: &str,
+    ) -> Result<GovernanceAuditSnapshot, ApplicationError> {
+        Ok(self.governance_audits.answer(project.into()))
+    }
+
+    fn record_runtime_telemetry(
+        &self,
+        session: Option<&SessionRef>,
+        observation: skill_issue_application::ports::RuntimeTelemetry,
+    ) -> Result<(), ApplicationError> {
+        self.telemetry
+            .borrow_mut()
+            .push((session.cloned(), observation));
+        Ok(())
+    }
+
     fn admit_and_consume_post_permit(
         &self,
         req: &PostDebitRequest,

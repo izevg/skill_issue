@@ -1,6 +1,6 @@
 //! Handle-anchored resource reads and continuation fingerprints.
 
-use skill_issue_domain::safety::{ObjId, WalkEntry, walk_observations};
+use skill_issue_domain::safety::{ObjId, walk_observations};
 
 use super::sections::{find_heading, normalize_heading};
 use super::{
@@ -8,7 +8,7 @@ use super::{
     read_catalog_file, verify_catalog_bytes,
 };
 use crate::ApplicationError;
-use crate::ports::{ReadFileResult, ScopedSkillRoot, SkillResourceReadRequest};
+use crate::ports::{ReadFileResult, ResourceEntry, ScopedSkillRoot, SkillResourceReadRequest};
 
 /// Request to read a contained relative resource file inside a single skill directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,25 +68,20 @@ fn slice_utf8_window(
     offset: usize,
     max_bytes: usize,
 ) -> Result<(String, Option<usize>, bool), ApplicationError> {
-    if offset > content.len() || !content.is_char_boundary(offset) {
-        return Err(ApplicationError::InvalidArgs(
+    let remaining = content.get(offset..).ok_or_else(|| {
+        ApplicationError::InvalidArgs(
             "offset_bytes must lie on a UTF-8 scalar boundary within file bounds".into(),
-        ));
-    }
+        )
+    })?;
     let cap = max_bytes.clamp(1, DEFAULT_RESOURCE_MAX_BYTES);
-    let mut end = offset.saturating_add(cap).min(content.len());
-    while end > offset && !content.is_char_boundary(end) {
-        end -= 1;
-    }
-    let next_offset = (end < content.len()).then_some(end);
-    let truncated = offset > 0 || end < content.len();
-    Ok((content[offset..end].to_string(), next_offset, truncated))
+    let length = remaining.floor_char_boundary(cap);
+    let next_offset = (length != remaining.len()).then_some(offset + length);
+    let truncated = offset != 0 || next_offset.is_some();
+    Ok((remaining[..length].to_string(), next_offset, truncated))
 }
 
 fn validate_resource_rel_path(rel_path: &str) -> Result<(), ApplicationError> {
-    if rel_path.is_empty()
-        || rel_path.starts_with('/')
-        || rel_path.contains(['\\', '\0'])
+    if rel_path.contains(['\\', '\0'])
         || rel_path
             .split('/')
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
@@ -110,17 +105,12 @@ fn resolve_anchor(
     req: &ReadResourceRequest,
 ) -> Result<ResourceAnchor, ApplicationError> {
     let (record, root) = load_record(deps, &req.project_root, &req.skill_id, &req.root)?;
-    let (skill, identity) = read_catalog_file(deps.fs, &root, &record)?;
+    let (skill, _) = read_catalog_file(deps.fs, &root, &record)?;
     verify_catalog_bytes(deps.fs, &skill, &record)?;
     let skill_dir_id = skill
         .observations
-        .iter()
-        .find_map(|step| match &step.entry {
-            WalkEntry::ResolvedFile { identity: found } if *found == identity => {
-                Some(step.parent_id)
-            }
-            _ => None,
-        })
+        .last()
+        .map(|step| step.parent_id)
         .ok_or_else(|| ApplicationError::FingerprintMismatch(req.skill_id.clone()))?;
     Ok(ResourceAnchor {
         record,
@@ -168,11 +158,9 @@ fn verify_resource_walk(
     Ok(())
 }
 
-fn section_paths<'a>(anchor: &'a ResourceAnchor, path: &'a str) -> Vec<&'a str> {
+fn section_paths<'a>(resources: &'a [ResourceEntry], path: &'a str) -> Vec<&'a str> {
     let mut paths: Vec<_> = if path.is_empty() {
-        anchor
-            .record
-            .resources
+        resources
             .iter()
             .filter_map(|entry| {
                 let reference = entry.rel_path.strip_prefix("references/")?;
@@ -195,7 +183,7 @@ fn select_section(
     section: &str,
 ) -> Result<(String, String), ApplicationError> {
     let mut found = Vec::new();
-    for path in section_paths(anchor, path) {
+    for path in section_paths(&anchor.record.resources, path) {
         let resource = read_verified_resource(deps, anchor, path)?;
         if let Some(heading) = find_heading(&resource.content, section) {
             found.push((heading.exact, path, heading.content.to_string()));
@@ -226,7 +214,7 @@ pub fn read_skill_resource(
     deps: &LoadDeps<'_>,
     req: &ReadResourceRequest,
 ) -> Result<ReadResourceOutput, ApplicationError> {
-    if req.offset_bytes > 0 && req.expected_fingerprint.is_none() {
+    if req.offset_bytes != 0 && req.expected_fingerprint.is_none() {
         return Err(ApplicationError::InvalidArgs(
             "expected_fingerprint is required when offset_bytes > 0".into(),
         ));
@@ -291,4 +279,128 @@ fn finish_window(
         next_offset,
         truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heading_discovery_scans_top_level_markdown_references() {
+        // Arrange
+        let resources = [
+            "references/folder/nested.md",
+            "references/appendix.txt",
+            "references/guide.md",
+        ]
+        .map(|rel_path| ResourceEntry {
+            rel_path: rel_path.into(),
+            kind: "reference".into(),
+            bytes: 100,
+            sha256: "digest".into(),
+        });
+
+        // Act
+        let paths = section_paths(&resources, "");
+
+        // Assert
+        assert_eq!(paths, ["references/guide.md"]);
+    }
+
+    macro_rules! window {
+        ($name:ident, $offset:literal, $cap:literal, $expected:expr) => {
+            #[test]
+            fn $name() {
+                // Arrange
+                let text = "aé🦀z";
+
+                // Act
+                let result = slice_utf8_window(text, $offset, $cap);
+
+                // Assert
+                assert_eq!(result, $expected);
+            }
+        };
+    }
+
+    window!(
+        backs_up_to_scalar_boundary,
+        1,
+        4,
+        Ok(("é".into(), Some(3), true))
+    );
+    window!(
+        returns_empty_window_when_scalar_is_wider_than_cap,
+        3,
+        1,
+        Ok((String::new(), Some(3), true))
+    );
+    window!(
+        final_window_has_no_continuation,
+        3,
+        5,
+        Ok(("🦀z".into(), None, true))
+    );
+    window!(
+        offset_at_eof_is_a_valid_empty_window,
+        8,
+        1,
+        Ok((String::new(), None, true))
+    );
+    window!(
+        full_window_is_not_truncated,
+        0,
+        9,
+        Ok(("aé🦀z".into(), None, false))
+    );
+    window!(
+        first_window_reports_unread_suffix,
+        0,
+        3,
+        Ok(("aé".into(), Some(3), true))
+    );
+
+    const INVALID_OFFSET: &str =
+        "offset_bytes must lie on a UTF-8 scalar boundary within file bounds";
+    window!(
+        rejects_offset_inside_scalar,
+        2,
+        4,
+        Err(ApplicationError::InvalidArgs(INVALID_OFFSET.into()))
+    );
+    window!(
+        rejects_offset_past_end,
+        9,
+        4,
+        Err(ApplicationError::InvalidArgs(INVALID_OFFSET.into()))
+    );
+
+    macro_rules! rejected_path {
+        ($name:ident, $path:literal) => {
+            #[test]
+            fn $name() {
+                // Arrange
+                let selector = $path;
+
+                // Act
+                let result = validate_resource_rel_path(selector);
+
+                // Assert
+                assert_eq!(
+                    result,
+                    Err(ApplicationError::ContainmentDenied {
+                        code: "SYMLINK_ESCAPE",
+                        detail: format!("resource path escapes skill directory: {selector}"),
+                    })
+                );
+            }
+        };
+    }
+
+    rejected_path!(rejects_empty_selector, "");
+    rejected_path!(rejects_absolute_selector, "/guide.md");
+    rejected_path!(rejects_backslash_selector, "chapters\\guide.md");
+    rejected_path!(rejects_empty_component, "chapters//guide.md");
+    rejected_path!(rejects_current_dir_component, "./guide.md");
+    rejected_path!(rejects_parent_dir_component, "chapters/../guide.md");
 }

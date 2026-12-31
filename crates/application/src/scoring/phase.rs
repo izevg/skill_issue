@@ -66,11 +66,9 @@ impl PhaseState {
             BatchChunkOutcome::Unsupported => 3,
             BatchChunkOutcome::BadChunk | BatchChunkOutcome::Valid => 4,
         };
-        if self
-            .detail
-            .as_ref()
-            .is_none_or(|(old_rank, old_idx, _)| (rank, chunk_idx) < (*old_rank, *old_idx))
-        {
+        if self.detail.as_ref().is_none_or(|(old_rank, old_idx, _)| {
+            (rank, chunk_idx).cmp(&(*old_rank, *old_idx)).is_lt()
+        }) {
             self.detail = Some((rank, chunk_idx, msg));
         }
     }
@@ -175,7 +173,7 @@ struct PhaseDriver<'a, 'b> {
     lease: &'a mut ActiveLease,
     mode: PhaseMode,
     first_key: Option<&'a AbstractCacheKey>,
-    chunk_size: usize,
+    chunks: std::iter::Enumerate<std::slice::Chunks<'b, ScoredCandidateItem>>,
     parallelism: usize,
     phase: PhaseState,
     outstanding: BTreeMap<u64, SentPost>,
@@ -191,23 +189,14 @@ struct SentPost {
 
 impl PhaseDriver<'_, '_> {
     fn start_next(&mut self) -> Result<Option<ScorerPost>, BatchRunError> {
-        let idx = self.phase.posts_sent as usize;
-        let Some(items) = self.req.candidates.chunks(self.chunk_size).nth(idx) else {
+        let remaining = self.chunks.len();
+        let Some((idx, items)) = self.chunks.next() else {
             return Ok(None);
         };
         authorize_batch(self.deps, self.req, Some(&self.lease.fence))?;
-        let required = if idx == 0 {
-            self.req.candidates.len().div_ceil(self.chunk_size) as u64
-        } else {
-            1
-        };
-        let permit = admit_one_post(
-            self.deps,
-            self.req,
-            self.lease,
-            required,
-            self.first_key.filter(|_| idx == 0),
-        )?;
+        let first_key = self.first_key.take();
+        let required = if idx == 0 { remaining as u64 } else { 1 };
+        let permit = admit_one_post(self.deps, self.req, self.lease, required, first_key)?;
         let group = u32::try_from(idx).unwrap_or(u32::MAX);
         let post = build_post(
             self.req,
@@ -225,7 +214,7 @@ impl PhaseDriver<'_, '_> {
                 tokens_est: post.token_estimate(),
             },
         );
-        self.phase.posts_sent += 1;
+        self.phase.posts_sent = group.saturating_add(1);
         Ok(Some(post))
     }
 }
@@ -294,7 +283,7 @@ pub(super) fn run_phase(
         lease,
         mode,
         first_key,
-        chunk_size,
+        chunks: req.candidates.chunks(chunk_size).enumerate(),
         parallelism,
         phase: PhaseState::new(),
         outstanding: BTreeMap::new(),
@@ -313,4 +302,102 @@ pub(super) fn run_phase(
         return Err(error);
     }
     Ok(driver.phase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stronger_failure_replaces_an_earlier_chunk_failure() {
+        // Arrange
+        let mut phase = PhaseState::new();
+        phase.note_detail(
+            BatchChunkOutcome::TransportOrTransient,
+            false,
+            0,
+            "timeout".into(),
+        );
+
+        // Act
+        phase.note_detail(
+            BatchChunkOutcome::Auth,
+            false,
+            1,
+            "authorization failed".into(),
+        );
+        let detail = phase.detail.map(|(_, index, message)| (index, message));
+
+        // Assert
+        assert_eq!(detail, Some((1, "authorization failed".into())));
+    }
+
+    #[test]
+    fn earliest_chunk_breaks_ties_in_failure_class() {
+        // Arrange
+        let mut phase = PhaseState::new();
+        phase.note_detail(BatchChunkOutcome::Auth, false, 2, "expired key".into());
+
+        // Act
+        phase.note_detail(BatchChunkOutcome::Auth, false, 1, "invalid key".into());
+        let detail = phase.detail.map(|(_, index, message)| (index, message));
+
+        // Assert
+        assert_eq!(detail, Some((1, "invalid key".into())));
+    }
+
+    macro_rules! precedence {
+        ($test:ident, $halted:literal, $kind:ident, $error:expr, $expected:literal) => {
+            #[test]
+            fn $test() {
+                // Arrange
+                let mut phase = PhaseState::new();
+                phase.halted = $halted;
+                phase.note_detail(BatchChunkOutcome::$kind, false, 0, "reply".into());
+                let error = $error;
+
+                // Act
+                let reply_wins = phase.reply_precedes(&error);
+
+                // Assert
+                assert_eq!(reply_wins, $expected);
+            }
+        };
+    }
+
+    precedence!(
+        auth_reply_precedes_budget_exhaustion,
+        true,
+        Auth,
+        BatchRunError::Skipped(SkipReason::Budget),
+        true
+    );
+    precedence!(
+        parse_problem_does_not_override_admission_error,
+        false,
+        BadChunk,
+        BatchRunError::Skipped(SkipReason::Budget),
+        false
+    );
+    precedence!(
+        stale_fence_overrides_policy_reply,
+        true,
+        PolicyDenied,
+        BatchRunError::StaleFence,
+        false
+    );
+    precedence!(
+        preflight_denial_overrides_wire_policy_reply,
+        true,
+        PolicyDenied,
+        BatchRunError::Skipped(SkipReason::PreflightDenied),
+        false
+    );
+    precedence!(
+        auth_rejection_overrides_transient_reply,
+        true,
+        TransportOrTransient,
+        BatchRunError::AuthFailed("upstream".into()),
+        false
+    );
 }

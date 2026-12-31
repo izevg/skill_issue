@@ -1,6 +1,8 @@
 //! Pure builders for `AbstractCacheKey`, redacted opaque handles, and canonical wire bodies.
 
 mod selection;
+#[cfg(test)]
+mod wire_tests;
 pub(crate) use selection::hydrate_selection;
 pub use selection::{
     DualStage1Query, is_lexical_pull_eligible, is_semantic_eligible, record_to_shortlist,

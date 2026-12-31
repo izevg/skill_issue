@@ -20,6 +20,40 @@ fn lexical_hit(record: IndexedSkillRecord, bm25: f64) -> LexicalCandidateHit {
 }
 
 #[test]
+fn lexical_scoring_joins_hits_to_eligible_scoped_records() -> Result<(), String> {
+    // Arrange
+    let session = root_session("lexical-score")?;
+    let record = make_skill_record("scoped", "Guide");
+    let blocked = make_skill_record("other", "Guide");
+    let store = started_store(vec![record.clone(), blocked.clone()], &session)?;
+    store.lexical_hits(
+        1,
+        RetrievalMode::Semantic,
+        vec![
+            lexical_hit(record.clone(), -1.0),
+            lexical_hit(blocked, -2.0),
+        ],
+    );
+
+    // Act
+    let scores = skill_issue_application::scoring::score_lexical_candidates(
+        &store,
+        PROJECT_ROOT,
+        "scoped",
+        &[record],
+    )
+    .map_err(|error| error.to_string())?;
+    let hits: Vec<_> = scores
+        .iter()
+        .map(|entry| (entry.skill_id.as_str(), entry.has_raw_positive_hit))
+        .collect();
+
+    // Assert
+    assert_eq!(hits, [("scoped", true)]);
+    Ok(())
+}
+
+#[test]
 fn online_hydration_rejects_reordered_payloads_at_the_requested_revision() -> Result<(), String> {
     // Arrange
     let session = root_session("hydrate-reordered")?;

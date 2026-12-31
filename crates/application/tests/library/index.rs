@@ -133,6 +133,74 @@ fn index_library_commits_valid_skills_and_advances_revision() -> Result<(), Stri
 }
 
 #[test]
+fn index_counts_rejected_candidates_without_publishing_them() -> Result<(), String> {
+    // Arrange
+    let store = MemoryStore::publisher();
+    let fs = index_fs();
+    let mut rejected = make_raw_skill(
+        "rejected",
+        "---\nname: rejected\ndescription: Example\n---\n",
+        10,
+    );
+    rejected.observations.clear();
+    fs.scanned.borrow_mut().push(rejected);
+
+    // Act
+    let summary = index_library(
+        &IndexDeps {
+            store: &store,
+            fs: &fs,
+        },
+        &[global_root()],
+    )
+    .map_err(|error| error.to_string())?;
+
+    // Assert
+    assert_eq!(summary.indexed_skills, 0);
+    assert_eq!(summary.rejected_paths, 1);
+    Ok(())
+}
+
+#[test]
+fn index_marks_only_workflow_tagged_records_as_workflow_only() -> Result<(), String> {
+    // Arrange
+    let store = MemoryStore::publisher();
+    let fs = index_fs();
+    fs.scanned.borrow_mut().extend([
+        make_raw_skill(
+            "guide",
+            "---\nname: guide\ndescription: Example\ntags: [reference]\n---\n",
+            10,
+        ),
+        make_raw_skill(
+            "process",
+            "---\nname: process\ndescription: Example\ntags: [workflow]\n---\n",
+            11,
+        ),
+    ]);
+
+    // Act
+    index_library(
+        &IndexDeps {
+            store: &store,
+            fs: &fs,
+        },
+        &[global_root()],
+    )
+    .map_err(|error| error.to_string())?;
+    let calls = store.publish_calls.borrow();
+    let flags: Vec<_> = calls[0]
+        .records
+        .iter()
+        .map(|row| (row.key.skill_id.as_str(), row.workflow_only))
+        .collect();
+
+    // Assert
+    assert_eq!(flags, [("guide", false), ("process", true)]);
+    Ok(())
+}
+
+#[test]
 fn index_resolves_duplicate_skill_ids_deterministically_with_diagnostic() -> Result<(), String> {
     let store = MemoryStore::publisher();
     let fs = index_fs();

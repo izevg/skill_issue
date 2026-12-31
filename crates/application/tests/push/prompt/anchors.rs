@@ -1,5 +1,7 @@
 use super::*;
 
+mod acknowledgments;
+
 fn set_partial(h: &PushHarness) {
     h.scorer.set_noul(
         (0..31).collect(),
@@ -48,6 +50,36 @@ fn same_topic_partial_invalidates_without_setting_reset_pending() -> Result<(), 
     assert_eq!(commits.len(), 1);
     assert!(commits[0].invalidate_anchor);
     assert_eq!(commits[0].new_anchor, None);
+    assert!(!commits[0].reset_pending);
+    Ok(())
+}
+
+#[test]
+fn same_topic_wire_failure_invalidates_anchor_without_resetting_scores() -> Result<(), String> {
+    // Arrange
+    let h = PushHarness::new(5_000)?;
+    h.store.allow_turn(&h.sref, "p2", 2, 5_000);
+    h.store
+        .reserve("p2", 2, h.anchored_snapshot(&["tune", "query"]));
+    h.scorer.set_noul(
+        vec![0],
+        ScorerWireOutcome::ParseError("invalid scores".into()),
+    );
+
+    // Act
+    let result = h.send("p2", "Tune query", 5_000);
+    let commits = h.store.skipped_commits.borrow();
+
+    // Assert
+    assert_eq!(
+        result,
+        PushOutcome::Degraded {
+            reason: "bad_response",
+            detail: "invalid scores".into()
+        }
+    );
+    assert_eq!(commits.len(), 1);
+    assert!(commits[0].invalidate_anchor);
     assert!(!commits[0].reset_pending);
     Ok(())
 }

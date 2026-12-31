@@ -197,7 +197,7 @@ impl BreakerFinalizeRequest {
         self.fence.owner.is_none().then_some(())?;
         let cooldown_until = self.now_ms.saturating_add(self.params.cooldown_ms);
         let header_until = retry_after_ms
-            .filter(|delta| *delta > 0)
+            .filter(|delta| delta.is_positive())
             .map_or(cooldown_until, |delta| self.now_ms.saturating_add(delta));
         let mut next = current.clone();
         next.retry_until_ms = current.retry_until_ms.max(cooldown_until).max(header_until);
@@ -306,5 +306,53 @@ mod tests {
         let result = request.complete(&verified, Some(&verified));
 
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn auth_after_verified_embargo_trips_breaker_and_retains_backoff() {
+        // Arrange
+        let request = auth_after_embargo();
+        let verified = embargo_snapshot();
+
+        // Act
+        let result = request.complete(&verified, Some(&verified));
+
+        // Assert
+        assert_eq!(
+            result,
+            Some(BreakerState {
+                mode: BreakerMode::Open,
+                epoch: 2,
+                consecutive_failures: 2,
+                opened_at_ms: Some(1_001),
+                open_until_ms: 61_001,
+                retry_until_ms: 121_000,
+                trip_origin: Some(TripOrigin::Auth),
+            })
+        );
+    }
+
+    #[test]
+    fn a_second_rate_limit_can_extend_verified_embargo() {
+        // Arrange
+        let request = BreakerFinalizeRequest {
+            outcome: CompletionOutcome::Http429 {
+                retry_after_ms: Some(180_000),
+            },
+            ..auth_after_embargo()
+        };
+        let verified = embargo_snapshot();
+
+        // Act
+        let result = request.complete(&verified, Some(&verified));
+
+        // Assert
+        assert_eq!(
+            result,
+            Some(BreakerState {
+                retry_until_ms: 181_001,
+                ..verified
+            })
+        );
     }
 }

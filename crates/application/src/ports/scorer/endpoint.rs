@@ -298,3 +298,111 @@ fn validate_api_key(raw_key: Option<&str>) -> Result<Option<SecretApiKey>, Appli
     }
     Ok(Some(SecretApiKey::new(trimmed.to_string())))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    macro_rules! invalid_url {
+        ($name:ident, $url:literal, $diagnostic:literal) => {
+            #[test]
+            fn $name() {
+                // Arrange
+                let url = $url;
+
+                // Act
+                let result = SystemOneEndpointConfig::validate_new(url, "scorer-v1", None);
+
+                // Assert
+                assert_eq!(
+                    result,
+                    Err(ApplicationError::ScorerConfigInvalid(
+                        concat!("SYSTEMONE_MODEL_URL ", $diagnostic).into()
+                    ))
+                );
+            }
+        };
+    }
+
+    invalid_url!(
+        empty_url,
+        "",
+        "must be non-empty without whitespace or control chars"
+    );
+    invalid_url!(
+        embedded_space,
+        "https://scorer.example/v1 /score",
+        "must be non-empty without whitespace or control chars"
+    );
+    invalid_url!(
+        embedded_control,
+        "https://scorer.example/v1\u{7f}/score",
+        "must be non-empty without whitespace or control chars"
+    );
+    invalid_url!(
+        non_ascii_path,
+        "https://scorer.example/café",
+        "must be non-empty without whitespace or control chars"
+    );
+    invalid_url!(
+        credentials_in_authority,
+        "https://example@example.com/",
+        "must include a host without embedded credentials"
+    );
+    invalid_url!(
+        empty_authority,
+        "https:///v1/systemone",
+        "must include a host without embedded credentials"
+    );
+    invalid_url!(
+        empty_port,
+        "https://scorer.example:/",
+        "has an invalid port"
+    );
+    invalid_url!(
+        nondigit_port,
+        "https://scorer.example:+80/",
+        "has an invalid port"
+    );
+    invalid_url!(
+        truncated_escape,
+        "https://scorer.example/v1/%a",
+        "has an invalid path"
+    );
+    invalid_url!(
+        query_in_configured_url,
+        "https://scorer.example/v1/systemone?mode=default",
+        "must not contain query or fragment"
+    );
+    invalid_url!(
+        invalid_escape,
+        "https://scorer.example/v1/%aG",
+        "has an invalid path"
+    );
+
+    #[test]
+    fn canonical_url_preserves_encoded_path() -> Result<(), ApplicationError> {
+        // Arrange
+        let url = " HTTPS://Scorer.Example:443/v1/pin%20name/ ";
+
+        // Act
+        let endpoint = SystemOneEndpointConfig::validate_new(url, "scorer-v1", None)?;
+        let base_url = endpoint.base_url();
+
+        // Assert
+        assert_eq!(base_url, "https://scorer.example/v1/pin%20name");
+        Ok(())
+    }
+
+    #[test]
+    fn api_key_debug_renders_a_redaction_marker() {
+        // Arrange
+        let key = SecretApiKey::new("example-token".into());
+
+        // Act
+        let debug = format!("{key:?}");
+
+        // Assert
+        assert_eq!(debug, "[REDACTED]");
+    }
+}

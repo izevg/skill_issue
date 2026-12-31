@@ -82,25 +82,13 @@ pub struct SearchResponse {
     pub results: Vec<SearchHit>,
 }
 
-fn delivery_label(status: &BindingStatus) -> &'static str {
-    match status {
-        BindingStatus::Fresh => "discovered",
-        BindingStatus::Eligible => "eligible",
-        BindingStatus::Recommended => "recommended",
-        BindingStatus::LoadPending(_) => "load_requested",
-        BindingStatus::Delivered => "delivered",
-        BindingStatus::LoadUnknown => "unknown",
-        BindingStatus::Deactivated => "stale",
-    }
-}
-
 fn binding_state_for(
     snapshot: Option<&SessionSnapshot>,
     rec: &IndexedSkillRecord,
 ) -> Option<String> {
     let snap = snapshot?;
     let binding = snap.bindings.iter().find(|b| b.key == rec.key)?;
-    Some(delivery_label(&binding.status).to_string())
+    Some(super::status::binding_label(&binding.status).to_string())
 }
 
 fn tier_for_bps(cfg: &GlobalConfig, score_bps: u16) -> Tier {
