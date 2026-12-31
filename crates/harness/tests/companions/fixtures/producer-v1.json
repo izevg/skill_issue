@@ -1,0 +1,1142 @@
+{
+  "fixture_version": 1,
+  "http": {
+    "health": {
+      "schema_version": "1",
+      "indexed_skills": 1,
+      "issue_count": 0,
+      "catalog_revision": 1,
+      "alias_set_digest": "sha256:561d0748f03d50cd034ffa58d8ee0d116000f399520f114aa646cc4334e418b5",
+      "root_count": 1,
+      "wal_and_fts_ok": true,
+      "db_size_bytes": 1,
+      "version": "<version>",
+      "p50_ms": 1,
+      "p95_ms": 1,
+      "latency_p50_ms": 1,
+      "latency_p95_ms": 1,
+      "model_pin": "fixture@1.0.0",
+      "scorer_host": "127.0.0.1:1",
+      "probe_epoch": 0,
+      "circuit_breaker": "closed",
+      "degraded_reasons": [],
+      "generated_at_ms": 1
+    },
+    "sessions": {
+      "sessions": [
+        {
+          "session_pk": "1765535b1a16a7b507e256f182706a5370cbc2e7f8368c322a65f0a4fb67cb2e",
+          "harness_id": "codex",
+          "host_session_id": "browser-session",
+          "child_id_opt": null,
+          "project_key": "/fixture/workspace",
+          "worktree_path": "/fixture/workspace",
+          "context_generation": 1,
+          "parent_session_pk": null,
+          "active_phase": "idle",
+          "counts": {
+            "recommended": 1,
+            "load_requested": 0,
+            "delivered": 0,
+            "unknown": 0,
+            "stale": 0
+          },
+          "static_baseline_est": 10,
+          "net_tokens_saved_est": -13,
+          "tokens_saved_est": -13,
+          "last_event_at_ms": 1,
+          "is_pinned": false,
+          "skills": [
+            {
+              "scope_root_id": "global",
+              "skill_id": "pdf-extract",
+              "delivery_state": "recommended",
+              "delivered_via": null,
+              "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
+              "last_probability_bps": 8000,
+              "ema_probability_bps": 8000,
+              "last_tier": "required",
+              "last_reason": "required_match",
+              "recommended_count": 1,
+              "updated_at_ms": 1,
+              "pinned": false,
+              "muted": false
+            }
+          ],
+          "updated_at_ms": 1,
+          "pinned_skills": [],
+          "muted_skills": []
+        },
+        {
+          "session_pk": "27e33677905b20d4f2d60b85295699439d180fa16c8094e8334c111cf4132e4d",
+          "harness_id": "codex",
+          "host_session_id": "browser-session",
+          "child_id_opt": "agent",
+          "project_key": "/fixture/workspace",
+          "worktree_path": "/fixture/workspace",
+          "context_generation": 1,
+          "parent_session_pk": "1765535b1a16a7b507e256f182706a5370cbc2e7f8368c322a65f0a4fb67cb2e",
+          "active_phase": "idle",
+          "counts": {
+            "recommended": 1,
+            "load_requested": 0,
+            "delivered": 0,
+            "unknown": 0,
+            "stale": 0
+          },
+          "static_baseline_est": 10,
+          "net_tokens_saved_est": -13,
+          "tokens_saved_est": -13,
+          "last_event_at_ms": 1,
+          "is_pinned": false,
+          "skills": [
+            {
+              "scope_root_id": "global",
+              "skill_id": "pdf-extract",
+              "delivery_state": "recommended",
+              "delivered_via": null,
+              "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
+              "last_probability_bps": 8000,
+              "ema_probability_bps": 8000,
+              "last_tier": "required",
+              "last_reason": "required_match",
+              "recommended_count": 1,
+              "updated_at_ms": 1,
+              "pinned": false,
+              "muted": false
+            }
+          ],
+          "updated_at_ms": 1,
+          "pinned_skills": [],
+          "muted_skills": []
+        }
+      ],
+      "snapshot_event_seq": 7,
+      "schema_version": "1",
+      "generated_at_ms": 1
+    },
+    "snapshot": {
+      "sessions": [
+        {
+          "session_pk": "1765535b1a16a7b507e256f182706a5370cbc2e7f8368c322a65f0a4fb67cb2e",
+          "harness_id": "codex",
+          "host_session_id": "browser-session",
+          "child_id_opt": null,
+          "project_key": "/fixture/workspace",
+          "worktree_path": "/fixture/workspace",
+          "context_generation": 1,
+          "parent_session_pk": null,
+          "active_phase": "idle",
+          "counts": {
+            "recommended": 1,
+            "load_requested": 0,
+            "delivered": 0,
+            "unknown": 0,
+            "stale": 0
+          },
+          "static_baseline_est": 10,
+          "net_tokens_saved_est": -13,
+          "tokens_saved_est": -13,
+          "last_event_at_ms": 1,
+          "is_pinned": false,
+          "skills": [
+            {
+              "scope_root_id": "global",
+              "skill_id": "pdf-extract",
+              "delivery_state": "recommended",
+              "delivered_via": null,
+              "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
+              "last_probability_bps": 8000,
+              "ema_probability_bps": 8000,
+              "last_tier": "required",
+              "last_reason": "required_match",
+              "recommended_count": 1,
+              "updated_at_ms": 1,
+              "pinned": false,
+              "muted": false
+            }
+          ],
+          "updated_at_ms": 1,
+          "pinned_skills": [],
+          "muted_skills": []
+        },
+        {
+          "session_pk": "27e33677905b20d4f2d60b85295699439d180fa16c8094e8334c111cf4132e4d",
+          "harness_id": "codex",
+          "host_session_id": "browser-session",
+          "child_id_opt": "agent",
+          "project_key": "/fixture/workspace",
+          "worktree_path": "/fixture/workspace",
+          "context_generation": 1,
+          "parent_session_pk": "1765535b1a16a7b507e256f182706a5370cbc2e7f8368c322a65f0a4fb67cb2e",
+          "active_phase": "idle",
+          "counts": {
+            "recommended": 1,
+            "load_requested": 0,
+            "delivered": 0,
+            "unknown": 0,
+            "stale": 0
+          },
+          "static_baseline_est": 10,
+          "net_tokens_saved_est": -13,
+          "tokens_saved_est": -13,
+          "last_event_at_ms": 1,
+          "is_pinned": false,
+          "skills": [
+            {
+              "scope_root_id": "global",
+              "skill_id": "pdf-extract",
+              "delivery_state": "recommended",
+              "delivered_via": null,
+              "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
+              "last_probability_bps": 8000,
+              "ema_probability_bps": 8000,
+              "last_tier": "required",
+              "last_reason": "required_match",
+              "recommended_count": 1,
+              "updated_at_ms": 1,
+              "pinned": false,
+              "muted": false
+            }
+          ],
+          "updated_at_ms": 1,
+          "pinned_skills": [],
+          "muted_skills": []
+        }
+      ],
+      "snapshot_event_seq": 7,
+      "pruned_through": 0,
+      "catalog_revision": 1,
+      "library": [
+        {
+          "scope_root_id": "global",
+          "skill_id": "pdf-extract",
+          "name": "pdf-extract",
+          "description": "Extract PDF tables into CSV.",
+          "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
+          "text_digest": "sha256:28937b4495c05ac1433f6fd217809ccf430fd1d47950e040586a08f69f3c8a79",
+          "roles": [],
+          "domain": null,
+          "scope_tier": "global",
+          "effective_aliases": [],
+          "overlay_status": "none",
+          "evidence_status": null
+        }
+      ],
+      "metrics": {
+        "window_hours": 24,
+        "scorer_calls": 2,
+        "abstention_rate": 0,
+        "latency_p50_ms": 1,
+        "latency_p95_ms": 1,
+        "cache_hit_rate": 0,
+        "duplicate_suppressions": 0,
+        "static_baseline_est": 20,
+        "runtime_recommendations_est": 46,
+        "loaded_skills_est": null,
+        "scorer_tokens_est": 166,
+        "net_tokens_saved_est": -26,
+        "p50_ms": 1,
+        "p95_ms": 1
+      },
+      "health": {
+        "p50_ms": 1,
+        "p95_ms": 1,
+        "wal_and_fts_ok": true,
+        "indexed_skills": 1,
+        "issue_count": 0
+      },
+      "schema_version": "1",
+      "generated_at_ms": 1
+    },
+    "doctor": {
+      "schema_version": "1",
+      "version": "<version>",
+      "target": "<target>",
+      "config_path": "/fixture/config/skill-issue/config.toml",
+      "model_pin": "fixture@1.0.0",
+      "store_healthy": true,
+      "indexed_skills": 1,
+      "issue_count": 0,
+      "posts_sent": 0,
+      "effective_invocation": {
+        "profile": "adaptive",
+        "max_posts_per_turn": 6,
+        "max_posts_per_minute": 12,
+        "max_posts_per_session": 60,
+        "debounce_ms": 1500,
+        "cache_ttl_ms": 300000
+      },
+      "probe": {
+        "status": "not_run"
+      },
+      "circuit_breaker": "closed",
+      "global_root_present": true,
+      "harnesses": [
+        {
+          "harness_id": "codex",
+          "detected": true,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [
+            "/fixture/.codex/skills"
+          ],
+          "remediation_hint": "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+        },
+        {
+          "harness_id": "antigravity",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "claude",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "cursor",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "qoder",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "zcode",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "kimi",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "opencode",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "hermes",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "pi",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "openclaw",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        }
+      ],
+      "divergent_skill_roots": [
+        "/fixture/.codex/skills"
+      ],
+      "remediation_hints": [
+        "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+      ],
+      "readiness_warnings": [
+        "DIVERGENT_SKILL_ROOT"
+      ],
+      "duplicate_skill_ids": [],
+      "generated_at_ms": 1
+    },
+    "library": {
+      "skills": [
+        {
+          "scope_root_id": "global",
+          "path": "skills/pdf-extract/SKILL.md",
+          "skill_id": "pdf-extract",
+          "name": "pdf-extract",
+          "available": true,
+          "description": "Extract PDF tables into CSV.",
+          "version": "0.0.0",
+          "token_estimate": 29,
+          "keywords": [
+            "pdf",
+            "tables"
+          ],
+          "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
+          "resource_count": 0,
+          "repairable": false,
+          "validation_issues": [],
+          "text_digest": "sha256:28937b4495c05ac1433f6fd217809ccf430fd1d47950e040586a08f69f3c8a79",
+          "roles": [],
+          "domain": null,
+          "scope_tier": "global",
+          "effective_aliases": [],
+          "overlay_status": "none",
+          "evidence_status": null
+        }
+      ],
+      "schema_version": "1",
+      "generated_at_ms": 1
+    },
+    "metrics": {
+      "window_hours": 24,
+      "scorer_calls": 2,
+      "abstention_rate": 0,
+      "latency_p50_ms": 1,
+      "latency_p95_ms": 1,
+      "cache_hit_rate": 0,
+      "duplicate_suppressions": 0,
+      "static_baseline_est": 20,
+      "runtime_recommendations_est": 46,
+      "loaded_skills_est": null,
+      "scorer_tokens_est": 166,
+      "net_tokens_saved_est": -26,
+      "p50_ms": 1,
+      "p95_ms": 1,
+      "schema_version": "1",
+      "generated_at_ms": 1
+    },
+    "detail": {
+      "session_pk": "27e33677905b20d4f2d60b85295699439d180fa16c8094e8334c111cf4132e4d",
+      "harness_id": "codex",
+      "host_session_id": "browser-session",
+      "child_id_opt": "agent",
+      "project_key": "/fixture/workspace",
+      "worktree_path": "/fixture/workspace",
+      "context_generation": 1,
+      "parent_session_pk": "1765535b1a16a7b507e256f182706a5370cbc2e7f8368c322a65f0a4fb67cb2e",
+      "active_phase": "idle",
+      "counts": {
+        "recommended": 1,
+        "load_requested": 0,
+        "delivered": 0,
+        "unknown": 0,
+        "stale": 0
+      },
+      "static_baseline_est": 10,
+      "net_tokens_saved_est": -13,
+      "tokens_saved_est": -13,
+      "last_event_at_ms": 1,
+      "is_pinned": false,
+      "skills": [
+        {
+          "scope_root_id": "global",
+          "skill_id": "pdf-extract",
+          "delivery_state": "recommended",
+          "delivered_via": null,
+          "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
+          "last_probability_bps": 8000,
+          "ema_probability_bps": 8000,
+          "last_tier": "required",
+          "last_reason": "required_match",
+          "recommended_count": 1,
+          "updated_at_ms": 1,
+          "pinned": false,
+          "muted": false
+        }
+      ],
+      "updated_at_ms": 1,
+      "pinned_skills": [],
+      "muted_skills": [],
+      "snapshot_event_seq": 7,
+      "schema_version": "1",
+      "generated_at_ms": 1
+    },
+    "preview": {
+      "schema_version": "1",
+      "scope_root_id": "global",
+      "skill_id": "pdf-extract",
+      "content": "---\nname: pdf-extract\ndescription: Extract PDF tables into CSV.\nkeywords: [pdf, tables]\n---\n\n# Extract PDF tables\n",
+      "returned_bytes": 114,
+      "total_bytes": 114,
+      "offset_bytes": 0,
+      "next_offset": null,
+      "truncated": false,
+      "file_sha256": "sha256:28937b4495c05ac1433f6fd217809ccf430fd1d47950e040586a08f69f3c8a79",
+      "content_fingerprint": "sha256:e453a46f11d3ef4c9a3712195d1577f278c9a9e7263f131d565852bd643b962d",
+      "session_binding": "unbound",
+      "read_only": true,
+      "generated_at_ms": 1
+    },
+    "accepted": {
+      "operation_id": "fixture-operation",
+      "status": "queued",
+      "schema_version": "1",
+      "generated_at_ms": 1
+    },
+    "operation": {
+      "operation_id": "fixture-operation",
+      "status": "succeeded",
+      "created_at_ms": 1,
+      "updated_at_ms": 1,
+      "result": {
+        "schema_version": "1",
+        "version": "<version>",
+        "target": "<target>",
+        "config_path": "/fixture/config/skill-issue/config.toml",
+        "model_pin": "fixture@1.0.0",
+        "store_healthy": true,
+        "indexed_skills": 1,
+        "issue_count": 0,
+        "posts_sent": 1,
+        "effective_invocation": {
+          "profile": "adaptive",
+          "max_posts_per_turn": 6,
+          "max_posts_per_minute": 12,
+          "max_posts_per_session": 60,
+          "debounce_ms": 1500,
+          "cache_ttl_ms": 300000
+        },
+        "probe": {
+          "status": "ok",
+          "mode": "noul"
+        },
+        "circuit_breaker": "closed",
+        "global_root_present": true,
+        "harnesses": [
+          {
+            "harness_id": "codex",
+            "detected": true,
+            "installed": false,
+            "scope": "project",
+            "divergent_skill_roots": [
+              "/fixture/.codex/skills"
+            ],
+            "remediation_hint": "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+          },
+          {
+            "harness_id": "antigravity",
+            "detected": false,
+            "installed": false,
+            "scope": "project",
+            "divergent_skill_roots": [],
+            "remediation_hint": null
+          },
+          {
+            "harness_id": "claude",
+            "detected": false,
+            "installed": false,
+            "scope": "project",
+            "divergent_skill_roots": [],
+            "remediation_hint": null
+          },
+          {
+            "harness_id": "cursor",
+            "detected": false,
+            "installed": false,
+            "scope": "project",
+            "divergent_skill_roots": [],
+            "remediation_hint": null
+          },
+          {
+            "harness_id": "qoder",
+            "detected": false,
+            "installed": false,
+            "scope": "project",
+            "divergent_skill_roots": [],
+            "remediation_hint": null
+          },
+          {
+            "harness_id": "zcode",
+            "detected": false,
+            "installed": false,
+            "scope": "project",
+            "divergent_skill_roots": [],
+            "remediation_hint": null
+          },
+          {
+            "harness_id": "kimi",
+            "detected": false,
+            "installed": false,
+            "scope": "user",
+            "divergent_skill_roots": [],
+            "remediation_hint": null
+          },
+          {
+            "harness_id": "opencode",
+            "detected": false,
+            "installed": false,
+            "scope": "project",
+            "divergent_skill_roots": [],
+            "remediation_hint": null
+          },
+          {
+            "harness_id": "hermes",
+            "detected": false,
+            "installed": false,
+            "scope": "user",
+            "divergent_skill_roots": [],
+            "remediation_hint": null
+          },
+          {
+            "harness_id": "pi",
+            "detected": false,
+            "installed": false,
+            "scope": "project",
+            "divergent_skill_roots": [],
+            "remediation_hint": null
+          },
+          {
+            "harness_id": "openclaw",
+            "detected": false,
+            "installed": false,
+            "scope": "user",
+            "divergent_skill_roots": [],
+            "remediation_hint": null
+          }
+        ],
+        "divergent_skill_roots": [
+          "/fixture/.codex/skills"
+        ],
+        "remediation_hints": [
+          "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+        ],
+        "readiness_warnings": [
+          "DIVERGENT_SKILL_ROOT"
+        ],
+        "duplicate_skill_ids": []
+      },
+      "schema_version": "1",
+      "generated_at_ms": 1
+    }
+  },
+  "cli": {
+    "doctor": {
+      "schema_version": "1",
+      "version": "<version>",
+      "target": "<target>",
+      "config_path": "/fixture/config/skill-issue/config.toml",
+      "model_pin": "fixture@1.0.0",
+      "store_healthy": true,
+      "indexed_skills": 1,
+      "issue_count": 0,
+      "posts_sent": 0,
+      "effective_invocation": {
+        "profile": "adaptive",
+        "max_posts_per_turn": 6,
+        "max_posts_per_minute": 12,
+        "max_posts_per_session": 60,
+        "debounce_ms": 1500,
+        "cache_ttl_ms": 300000
+      },
+      "probe": {
+        "status": "not_run"
+      },
+      "circuit_breaker": "closed",
+      "global_root_present": true,
+      "harnesses": [
+        {
+          "harness_id": "codex",
+          "detected": true,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [
+            "/fixture/.codex/skills"
+          ],
+          "remediation_hint": "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+        },
+        {
+          "harness_id": "antigravity",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "claude",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "cursor",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "qoder",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "zcode",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "kimi",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "opencode",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "hermes",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "pi",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "openclaw",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        }
+      ],
+      "divergent_skill_roots": [
+        "/fixture/.codex/skills"
+      ],
+      "remediation_hints": [
+        "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+      ],
+      "readiness_warnings": [
+        "DIVERGENT_SKILL_ROOT"
+      ],
+      "duplicate_skill_ids": []
+    },
+    "ok": {
+      "schema_version": "1",
+      "version": "<version>",
+      "target": "<target>",
+      "config_path": "/fixture/config/skill-issue/config.toml",
+      "model_pin": "fixture@1.0.0",
+      "store_healthy": true,
+      "indexed_skills": 1,
+      "issue_count": 0,
+      "posts_sent": 1,
+      "effective_invocation": {
+        "profile": "adaptive",
+        "max_posts_per_turn": 6,
+        "max_posts_per_minute": 12,
+        "max_posts_per_session": 60,
+        "debounce_ms": 1500,
+        "cache_ttl_ms": 300000
+      },
+      "probe": {
+        "status": "ok",
+        "mode": "noul"
+      },
+      "circuit_breaker": "closed",
+      "global_root_present": true,
+      "harnesses": [
+        {
+          "harness_id": "codex",
+          "detected": true,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [
+            "/fixture/.codex/skills"
+          ],
+          "remediation_hint": "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+        },
+        {
+          "harness_id": "antigravity",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "claude",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "cursor",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "qoder",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "zcode",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "kimi",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "opencode",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "hermes",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "pi",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "openclaw",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        }
+      ],
+      "divergent_skill_roots": [
+        "/fixture/.codex/skills"
+      ],
+      "remediation_hints": [
+        "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+      ],
+      "readiness_warnings": [
+        "DIVERGENT_SKILL_ROOT"
+      ],
+      "duplicate_skill_ids": []
+    },
+    "skipped": {
+      "schema_version": "1",
+      "version": "<version>",
+      "target": "<target>",
+      "config_path": "/fixture/config/skill-issue/config.toml",
+      "model_pin": "fixture@1.0.0",
+      "store_healthy": true,
+      "indexed_skills": 0,
+      "issue_count": 0,
+      "posts_sent": 0,
+      "effective_invocation": {
+        "profile": "adaptive",
+        "max_posts_per_turn": 6,
+        "max_posts_per_minute": 12,
+        "max_posts_per_session": 60,
+        "debounce_ms": 1500,
+        "cache_ttl_ms": 300000
+      },
+      "probe": {
+        "status": "skipped",
+        "reason": "scorer_disabled"
+      },
+      "circuit_breaker": "closed",
+      "global_root_present": true,
+      "harnesses": [
+        {
+          "harness_id": "codex",
+          "detected": true,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [
+            "/fixture/.codex/skills"
+          ],
+          "remediation_hint": "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+        },
+        {
+          "harness_id": "antigravity",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "claude",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "cursor",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "qoder",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "zcode",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "kimi",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "opencode",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "hermes",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "pi",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "openclaw",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        }
+      ],
+      "divergent_skill_roots": [
+        "/fixture/.codex/skills"
+      ],
+      "remediation_hints": [
+        "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+      ],
+      "readiness_warnings": [
+        "DIVERGENT_SKILL_ROOT"
+      ],
+      "duplicate_skill_ids": []
+    },
+    "degraded": {
+      "schema_version": "1",
+      "version": "<version>",
+      "target": "<target>",
+      "config_path": "/fixture/config/skill-issue/config.toml",
+      "model_pin": "fixture@1.0.0",
+      "store_healthy": true,
+      "indexed_skills": 0,
+      "issue_count": 0,
+      "posts_sent": 1,
+      "effective_invocation": {
+        "profile": "adaptive",
+        "max_posts_per_turn": 6,
+        "max_posts_per_minute": 12,
+        "max_posts_per_session": 60,
+        "debounce_ms": 1500,
+        "cache_ttl_ms": 300000
+      },
+      "probe": {
+        "status": "degraded",
+        "reason": "noul_unsupported",
+        "http_status": 404
+      },
+      "circuit_breaker": "closed",
+      "global_root_present": true,
+      "harnesses": [
+        {
+          "harness_id": "codex",
+          "detected": true,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [
+            "/fixture/.codex/skills"
+          ],
+          "remediation_hint": "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+        },
+        {
+          "harness_id": "antigravity",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "claude",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "cursor",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "qoder",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "zcode",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "kimi",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "opencode",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "hermes",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "pi",
+          "detected": false,
+          "installed": false,
+          "scope": "project",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        },
+        {
+          "harness_id": "openclaw",
+          "detected": false,
+          "installed": false,
+          "scope": "user",
+          "divergent_skill_roots": [],
+          "remediation_hint": null
+        }
+      ],
+      "divergent_skill_roots": [
+        "/fixture/.codex/skills"
+      ],
+      "remediation_hints": [
+        "Review native codex skills and use skill-issue library isolate for a reversible migration to ~/.agents."
+      ],
+      "readiness_warnings": [
+        "DIVERGENT_SKILL_ROOT"
+      ],
+      "duplicate_skill_ids": []
+    }
+  }
+}

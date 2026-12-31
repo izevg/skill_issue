@@ -1,0 +1,8 @@
+{
+  "id": "skill-issue",
+  "name": "skill-issue",
+  "description": "Adds advisory skill recommendations to supported tool results.",
+  "activation": { "onStartup": true },
+  "contracts": { "agentToolResultMiddleware": ["openclaw"] },
+  "configSchema": { "type": "object", "additionalProperties": false }
+}

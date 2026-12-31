@@ -1,5 +1,11 @@
 /target
 .DS_Store
+.env
 /formal/lean/.lake
 /mutants.out
 /mutants.out.old
+
+node_modules/
+
+__pycache__/
+*.py[cod]

@@ -1,0 +1,19 @@
+# Pinned development toolchain installed via mise into ~/.local.
+# See AGENTS.md and docs/recipes/gitflow-and-release.md.
+[tools]
+rust = { version = "stable", components = "rustfmt,clippy", profile = "minimal" }
+# No prebuilt arm64 macOS binary exists for cargo-mutants, so this compiles once into ~/.local.
+"cargo:cargo-mutants" = "27.1.0"
+# Python and uv for Z3py formal checks (formal/z3/verify.py) and helper scripts.
+python = "3.13"
+uv = "0.13.8"
+# Node and pnpm for companion harness plugins and pinned polyscan invocations.
+node = "26"
+pnpm = "12"
+# JDK 21 for Specular TLA+/TLC model checking (formal/specular/run_tlc.sh).
+java = "temurin-21"
+# CI, shell, changelog, and docs tooling.
+"aqua:rhysd/actionlint" = "1.7.12"
+"aqua:koalaman/shellcheck" = "0.11.0"
+"aqua:orhun/git-cliff" = "2.14.2"
+"aqua:rust-lang/mdBook" = "0.5.4"

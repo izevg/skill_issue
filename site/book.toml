@@ -1,0 +1,16 @@
+# Assembled at build time by .github/scripts/build-site.sh into target/site/.
+[book]
+title = "skill-issue"
+description = "Continuous dynamic skill activation for AI coding agents: single-binary Rust runtime with SQLite WAL+FTS5, /v1/systemone coherence scoring, native harness hooks, and stdio MCP."
+language = "en"
+src = "src"
+
+[output.html]
+site-url = "/skill_issue/"
+git-repository-url = "https://github.com/izevg/skill_issue"
+default-theme = "light"
+preferred-dark-theme = "navy"
+additional-css = ["theme/skill-issue.css"]
+
+[output.html.search]
+enable = true

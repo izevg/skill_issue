@@ -1,0 +1,60 @@
+# cargo-mutants settings for the skill-issue workspace.
+# See docs/recipes/testing-and-mutants.md and .github/scripts/run-mutants.sh.
+# run-mutants.sh passes --output "$HOME/.cache/skill-issue/mutants/..." per cache key
+# (cargo-mutants does not expand `~` in TOML `output`).
+
+# Debug info slows mutant builds down (pair with `[profile.mutants]` in Cargo.toml).
+profile = "mutants"
+
+# Real-boundary SQLite, MCP, and hook tests need headroom under parallel load.
+timeout_multiplier = 3
+minimum_test_timeout = 60
+
+# Every mutant is either caught by a test or a gap to close. Add an entry here, with a
+# concrete equivalence or platform justification, only for a mutant that cannot be tested.
+# `check_missing_ancestors`, `forward_system_env`, and `identity_from_created` are
+# `#[cfg(windows)]`/`#[cfg(not(unix))]`-only helpers; cargo-mutants parses AST without
+# evaluating cfg predicates, so Unix runs cannot compile or exercise them.
+exclude_re = [
+    "check_missing_ancestors",
+    "forward_system_env",
+    "identity_from_created",
+    # Each ECE bin starts at zero. Subtracting every finite residual negates its
+    # sum, and the bin's absolute value removes that sign before aggregation.
+    '^crates/application/src/admin/parity/metrics\.rs(:[0-9]+:[0-9]+)?: replace \+= with -= in ece\z',
+    # TouchFocus::empty(0) and its derived Default both set all integer fields
+    # and both integer fields of the pending TouchSet to zero.
+    '^crates/domain/src/governor/touch_set\.rs(:[0-9]+:[0-9]+)?: replace fork_focus -> TouchFocus with Default::default\(\)\z',
+    # The three base64 input bytes occupy disjoint bit ranges after shifting.
+    # XOR and OR give the same result on operands whose bit ranges do not overlap.
+    '^crates/domain/src/identity\.rs(:[0-9]+:[0-9]+)?: replace \| with \^ in base64url_no_pad\z',
+    # Each fatal rank maps to exactly one reduction, so replacing an equal rank
+    # leaves the stored (rank, reduction) tuple identical.
+    '^crates/domain/src/breaker/batch\.rs(:[0-9]+:[0-9]+)?: replace < with <= in update_fatal\z',
+    # With a validated positive cooldown, saturating_add(cooldown_ms) is at
+    # least now_ms. A zero delay adds at most now_ms to the embargo maximum.
+    '^crates/domain/src/breaker/transitions\.rs(:[0-9]+:[0-9]+)?: replace > with >= in record_http_429\z',
+    # The implicit binary64 significand bit is bit 52. The fraction mask leaves
+    # only bits 0 through 51, so OR and XOR both set exactly bit 52.
+    '^crates/domain/src/activation/quantize\.rs(:[0-9]+:[0-9]+)?: replace \| with \^ in quantize_score_bps\z',
+    # DOMAIN_BITS lists each index once, so every one-bit operand is disjoint
+    # from the accumulated bits. OR and XOR therefore produce the same mask.
+    '^crates/domain/src/retrieval/context\.rs(:[0-9]+:[0-9]+)?: replace \| with \^ in known_domain_bits_mask\z',
+    # With no turns the loop picks nothing. With room <= header width any
+    # nonempty cleaned turn exceeds the budget, so both guards return None.
+    '^crates/domain/src/retrieval/context\.rs(:[0-9]+:[0-9]+)?: replace \|\| with && in pack_dialogue\z',
+    # A canonical catalog has one entry per (scope_root_id, skill_id).
+    # Two distinct entries for the same skill therefore differ in the scope
+    # component of the rank, so the two ranks cannot compare equal.
+    '^crates/domain/src/session/model\.rs(:[0-9]+:[0-9]+)?: replace < with <= in ActiveCatalog::winners_for_project\z',
+    # Ubuntu cannot compile these platform-specific walk implementations.
+    '^crates/adapters/src/library_fs/walk/(windows\.rs|unsupported/mod\.rs)(:[0-9]+:[0-9]+)?: ',
+    # Match only the individually gated fallback implementations in mixed-platform files.
+    '^crates/adapters/src/config/paths\.rs(:[0-9]+:[0-9]+)?: replace windows_platform_paths -> ',
+    '^crates/adapters/src/files\.rs(:[0-9]+:[0-9]+)?: replace sync_directory_metadata -> ',
+    '^crates/adapters/src/update/install\.rs(:[0-9]+:[0-9]+)?: replace check_executable_metadata -> ',
+    '^crates/adapters/src/update/install\.rs(:[0-9]+:[0-9]+)?: (replace swap_windows_executable -> |.* in swap_windows_executable\z)',
+    # Windows-only tasklist CSV parsing and SID/ACL verification cannot run on Unix.
+    '^crates/cli/src/ui/launch/discovery\.rs(:[0-9]+:[0-9]+)?: (?:replace process_id_windows -> .*|.* in process_id_windows)\z',
+    '^crates/cli/src/ui/launch/discovery\.rs(:[0-9]+:[0-9]+)?: (?:replace restrict_permissions_windows -> .*|.* in restrict_permissions_windows)\z',
+]

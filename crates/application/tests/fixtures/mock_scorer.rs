@@ -1,0 +1,173 @@
+//! Keyed deterministic `SystemOneScorerPort` and `ScorerCachePort` fakes.
+
+mod vectors;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use skill_issue_application::ports::{
+    CacheLookupError, ChoiceGroupRequest, DoctorProbeRequest, NoulChunkRequest, ProbeMode,
+    ScorerCachePort, ScorerChunkResult, ScorerWireOutcome, SystemOneScorerPort,
+};
+use skill_issue_domain::governor::{AbstractCacheKey, CacheBatch, CachedObservation};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WireKey {
+    Noul(Vec<u32>),
+    Choice(u32, Vec<u32>),
+    Probe(u8),
+}
+
+impl WireKey {
+    pub fn probe(mode: ProbeMode) -> Self {
+        Self::Probe(u8::from(mode == ProbeMode::Choice))
+    }
+}
+
+#[derive(Default)]
+pub struct MockScorer {
+    pub routes: RefCell<BTreeMap<WireKey, ScorerWireOutcome>>,
+    pub noul_calls: RefCell<Vec<NoulChunkRequest>>,
+    pub choice_calls: RefCell<Vec<ChoiceGroupRequest>>,
+    pub probe_calls: RefCell<Vec<DoctorProbeRequest>>,
+}
+
+impl MockScorer {
+    pub fn set_noul(&self, handles: Vec<u32>, outcome: ScorerWireOutcome) {
+        self.routes
+            .borrow_mut()
+            .insert(WireKey::Noul(handles), outcome);
+    }
+
+    pub fn set_choice(&self, group_id: u32, handles: Vec<u32>, outcome: ScorerWireOutcome) {
+        self.routes
+            .borrow_mut()
+            .insert(WireKey::Choice(group_id, handles), outcome);
+    }
+
+    pub fn set_probe(&self, mode: ProbeMode, outcome: ScorerWireOutcome) {
+        self.routes
+            .borrow_mut()
+            .insert(WireKey::probe(mode), outcome);
+    }
+
+    pub fn total_posts(&self) -> usize {
+        self.noul_calls.borrow().len()
+            + self.choice_calls.borrow().len()
+            + self.probe_calls.borrow().len()
+    }
+
+    pub fn last_probe_mode(&self) -> Option<ProbeMode> {
+        self.probe_calls.borrow().last().map(|p| p.mode)
+    }
+
+    pub fn score_single(handle: u32, score_bps: u16) -> ScorerWireOutcome {
+        ScorerWireOutcome::Scores(ScorerChunkResult {
+            observations: vec![CachedObservation {
+                handle,
+                score_bps,
+                group_id: 0,
+                none_bps: None,
+            }],
+        })
+    }
+
+    pub fn choice_single(handle: u32, score_bps: u16, none_bps: u16) -> ScorerWireOutcome {
+        ScorerWireOutcome::Scores(ScorerChunkResult {
+            observations: vec![CachedObservation {
+                handle,
+                score_bps,
+                group_id: 0,
+                none_bps: Some(none_bps),
+            }],
+        })
+    }
+
+    fn lookup(&self, key: WireKey) -> ScorerWireOutcome {
+        self.routes.borrow().get(&key).cloned().unwrap_or_else(|| {
+            panic!("Missing scorer route {key:?}"); // test-panic: unknown requests must fail the fixture
+        })
+    }
+}
+
+impl SystemOneScorerPort for MockScorer {
+    fn score_noul_chunk(&self, req: &NoulChunkRequest) -> ScorerWireOutcome {
+        self.noul_calls.borrow_mut().push(req.clone());
+        let handles: Vec<u32> = req.candidates.iter().map(|c| c.handle).collect();
+        self.lookup(WireKey::Noul(handles))
+    }
+
+    fn score_choice_group(&self, req: &ChoiceGroupRequest) -> ScorerWireOutcome {
+        self.choice_calls.borrow_mut().push(req.clone());
+        let handles: Vec<u32> = req.candidates.iter().map(|c| c.handle).collect();
+        self.lookup(WireKey::Choice(req.group_id, handles))
+    }
+
+    fn probe_endpoint(&self, req: &DoctorProbeRequest) -> ScorerWireOutcome {
+        self.probe_calls.borrow_mut().push(req.clone());
+        self.lookup(WireKey::probe(req.mode))
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryCache {
+    pub entries: RefCell<Vec<CacheBatch>>,
+    pub writes: RefCell<Vec<CacheBatch>>,
+    pub digest_calls: RefCell<Vec<AbstractCacheKey>>,
+    pub topic_calls: RefCell<Vec<(String, String)>>,
+    pub get_calls: RefCell<usize>,
+    pub put_calls: RefCell<usize>,
+}
+
+impl ScorerCachePort for MemoryCache {
+    fn batch_key_digest(&self, key: &AbstractCacheKey) -> String {
+        self.digest_calls.borrow_mut().push(key.clone());
+        vectors::batch(key)
+    }
+
+    fn hash_topic_token(&self, scope_key: &str, token: &str) -> String {
+        self.topic_calls
+            .borrow_mut()
+            .push((scope_key.to_owned(), token.to_owned()));
+        vectors::topic(scope_key, token)
+    }
+
+    fn get_cached_batch(
+        &self,
+        key: &AbstractCacheKey,
+    ) -> Result<Option<CacheBatch>, CacheLookupError> {
+        *self.get_calls.borrow_mut() += 1;
+        Ok(self
+            .entries
+            .borrow()
+            .iter()
+            .find(|batch| batch.key == *key)
+            .cloned())
+    }
+
+    fn put_cached_batch(&self, batch: &CacheBatch) -> Result<(), CacheLookupError> {
+        *self.put_calls.borrow_mut() += 1;
+        self.writes.borrow_mut().push(batch.clone());
+        Ok(())
+    }
+}
+
+pub struct NoulCallback<'a> {
+    pub scorer: &'a MockScorer,
+    pub before_reply: &'a dyn Fn(&NoulChunkRequest),
+}
+
+impl SystemOneScorerPort for NoulCallback<'_> {
+    fn score_noul_chunk(&self, req: &NoulChunkRequest) -> ScorerWireOutcome {
+        (self.before_reply)(req);
+        self.scorer.score_noul_chunk(req)
+    }
+
+    fn score_choice_group(&self, req: &ChoiceGroupRequest) -> ScorerWireOutcome {
+        self.scorer.score_choice_group(req)
+    }
+
+    fn probe_endpoint(&self, req: &DoctorProbeRequest) -> ScorerWireOutcome {
+        self.scorer.probe_endpoint(req)
+    }
+}

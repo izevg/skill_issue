@@ -1,0 +1,27 @@
+# Hookah 0.8.0 project configuration for skill-issue dogfooding.
+# Only valid Hookah 0.8.0 schema keys are used here (unknown keys are ignored).
+# - CLI flag `--max-score 0` is enforced by .github/scripts/verify-slop.sh and CI.
+# - Incremental mutation cache (~/.cache/skill-issue/mutants) is passed via --output
+#   by .github/scripts/run-mutants.sh.
+
+[policy]
+mode = "strict"
+
+[shell_guard]
+enabled = true
+
+[slop]
+mode = "block"
+# Default profile enforces max_cc = 10, max_nesting = 4, max_function_sloc = 80,
+# max_params = 6, and max_file_sloc = 400 (matching AGENTS.md and anti-slop.md).
+profile = "default"
+
+[slop.rules]
+complexity = true
+duplication = true
+comments = true
+escapes = true
+
+[slop.external]
+enabled = true
+phase = "stop"
