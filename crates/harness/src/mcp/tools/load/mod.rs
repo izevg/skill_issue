@@ -123,10 +123,7 @@ pub(crate) fn observed_selector(value: Value) -> Result<ObservedSelector, Applic
 pub(super) fn load(scope: &Scope<'_>, input: LoadArgs) -> Result<ToolCallOutput, ApplicationError> {
     let skill_id = input.validate(scope.server.options.compat_tool_aliases)?;
     let resolved = scope.resolve_with_token(input.session_token.as_deref())?;
-    let effective = Scope {
-        server: scope.server,
-        session: resolved.session.as_ref(),
-    };
+    let effective = scope.with_session(resolved.session.as_ref());
     let target = target(&effective, skill_id)?;
     let request = stage_request(&effective, &target, &input.window);
     if request.session.is_none() {

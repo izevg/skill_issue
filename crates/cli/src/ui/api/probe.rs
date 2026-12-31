@@ -61,6 +61,7 @@ fn lookup(server: &Server, request: &Request) -> Result<Response, Failure> {
     let project_root = input
         .project_key
         .filter(|value| !value.trim().is_empty())
+        .map(|value| crate::project::normalize_project_key(&value))
         .unwrap_or_else(|| fresh.project().to_owned());
     let started = Instant::now();
     let result = search_skills(

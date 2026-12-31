@@ -232,6 +232,16 @@ fn mcp_tools_list_advertises_session_token_and_rejects_malformed_syntax() -> Tes
             "search_skills",
             json!({"query": "sql", "session_token": "st_UPPERCASE0000000000000000000000"}),
         ),
+        mcp_tool_call(
+            5,
+            "read_skill_resource",
+            json!({"skill_id": "sql-opt", "path": "references/a.md", "session_token": "BAD"}),
+        ),
+        mcp_tool_call(
+            6,
+            "load_skill_reference",
+            json!({"skill_key": "sql-opt", "session_token": "BAD"}),
+        ),
     ];
     let mut stdout = Vec::new();
 
@@ -248,17 +258,26 @@ fn mcp_tools_list_advertises_session_token_and_rejects_malformed_syntax() -> Tes
     let tools = frames[1]["result"]["tools"]
         .as_array()
         .ok_or("missing tools list")?;
-    let search_schema = &tools[0]["inputSchema"]["properties"]["session_token"];
-    let load_schema = &tools[1]["inputSchema"]["properties"]["session_token"];
-    assert_eq!(search_schema["pattern"], "^st_[0-9a-f]{32}$");
-    assert_eq!(load_schema["pattern"], "^st_[0-9a-f]{32}$");
-    assert_eq!(
-        frames[2]["result"]["structuredContent"]["error"]["code"],
-        "INVALID_ARGS"
-    );
-    assert_eq!(
-        frames[3]["result"]["structuredContent"]["error"]["code"],
-        "INVALID_ARGS"
-    );
+    for name in [
+        "search_skills",
+        "load_skill",
+        "read_skill_resource",
+        "load_skill_reference",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .ok_or("missing tool schema")?;
+        assert_eq!(
+            tool["inputSchema"]["properties"]["session_token"]["pattern"],
+            "^st_[0-9a-f]{32}$"
+        );
+    }
+    for frame in &frames[2..6] {
+        assert_eq!(
+            frame["result"]["structuredContent"]["error"]["code"],
+            "INVALID_ARGS"
+        );
+    }
     Ok(())
 }

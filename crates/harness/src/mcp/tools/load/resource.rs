@@ -14,6 +14,7 @@ pub(in crate::mcp::tools) struct ResourceArgs {
     skill_id: String,
     path: Option<String>,
     section: Option<String>,
+    session_token: Option<String>,
     #[serde(flatten)]
     window: Window,
 }
@@ -23,6 +24,7 @@ pub(in crate::mcp::tools) struct ResourceArgs {
 pub(in crate::mcp::tools) struct ReferenceArgs {
     skill_key: String,
     section: Option<String>,
+    session_token: Option<String>,
 }
 
 pub(in crate::mcp::tools) fn resource(
@@ -31,15 +33,20 @@ pub(in crate::mcp::tools) fn resource(
 ) -> Result<Value, ApplicationError> {
     args.window.validate(RESOURCE_CAP)?;
     let path = resource_path(args.path, args.section.as_deref())?;
-    let target = target(scope, &args.skill_id)?;
-    let result = read(scope, &target, path, args.section, args.window)?;
-    Ok(json!({
-        "schema_version":"1","skill_id":result.skill_id,"rel_path":result.rel_path,"content":result.content,
+    let resolved = scope.resolve_with_token(args.session_token.as_deref())?;
+    let effective = scope.with_session(resolved.session.as_ref());
+    let target = target(&effective, &args.skill_id)?;
+    let result = read(&effective, &target, path, args.section, args.window)?;
+    let mut value = json!({
+        "schema_version":"1","session_binding":effective.binding_label(),
+        "skill_id":result.skill_id,"rel_path":result.rel_path,"content":result.content,
         "content_fingerprint":result.resource_fingerprint,"catalog_fingerprint":result.catalog_fingerprint,
         "resource_fingerprint":result.resource_fingerprint,"sha256":result.sha256,"total_bytes":result.total_bytes,
         "offset_bytes":result.offset_bytes,"returned_bytes":result.content.len(),"next_offset":result.next_offset,
         "truncated":result.truncated
-    }))
+    });
+    attach_scope_fields(&mut value, &effective, resolved.token_stale);
+    Ok(value)
 }
 
 fn resource_path(path: Option<String>, section: Option<&str>) -> Result<String, ApplicationError> {
@@ -94,31 +101,52 @@ pub(in crate::mcp::tools) fn reference(
     scope: &Scope<'_>,
     args: ReferenceArgs,
 ) -> Result<Value, ApplicationError> {
-    let target = target(scope, &args.skill_key)?;
+    nonblank(&args.skill_key)?;
+    let resolved = scope.resolve_with_token(args.session_token.as_deref())?;
+    let effective = scope.with_session(resolved.session.as_ref());
+    let target = target(&effective, &args.skill_key)?;
     let section = args.section.filter(|section| !section.trim().is_empty());
+    let (content, truncated, fallback) = resolve_reference(&effective, &target, &section)?;
+    let mut value = reference_json(&target, section, content, truncated, fallback);
+    if args.session_token.is_some() {
+        value["session_binding"] = json!(effective.binding_label());
+        attach_scope_fields(&mut value, &effective, resolved.token_stale);
+    }
+    Ok(value)
+}
+
+fn resolve_reference(
+    scope: &Scope<'_>,
+    target: &Target,
+    section: &Option<String>,
+) -> Result<(String, bool, bool), ApplicationError> {
     if section.is_some() {
-        match read(
+        return match read(
             scope,
-            &target,
+            target,
             String::new(),
             section.clone(),
             Window::default(),
         ) {
-            Ok(output) => {
-                return Ok(reference_json(
-                    &target,
-                    section,
-                    output.content,
-                    output.truncated,
-                    false,
-                ));
+            Ok(output) => Ok((output.content, output.truncated, false)),
+            Err(ApplicationError::ResourceNotFound(_)) => {
+                let (content, truncated) = concatenate(scope, target)?;
+                Ok((content, truncated, true))
             }
-            Err(ApplicationError::ResourceNotFound(_)) => {}
-            Err(error) => return Err(error),
-        }
+            Err(error) => Err(error),
+        };
     }
-    let (content, truncated) = concatenate(scope, &target)?;
-    Ok(reference_json(&target, section, content, truncated, true))
+    let (content, truncated) = concatenate(scope, target)?;
+    Ok((content, truncated, true))
+}
+
+fn attach_scope_fields(value: &mut Value, scope: &Scope<'_>, token_stale: bool) {
+    if let Some(session) = scope.session {
+        value["context_generation"] = json!(session.generation);
+    }
+    if token_stale {
+        value["session_token_stale"] = json!(true);
+    }
 }
 
 fn reference_json(

@@ -1,5 +1,5 @@
 use std::{
-    env, fs,
+    env,
     io::{self, Read},
     path::Path,
     process::{Command, Stdio},
@@ -297,74 +297,14 @@ fn git_diagnostic(stage: &str, kind: io::ErrorKind) {
 }
 
 fn resolve_git_scope(path: &Path) -> Option<(String, String)> {
-    let canonical = git_value("workspace", dunce::canonicalize(path))?;
-    for ancestor in canonical.ancestors() {
-        let dot_git = ancestor.join(".git");
-        let meta = match fs::symlink_metadata(&dot_git) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                git_diagnostic("git_metadata", err.kind());
-                return None;
-            }
-            Ok(meta) => meta,
-        };
-        return git_entry_scope(ancestor, &dot_git, meta);
-    }
-    let dir = canonical.to_str()?.to_owned();
-    Some((dir.clone(), dir))
-}
-
-fn git_entry_scope(root: &Path, dot_git: &Path, meta: fs::Metadata) -> Option<(String, String)> {
-    let worktree = root.to_str()?.to_owned();
-    let project = if meta.is_dir() {
-        worktree.clone()
-    } else if meta.is_file() {
-        resolve_worktree_project(dot_git, root)?
-    } else {
-        git_diagnostic("git_metadata", io::ErrorKind::InvalidData);
-        return None;
-    };
-    Some((project, worktree))
-}
-
-fn git_value<T>(stage: &str, result: io::Result<T>) -> Option<T> {
-    match result {
-        Ok(value) => Some(value),
+    match crate::project::resolve_git_scope(path) {
+        Ok(scope) => Some((
+            scope.project_root.to_str()?.to_owned(),
+            scope.worktree_root.to_str()?.to_owned(),
+        )),
         Err(error) => {
-            git_diagnostic(stage, error.kind());
+            git_diagnostic(error.stage, error.kind);
             None
-        }
-    }
-}
-
-fn resolve_worktree_project(dot_git: &Path, worktree_root: &Path) -> Option<String> {
-    let text = git_value("git_file_read", fs::read_to_string(dot_git))?;
-    let raw = text
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("gitdir:"))
-        .map(str::trim);
-    let Some(raw) = raw.filter(|value| !value.is_empty()) else {
-        git_diagnostic("git_file_read", io::ErrorKind::InvalidData);
-        return None;
-    };
-    let gitdir = git_value("gitdir", dunce::canonicalize(worktree_root.join(raw)))?;
-    let common = worktree_common_dir(&gitdir)?;
-    common.parent()?.to_str().map(str::to_owned)
-}
-
-fn worktree_common_dir(gitdir: &Path) -> Option<std::path::PathBuf> {
-    match fs::read_to_string(gitdir.join("commondir")) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Some(gitdir.parent()?.parent()?.to_path_buf())
-        }
-        result => {
-            let rel = git_value("commondir_read", result)?;
-            if rel.trim().is_empty() {
-                git_diagnostic("commondir_read", io::ErrorKind::InvalidData);
-                return None;
-            }
-            git_value("commondir", dunce::canonicalize(gitdir.join(rel.trim())))
         }
     }
 }

@@ -1,5 +1,6 @@
 mod budget;
 mod negative;
+mod resource;
 
 use std::{
     fs,

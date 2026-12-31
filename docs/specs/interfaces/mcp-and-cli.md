@@ -58,13 +58,20 @@ The internal session key is `sha256(harness_id || 0x00 || verified_host_session_
 
 ### Centralized MCP gateway correlation
 
-An unbound `skill-issue mcp` process can serve multiple workspaces. It compares a claimed `initialize.params._meta.session.project_root` with the independently resolved launch project. A matching claim grants no project access. A conflict returns `SESSION_BINDING_CONFLICT`. Catalog queries use only global and user-global extra roots (`project_key IS NULL`), even when the launch directory has local skills.
+An unbound `skill-issue mcp` process can serve multiple workspaces. It compares a claimed `initialize.params._meta.session.project_root` with the independently resolved launch project. A matching claim grants no project access. A conflict returns `SESSION_BINDING_CONFLICT`. Without a per-call `session_token`, catalog queries use only global and user-global extra roots (`project_key IS NULL`), even when the launch directory has local skills.
+
+Session hooks mint an opaque per-generation delivery token (`^st_[0-9a-f]{32}$`) scoped to the active session and generation. Callers may pass `session_token` on `search_skills`, `load_skill`, `read_skill_resource`, and `load_skill_reference`:
+
+- **Syntax and bound conflicts:** A malformed `session_token` returns `INVALID_ARGS`. On a launcher-bound MCP server, a token that does not match the bound session returns `SESSION_BINDING_CONFLICT`.
+- **Active token on an unbound gateway:** Resolves the active session's canonical `project_root` and current `context_generation` (exposing project-scoped skills and project winners shadowing global skills) and reports `session_binding: "bound"`.
+- **Stale or unknown token (fail-open):** On an unbound gateway, a post-compaction, expired, or unknown token fails open to global roots with `session_binding: "unbound"` and `session_token_stale: true`, without mutating delivery state.
+- **Post-flush delivery confirmation:** For a token-bound whole-file `load_skill` call, the server stages `load_requested` before writing the JSON-RPC frame and commits terminal `delivered` (`delivered_via: "mcp"`) only after `stdout` write and flush succeed. Transport flush failure leaves the slot `load_requested` (never `delivered`). Ranged/windowed loads, `search_skills`, `read_skill_resource`, and `load_skill_reference` are strictly read-only and never mutate delivery state.
 
 `load_skill` returns the canonical `content`, `file_sha256`, `total_bytes`, `returned_bytes`, `offset_bytes`, explicit `next_offset`, `truncated`, `session_binding` and `content_fingerprint`. Plain `skill-issue hook <harness>` parses `PostToolUse` and returns the host acknowledgment before opening the session store. It cannot start a session, stage `load_requested`, record a failure or suppress a recommendation. Prompt and lifecycle hooks have separate handling.
 
 A trusted launcher can correlate an observed call with an existing session using the [gateway correlation rules](../core/session-state-machine.md#centralized-mcp-gateway-posttooluse-correlation). It must authenticate the originating generation, worktree, tool ID and timestamp independently. A verified request can stage a pending gateway load. Only a matching context-insertion receipt and verified full bytes allow `delivered_via: "mcp"`. No shipped CLI hook makes that attestation.
 
-A local read, JSON-RPC response, pipe write/flush, tool exit status or confirmation from an untrusted caller does not attest model receipt. A bound response may report `load_requested`. Authenticated partial/failure or expiry makes it `unknown`. Broken or discarded streams, host truncation, and unacknowledged full responses cannot newly enter `delivered`. Read `skill_status` or `session status` for the independently committed receipt state.
+Without an active per-call `session_token` or trusted host receipt, a local read, JSON-RPC response, pipe write/flush, tool exit status or confirmation from an untrusted caller does not attest model receipt. A launcher-bound response without token confirmation reports `load_requested`; authenticated partial/failure or expiry makes it `unknown`. Broken or discarded streams, host truncation, and unacknowledged full responses cannot newly enter `delivered`. Read `skill_status` or `session status` for the committed session state.
 
 ## Stdio MCP Tool Contracts
 
@@ -88,7 +95,7 @@ Enabled via `compat_tool_aliases = true` in the centralized user config (`~/.con
 | `list_skills` | Scoped catalog summary | Returns `{count, skills: [{skill_id, skill_key, keywords}]}` (no descriptions dump; `skill_key` mirrors `skill_id`). |
 | `search_skill` | `search_skills` | Accepts `(query, limit?)`; maps `results[].skill_id` -> `skill_key`, omits `skill-issue`-only extra fields unless `compat_extended_fields = true`, emits `{query, count, results}` (plus `ranker` only when `expose_ranker = true`). |
 | `load_skill` (`skill_key` param) | `load_skill` | Accepts `skill_key` as legacy alias for `skill_id`; if both `skill_id` and `skill_key` are supplied and differ, rejects with `INVALID_ARGS`. |
-| `load_skill_reference` | `read_skill_resource` | Accepts `(skill_key, section?)`; extracts matching `H1`..`H6` heading from `references/*.md` (falling back to concatenated `references/*.md` when no heading matches, with explicit `fallback_full_references: true` and `truncated` flag), returning `{skill_key, section, references_md, version, truncated?}`. |
+| `load_skill_reference` | `read_skill_resource` | Accepts `(skill_key, section?, session_token?)`; extracts matching `H1`..`H6` heading from `references/*.md` (falling back to concatenated `references/*.md` when no heading matches, with explicit `fallback_full_references: true` and `truncated` flag), returning `{skill_key, section, references_md, version, fallback_full_references, truncated}` plus session-binding metadata when `session_token` is supplied. |
 
 ### 1. `search_skills`
 
@@ -100,7 +107,8 @@ Enabled via `compat_tool_aliases = true` in the centralized user config (`~/.con
   "properties": {
     "query": { "type": "string", "minLength": 1 },
     "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 10 },
-    "include_delivered": { "type": "boolean", "default": true }
+    "include_delivered": { "type": "boolean", "default": true },
+    "session_token": { "type": "string", "pattern": "^st_[0-9a-f]{32}$" }
   },
   "additionalProperties": false
 }
@@ -148,6 +156,7 @@ Key resolution follows a deterministic order: try exact trimmed `skill_id` first
   "properties": {
     "skill_id": { "type": "string", "minLength": 1 },
     "skill_key": { "type": "string", "minLength": 1 },
+    "session_token": { "type": "string", "pattern": "^st_[0-9a-f]{32}$" },
     "offset_bytes": { "type": "integer", "minimum": 0, "default": 0 },
     "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144 },
     "expected_fingerprint": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
@@ -214,8 +223,9 @@ When both aliases are supplied they must be identical strings before resolution.
   "required": ["skill_id"],
   "properties": {
     "skill_id": { "type": "string", "minLength": 1 },
-    "path": { "type": "string" },
-    "section": { "type": "string" },
+    "path": { "type": "string", "minLength": 1 },
+    "section": { "type": "string", "minLength": 1 },
+    "session_token": { "type": "string", "pattern": "^st_[0-9a-f]{32}$" },
     "offset_bytes": { "type": "integer", "minimum": 0, "default": 0 },
     "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 131072 },
     "expected_fingerprint": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }

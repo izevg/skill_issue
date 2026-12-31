@@ -14,7 +14,7 @@ use crate::{
 pub(crate) fn run(project_root: Option<PathBuf>) -> Result<ResultOutput, Failure> {
     let runtime = Runtime::open(Local::discover()?)?;
     let project = match project_root {
-        Some(path) => dunce::canonicalize(&path)?
+        Some(path) => crate::project::resolve_project_root(&path)?
             .into_os_string()
             .into_string()
             .map_err(|_| Failure::usage("Project root path must be valid UTF-8"))?,

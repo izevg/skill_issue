@@ -101,6 +101,13 @@ impl Scope<'_> {
         }
     }
 
+    fn with_session<'a>(&'a self, session: Option<&'a SessionRef>) -> Scope<'a> {
+        Scope {
+            server: self.server,
+            session,
+        }
+    }
+
     fn project(&self) -> &str {
         // The launch project validates initialize claims only. Unbound lookups see global roots.
         self.session.map_or("", |s| s.scope.project_root.as_str())

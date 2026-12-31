@@ -234,15 +234,7 @@ fn operator_home(paths: &AppPaths) -> Result<&Path, Failure> {
 }
 
 pub(crate) fn current_project() -> Result<PathBuf, Failure> {
-    let current = dunce::canonicalize(env::current_dir()?)?;
-    for parent in current.ancestors() {
-        match fs::symlink_metadata(parent.join(".git")) {
-            Ok(_) => return Ok(parent.into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(current)
+    Ok(crate::project::resolve_project_root(&env::current_dir()?)?)
 }
 
 fn path_text(path: &Path) -> Result<String, Failure> {

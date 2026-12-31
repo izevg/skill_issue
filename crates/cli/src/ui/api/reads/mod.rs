@@ -86,8 +86,9 @@ fn preview(
     let project = request
         .query
         .get("project_key")
-        .map_or(runtime.project(), String::as_str);
-    let resolved = runtime.root_for(project, skill)?;
+        .map(|value| crate::project::normalize_project_key(value))
+        .unwrap_or_else(|| runtime.project().to_owned());
+    let resolved = runtime.root_for(&project, skill)?;
     if resolved.scope_root_id != root {
         return Ok(None);
     }
@@ -96,7 +97,7 @@ fn preview(
         max_bytes: query_number(request, "max_bytes")?,
         expected_fingerprint: request.query.get("expected_fingerprint").cloned(),
     };
-    let mut value = load_from(runtime, project, resolved, skill, window)?;
+    let mut value = load_from(runtime, &project, resolved, skill, window)?;
     value["read_only"] = json!(true);
     Ok(Some(value))
 }
@@ -179,11 +180,18 @@ fn sessions(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {
     let snapshot = runtime.store.read_ui_snapshot()?;
     let mut states: Vec<_> = snapshot.sessions.iter().collect();
     states.sort_by_key(|state| std::cmp::Reverse(state.last_activity_ms));
-    let project = request.query.get("project_key");
+    let project = request
+        .query
+        .get("project_key")
+        .map(|value| crate::project::normalize_project_key(value));
     let limit = bounded(request, "limit", 50, 250)?;
     let sessions: Vec<_> = states
         .iter()
-        .filter(|state| project.is_none_or(|key| state.session_ref().scope.project_root == *key))
+        .filter(|state| {
+            project
+                .as_ref()
+                .is_none_or(|key| state.session_ref().scope.project_root == *key)
+        })
         .take(limit)
         .map(|state| session_status(state, &snapshot))
         .collect();

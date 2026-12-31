@@ -37,10 +37,7 @@ fn input(tool: Tool, aliases: bool) -> Value {
         Tool::Search | Tool::LegacySearch => search(&mut schema, tool),
         Tool::Load => load(&mut schema, aliases),
         Tool::Resource => resource(&mut schema),
-        Tool::Reference => {
-            schema["properties"] = json!({"skill_key": key(), "section": {"type": "string"}});
-            schema["required"] = json!(["skill_key"]);
-        }
+        Tool::Reference => reference(&mut schema),
         _ => {}
     }
     schema
@@ -97,8 +94,26 @@ fn load(schema: &mut Value, aliases: bool) {
 }
 
 fn resource(schema: &mut Value) {
-    schema["properties"] = json!({"skill_id":key(), "path":key(), "section":key()});
+    schema["properties"] = json!({
+        "skill_id": key(),
+        "path": key(),
+        "section": key(),
+        "session_token": session_token_schema(
+            "Optional session delivery token from the skill recommendation hook; pass it to resolve project-scoped skill resources for your active session.",
+        )
+    });
     schema["required"] = json!(["skill_id"]);
     schema["anyOf"] = json!([{"required":["path"]}, {"required":["section"]}]);
     add_window(schema, super::load::RESOURCE_CAP);
+}
+
+fn reference(schema: &mut Value) {
+    schema["properties"] = json!({
+        "skill_key": key(),
+        "section": {"type": "string"},
+        "session_token": session_token_schema(
+            "Optional session delivery token from the skill recommendation hook; pass it to resolve project-scoped skill references for your active session.",
+        )
+    });
+    schema["required"] = json!(["skill_key"]);
 }

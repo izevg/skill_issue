@@ -11,12 +11,13 @@ use crate::{
 
 use super::Request;
 
-pub(super) fn project_param<'a>(runtime: &'a Runtime, request: &'a Request) -> &'a str {
+pub(super) fn project_param(runtime: &Runtime, request: &Request) -> String {
     request
         .query
         .get("project_root")
         .or_else(|| request.query.get("project_key"))
-        .map_or(runtime.project(), String::as_str)
+        .map(|value| crate::project::normalize_project_key(value))
+        .unwrap_or_else(|| runtime.project().to_owned())
 }
 
 pub(super) fn try_read(runtime: &Runtime, request: &Request) -> Option<Result<Value, Failure>> {
@@ -29,14 +30,14 @@ pub(super) fn try_read(runtime: &Runtime, request: &Request) -> Option<Result<Va
 
 pub(super) fn read_governance(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {
     let project = project_param(runtime, request);
-    let report = runtime.audit(project)?;
+    let report = runtime.audit(&project)?;
     Ok(audit_report_json(&report))
 }
 
 pub(super) fn read_status(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {
     let project = project_param(runtime, request);
     let mut status = index_status(runtime)?;
-    let winners = runtime.store.list_visible_winners(project)?;
+    let winners = runtime.store.list_visible_winners(&project)?;
     let skills: Vec<Value> = winners.iter().map(status_skill_json).collect();
     status["project_root"] = json!(project);
     status["skills"] = json!(skills);

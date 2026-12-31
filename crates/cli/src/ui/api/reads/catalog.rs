@@ -13,7 +13,8 @@ pub(super) fn read(runtime: &Runtime, request: &Request) -> Result<Value, Failur
     let project = request
         .query
         .get("project_key")
-        .map_or(runtime.project(), String::as_str);
+        .map(|value| crate::project::normalize_project_key(value))
+        .unwrap_or_else(|| runtime.project().to_owned());
     let query = request
         .query
         .get("q")
@@ -26,11 +27,11 @@ pub(super) fn read(runtime: &Runtime, request: &Request) -> Result<Value, Failur
         .transpose()
         .map_err(|_| Failure::usage("Invalid issues_only parameter"))?
         .unwrap_or_default();
-    let issues = group_issues(runtime, project)?;
+    let issues = group_issues(runtime, &project)?;
     let skills = if issues_only {
-        inspect_issues(runtime, project, query, issues)?
+        inspect_issues(runtime, &project, query, issues)?
     } else {
-        active(runtime, project, query, issues)?
+        active(runtime, &project, query, issues)?
     };
     Ok(json!({"skills":skills}))
 }

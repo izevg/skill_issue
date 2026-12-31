@@ -4,6 +4,7 @@ mod args;
 mod commands;
 mod eval;
 mod output;
+mod project;
 mod runtime;
 mod ui;
 

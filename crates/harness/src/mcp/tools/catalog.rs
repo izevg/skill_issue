@@ -40,10 +40,7 @@ pub(super) fn search(
     let legacy = matches!(tool, Tool::LegacySearch);
     let limit = validate_search(&input, legacy)?;
     let resolved = scope.resolve_with_token(input.session_token.as_deref())?;
-    let effective = Scope {
-        server: scope.server,
-        session: resolved.session.as_ref(),
-    };
+    let effective = scope.with_session(resolved.session.as_ref());
     let deps = &effective.server.deps.search;
     let result = search_skills(
         deps,
