@@ -9,6 +9,10 @@ use skill_issue_domain::safety::{ObjId, SkillIssueCode, SkillIssueSeverity, Walk
 use super::{Node, RESOURCE_LIMIT, SKILL_LIMIT, denied, read, walk};
 use crate::digest::sha256_hex;
 
+#[cfg(test)]
+#[path = "tests/scanner_limit.rs"]
+mod tests;
+
 struct Scanner<'a> {
     anchor: &'a Node,
     ancestors: BTreeSet<ObjId>,

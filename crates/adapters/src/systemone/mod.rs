@@ -4,6 +4,9 @@ mod loopback;
 mod phase;
 mod reply;
 
+#[cfg(test)]
+mod tests;
+
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Duration,
@@ -61,7 +64,7 @@ impl WireRequest<'_> {
         let config = Agent::config_builder()
             .https_only(tls)
             .tls_config(platform_tls())
-            .proxy(tls_proxy(tls))
+            .proxy(tls_proxy(tls, ureq::Proxy::try_from_env))
             .http_status_as_error(false)
             .max_idle_connections(0)
             .max_redirects(0)
@@ -98,8 +101,8 @@ pub(crate) fn platform_tls() -> TlsConfig {
         .build()
 }
 
-fn tls_proxy(tls: bool) -> Option<ureq::Proxy> {
-    tls.then(ureq::Proxy::try_from_env)
+fn tls_proxy(tls: bool, discover: impl FnOnce() -> Option<ureq::Proxy>) -> Option<ureq::Proxy> {
+    tls.then(discover)
         .flatten()
         .filter(|proxy| proxy.username().is_none() && proxy.password().is_none())
 }
@@ -240,12 +243,7 @@ impl SystemOneScorerPort for SystemOneClient {
         };
         let result = reply::decode(wire.send(), req.mode, 0, &candidates);
         match result {
-            ScorerWireOutcome::Scores(ref chunk)
-                if chunk
-                    .observations
-                    .first()
-                    .is_none_or(|row| req.mode == ProbeMode::Choice && row.none_bps.is_none()) =>
-            {
+            ScorerWireOutcome::Scores(ref chunk) if chunk.observations.is_empty() => {
                 ScorerWireOutcome::ParseError(
                     "SystemOne probe did not return a usable score".into(),
                 )

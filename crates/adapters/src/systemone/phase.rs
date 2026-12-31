@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::mpsc::{self, Sender},
     thread::{self, Scope},
 };
@@ -19,7 +19,7 @@ struct Window {
     next_send: u32,
     next_observation: u32,
     pending: BTreeMap<u32, Option<Completion>>,
-    in_flight: usize,
+    in_flight: BTreeSet<u32>,
     exhausted: bool,
 }
 
@@ -33,13 +33,13 @@ pub(super) fn run(
         let mut window = Window::default();
         loop {
             window.fill(scope, scorer, driver, parallelism.max(1), &send);
-            if window.in_flight == 0 {
+            if window.in_flight.is_empty() {
                 break;
             }
             let Ok(completion) = received.recv() else {
                 break;
             };
-            window.in_flight -= 1;
+            window.in_flight.remove(&completion.ordinal);
             window.observe(driver, completion);
         }
     });
@@ -54,7 +54,7 @@ impl Window {
         parallelism: usize,
         send: &Sender<Completion>,
     ) {
-        while !self.exhausted && self.in_flight + self.pending.len() < parallelism {
+        while !self.exhausted && self.in_flight.len() + self.pending.len() < parallelism {
             let Some(post) = driver.next_post() else {
                 self.exhausted = true;
                 break;
@@ -72,7 +72,9 @@ impl Window {
                 })
             });
             match worker {
-                Ok(_) => self.in_flight += 1,
+                Ok(_) => {
+                    self.in_flight.insert(ordinal);
+                }
                 Err(_) => self.observe(
                     driver,
                     Completion {
@@ -114,4 +116,75 @@ fn dispatch(post: ScorerPost, scorer: &SystemOneClient, ordinal: u32) -> ScorerW
         }
     }
     wire
+}
+
+#[cfg(test)]
+mod tests {
+    use skill_issue_application::ports::{BreakerFence, NoulChunkRequest, SystemOneEndpointConfig};
+    use skill_issue_domain::{
+        breaker::BreakerState,
+        governor::{CommittedPermit, OperationScope},
+    };
+
+    use super::*;
+
+    struct Driver {
+        posts: std::vec::IntoIter<ScorerPost>,
+        observations: Vec<(u64, ScorerWireOutcome)>,
+    }
+
+    impl ScorerPhaseDriver for Driver {
+        fn next_post(&mut self) -> Option<ScorerPost> {
+            self.posts.next()
+        }
+
+        fn observe(&mut self, permit: u64, outcome: ScorerWireOutcome) {
+            self.observations.push((permit, outcome));
+        }
+    }
+
+    fn expired_post(id: u64) -> Result<ScorerPost, skill_issue_application::ApplicationError> {
+        Ok(ScorerPost::Noul(NoulChunkRequest {
+            endpoint: SystemOneEndpointConfig::validate_new(
+                "http://127.0.0.1:1",
+                "judge@1.2.3",
+                None,
+            )?,
+            state: String::new(),
+            candidates: Vec::new(),
+            wire_body: "{}".into(),
+            deadline_ms: 0,
+            permit: CommittedPermit {
+                id,
+                scope: OperationScope::UnboundSearch {
+                    operation_id: "phase".into(),
+                },
+                charged_ms: 0,
+                consumed: true,
+            },
+            fence: BreakerFence::capture(&BreakerState::closed()),
+            allow_auth: false,
+        }))
+    }
+
+    #[test]
+    fn a_completed_post_frees_the_slot_and_an_empty_window_ends_the_phase()
+    -> Result<(), skill_issue_application::ApplicationError> {
+        // Arrange
+        let mut driver = Driver {
+            posts: vec![expired_post(41)?, expired_post(42)?].into_iter(),
+            observations: Vec::new(),
+        };
+        // Act
+        run(&SystemOneClient, &mut driver, 1);
+        // Assert
+        assert_eq!(
+            driver.observations,
+            [
+                (41, ScorerWireOutcome::Timeout),
+                (42, ScorerWireOutcome::Timeout)
+            ]
+        );
+        Ok(())
+    }
 }

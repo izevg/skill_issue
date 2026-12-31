@@ -4,6 +4,9 @@ mod github;
 mod install;
 mod state;
 
+#[cfg(test)]
+mod tests;
+
 use std::{fs, path::PathBuf};
 
 use skill_issue_application::{

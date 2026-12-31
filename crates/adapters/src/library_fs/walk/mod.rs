@@ -16,6 +16,10 @@ use super::{contain_io, denied};
 #[cfg(any(windows, test))]
 mod containment;
 
+#[cfg(test)]
+#[path = "../tests/walk.rs"]
+mod tests;
+
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod platform;

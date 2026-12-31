@@ -14,6 +14,10 @@ use skill_issue_domain::update::{ArchiveKind, Target, Version};
 use super::failed;
 use crate::files::sync_directory;
 
+#[cfg(test)]
+#[path = "tests/install.rs"]
+mod tests;
+
 const MAX_BINARY_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_EXPANDED_TAR: u64 = 192 * 1024 * 1024;
 
@@ -34,7 +38,7 @@ fn from_tar(bytes: &[u8], name: &str) -> Result<Option<Vec<u8>>, ApplicationErro
         if entry.header().entry_type().is_file()
             && entry.path().map_err(failed)?.file_name() == Some(name.as_ref())
         {
-            single_binary(&mut executable, entry)?;
+            single_binary(&mut executable, entry, MAX_BINARY_BYTES)?;
         }
     }
     Ok(executable)
@@ -46,10 +50,9 @@ fn from_zip(bytes: &[u8], name: &str) -> Result<Option<Vec<u8>>, ApplicationErro
     for index in 0..archive.len() {
         let entry = archive.by_index(index).map_err(failed)?;
         if entry.is_file()
-            && !entry.is_symlink()
             && Path::new(entry.name().map_err(failed)?.as_ref()).file_name() == Some(name.as_ref())
         {
-            single_binary(&mut executable, entry)?;
+            single_binary(&mut executable, entry, MAX_BINARY_BYTES)?;
         }
     }
     Ok(executable)
@@ -58,16 +61,17 @@ fn from_zip(bytes: &[u8], name: &str) -> Result<Option<Vec<u8>>, ApplicationErro
 fn single_binary(
     executable: &mut Option<Vec<u8>>,
     reader: impl Read,
+    limit: u64,
 ) -> Result<(), ApplicationError> {
     if executable.is_some() {
         return Err(failed("Archive has multiple executable entries"));
     }
     let mut bytes = Vec::new();
     reader
-        .take(MAX_BINARY_BYTES + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(failed)?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_BINARY_BYTES {
+    if bytes.is_empty() || bytes.len() as u64 > limit {
         return Err(failed("Archive executable has an invalid size"));
     }
     *executable = Some(bytes);
@@ -114,7 +118,11 @@ fn wait_for_version(child: &mut Child, stdout: &File) -> Result<ExitStatus, Appl
         if let Some(status) = child.try_wait().map_err(failed)? {
             return Ok(status);
         }
-        if Instant::now() >= deadline || stdout.metadata().map_err(failed)?.len() > 256 {
+        if version_budget_exhausted(
+            Instant::now(),
+            deadline,
+            stdout.metadata().map_err(failed)?.len(),
+        ) {
             child.kill().map_err(failed)?;
             child.wait().map_err(failed)?;
             return Err(failed(
@@ -123,6 +131,10 @@ fn wait_for_version(child: &mut Child, stdout: &File) -> Result<ExitStatus, Appl
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn version_budget_exhausted(now: Instant, deadline: Instant, output_bytes: u64) -> bool {
+    now >= deadline || output_bytes > 256
 }
 
 fn check_version(
@@ -147,7 +159,10 @@ fn set_executable(file: &File) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn set_executable(file: &File) -> io::Result<()> {
+use check_executable_metadata as set_executable;
+
+#[cfg(not(unix))]
+fn check_executable_metadata(file: &File) -> io::Result<()> {
     file.metadata().map(|_| ())
 }
 
@@ -174,7 +189,10 @@ fn swap(path: &Path, staged: &Path) -> Result<(), ApplicationError> {
 }
 
 #[cfg(windows)]
-fn swap(path: &Path, staged: &Path) -> Result<(), ApplicationError> {
+use swap_windows_executable as swap;
+
+#[cfg(windows)]
+fn swap_windows_executable(path: &Path, staged: &Path) -> Result<(), ApplicationError> {
     let old = path.with_extension("exe.old");
     match fs::remove_file(&old) {
         Ok(()) => {}

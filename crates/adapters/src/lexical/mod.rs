@@ -3,6 +3,9 @@
 mod concepts;
 mod stemmer;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 

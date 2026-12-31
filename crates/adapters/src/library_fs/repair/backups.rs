@@ -14,6 +14,10 @@ use skill_issue_domain::safety::FileImage;
 use super::{Node, SKILL_LIMIT, walk};
 use crate::{config::ensure_disjoint_from_cache, digest::sha256_hex};
 
+#[cfg(test)]
+#[path = "tests/backups.rs"]
+mod tests;
+
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Manifest {
     pub(super) backup_id: String,
@@ -142,8 +146,12 @@ impl Destination {
         for parent in self.node.path.ancestors().skip(1) {
             let directory = Node::anchor(parent)?;
             sync_directory(&directory)?;
-            if directory.id == root.id {
-                return Ok(());
+            if parent == root.path {
+                return if directory.id == root.id {
+                    Ok(())
+                } else {
+                    Err(changed_directory())
+                };
             }
         }
         Err(changed_directory())
@@ -248,9 +256,13 @@ fn publish(dir: &Node, name: &str, bytes: &[u8]) -> Result<(), ApplicationError>
 
     let fd = &dir.file;
     let temp = format!(".{name}.tmp");
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut file =
-        fs::File::from(openat(fd, temp.as_str(), flags, Mode::RUSR | Mode::WUSR).map_err(io)?);
+    let flags = OFlags::WRONLY
+        .union(OFlags::CREATE)
+        .union(OFlags::EXCL)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+    let mode = Mode::RUSR.union(Mode::WUSR);
+    let mut file = fs::File::from(openat(fd, temp.as_str(), flags, mode).map_err(io)?);
     let result = (|| {
         file.write_all(bytes).map_err(io)?;
         file.sync_all().map_err(io)?;

@@ -190,3 +190,86 @@ fn unconsumed_permit_is_denied_without_connecting() -> TestResult {
     assert!(socket.is_err_and(|error| error.kind() == ErrorKind::WouldBlock));
     Ok(())
 }
+
+#[test]
+fn a_probe_requires_a_score_for_its_requested_handle() -> TestResult {
+    // Arrange
+    let (noul, worker) = exchange(200, "", br#"{"answers":{"s99":{"type":"noul","noul":1}}}"#)?;
+    let req = DoctorProbeRequest {
+        endpoint: noul.endpoint,
+        mode: ProbeMode::Noul,
+        deadline_ms: noul.deadline_ms,
+        permit: noul.permit,
+        fence: noul.fence,
+        allow_auth: false,
+    };
+    // Act
+    let wire = SystemOneClient.probe_endpoint(&req);
+    joined(worker)?;
+    // Assert
+    assert_eq!(
+        wire,
+        ScorerWireOutcome::ParseError("SystemOne probe did not return a usable score".into())
+    );
+    Ok(())
+}
+
+#[test]
+fn noul_probe_accepts_its_score_without_a_choice_sentinel() -> TestResult {
+    // Arrange
+    let (noul, worker) = exchange(200, "", super::NOUL)?;
+    let req = DoctorProbeRequest {
+        endpoint: noul.endpoint,
+        mode: ProbeMode::Noul,
+        deadline_ms: noul.deadline_ms,
+        permit: noul.permit,
+        fence: noul.fence,
+        allow_auth: false,
+    };
+    // Act
+    let wire = SystemOneClient.probe_endpoint(&req);
+    joined(worker)?;
+    // Assert
+    assert_eq!(
+        wire,
+        ScorerWireOutcome::Scores(ScorerChunkResult {
+            observations: vec![CachedObservation {
+                handle: 0,
+                score_bps: 3501,
+                group_id: 0,
+                none_bps: None,
+            }],
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn one_mib_response_limit_accepts_a_document_at_the_limit() -> TestResult {
+    // Arrange
+    let (addr, worker) = server(|listener| {
+        let mut stream = accept(&listener)?;
+        read_request(&mut stream)?;
+        let mut bytes = super::NOUL.to_vec();
+        bytes.resize(1_048_576, b' ');
+        reply(&mut stream, 200, "", &bytes)?;
+        Ok(())
+    })?;
+    let req = request(&format!("http://{addr}"), 2)?;
+    // Act
+    let wire = SystemOneClient.score_noul_chunk(&req);
+    joined(worker)?;
+    // Assert
+    assert_eq!(
+        wire,
+        ScorerWireOutcome::Scores(ScorerChunkResult {
+            observations: vec![CachedObservation {
+                handle: 0,
+                score_bps: 3501,
+                group_id: 0,
+                none_bps: None,
+            }],
+        })
+    );
+    Ok(())
+}

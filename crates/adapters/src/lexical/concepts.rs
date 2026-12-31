@@ -13,6 +13,10 @@ use super::stemmer::{normalize_for_lexical, stem_single_token};
 
 const EMBEDDED_LEXICON_JSON: &str = include_str!("lexicon_v1.json");
 
+#[cfg(test)]
+#[path = "tests/concepts.rs"]
+mod tests;
+
 #[derive(Debug, Deserialize)]
 struct LexiconFile {
     concepts: Vec<ConceptRule>,

@@ -9,6 +9,10 @@ use skill_issue_domain::safety::{FileImage, GuardedTargetSnapshot, PatchOutcome}
 use super::{Node, SKILL_LIMIT, backup, backups, replace, target, walk};
 use crate::digest::sha256_hex;
 
+#[cfg(test)]
+#[path = "tests/rollback.rs"]
+mod tests;
+
 #[derive(Debug)]
 pub struct RollbackRepair {
     pub applied: bool,
@@ -103,7 +107,9 @@ fn select(
             continue;
         }
         if selection.as_ref().is_none_or(|prev| {
-            (manifest.created_at_ms, id) > (prev.created_at_ms, prev.backup_id.as_str())
+            (manifest.created_at_ms, id)
+                .cmp(&(prev.created_at_ms, prev.backup_id.as_str()))
+                .is_gt()
         }) {
             selection = Some(manifest);
         }

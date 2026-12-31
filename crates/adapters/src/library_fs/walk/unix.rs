@@ -128,12 +128,15 @@ pub(in crate::library_fs) fn replace(
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let flags = OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::WRONLY;
+    let flags = OFlags::CREATE
+        .union(OFlags::EXCL)
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::WRONLY);
     let file = fs::openat(
         &parent.file,
         temporary.as_str(),
         flags,
-        Mode::RUSR | Mode::WUSR,
+        Mode::RUSR.union(Mode::WUSR),
     )
     .map_err(os_error)?;
     let mut stage = File::from(file);

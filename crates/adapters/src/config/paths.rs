@@ -181,7 +181,10 @@ fn platform_paths(home: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 #[cfg(windows)]
-fn platform_paths(home: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+use windows_platform_paths as platform_paths;
+
+#[cfg(windows)]
+fn windows_platform_paths(home: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
     let local = absolute_env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData/Local"));
     let config = absolute_env("APPDATA").unwrap_or_else(|| local.clone());
     let data = local.join("skill-issue");

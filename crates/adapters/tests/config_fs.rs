@@ -4,6 +4,8 @@ use std::{error::Error, fs, path::Path};
 mod application;
 #[path = "config_fs/guards.rs"]
 mod guards;
+#[path = "config_fs/overlay/mod.rs"]
+mod overlay;
 #[path = "config_fs/scoped_repair.rs"]
 mod scoped_repair;
 

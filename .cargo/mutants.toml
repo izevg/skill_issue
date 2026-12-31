@@ -47,4 +47,11 @@ exclude_re = [
     # Two distinct entries for the same skill therefore differ in the scope
     # component of the rank, so the two ranks cannot compare equal.
     '^crates/domain/src/session/model\.rs(:[0-9]+:[0-9]+)?: replace < with <= in ActiveCatalog::winners_for_project\z',
+    # Ubuntu cannot compile these platform-specific walk implementations.
+    '^crates/adapters/src/library_fs/walk/(windows\.rs|unsupported/mod\.rs)(:[0-9]+:[0-9]+)?: ',
+    # Match only the individually gated fallback implementations in mixed-platform files.
+    '^crates/adapters/src/config/paths\.rs(:[0-9]+:[0-9]+)?: replace windows_platform_paths -> ',
+    '^crates/adapters/src/files\.rs(:[0-9]+:[0-9]+)?: replace sync_directory_metadata -> ',
+    '^crates/adapters/src/update/install\.rs(:[0-9]+:[0-9]+)?: replace check_executable_metadata -> ',
+    '^crates/adapters/src/update/install\.rs(:[0-9]+:[0-9]+)?: (replace swap_windows_executable -> |.* in swap_windows_executable\z)',
 ]

@@ -16,6 +16,10 @@ use skill_issue_application::{
 use super::super::{ensure_disjoint_from_cache, invalid};
 use crate::{clock::SystemClock, digest::sha256_hex};
 
+#[cfg(test)]
+#[path = "tests/backup.rs"]
+mod tests;
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct OverlayBackupManifest {
     pub(super) backup_id: String,
@@ -200,7 +204,8 @@ fn find_matching_manifest(
         };
         if selected.as_ref().is_none_or(|prev| {
             (manifest.created_at_ms, manifest.backup_id.as_str())
-                > (prev.created_at_ms, prev.backup_id.as_str())
+                .cmp(&(prev.created_at_ms, prev.backup_id.as_str()))
+                .is_gt()
         }) {
             selected = Some(manifest);
         }
