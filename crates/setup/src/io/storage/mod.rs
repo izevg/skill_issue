@@ -120,3 +120,6 @@ pub(super) fn prune_dirs(mut dirs: Vec<PathBuf>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

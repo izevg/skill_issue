@@ -6,6 +6,7 @@ const PLUGIN: &str = "skill-issue";
 
 struct Block {
     plugins: Option<usize>,
+    plugins_body: std::ops::Range<usize>,
     enabled: Option<usize>,
     items: Vec<(usize, bool)>,
     child_indent: usize,
@@ -16,9 +17,8 @@ pub(super) fn edit(source: &str, edit: Edit<'_>) -> Edited {
     let block = scan(&lines)?;
     match edit {
         Edit::Install(_) => {
-            if let Some(start) = block.plugins {
-                let end = block_end(&lines, start, lines.len(), 0);
-                check_disabled(&lines, start + 1..end, block.child_indent)?;
+            if block.plugins.is_some() {
+                check_disabled(&lines, block.plugins_body.clone(), block.child_indent)?;
             }
             Ok(insert(source, &lines, &block))
         }
@@ -32,6 +32,7 @@ fn scan(lines: &[&str]) -> Result<Block, String> {
     let plugins = find_key(lines, 0..lines.len(), 0, "plugins")?;
     let mut block = Block {
         plugins,
+        plugins_body: 0..0,
         enabled: None,
         items: Vec::new(),
         child_indent: 2,
@@ -42,6 +43,7 @@ fn scan(lines: &[&str]) -> Result<Block, String> {
     require_block(lines[start], "plugins")?;
     let end = block_end(lines, start, lines.len(), 0);
     let range = start + 1..end;
+    block.plugins_body = range.clone();
     block.child_indent = validate_plugin_mapping(&lines[range.clone()])?;
     block.enabled = find_key(lines, range.clone(), block.child_indent, "enabled")?;
     if let Some(enabled) = block.enabled {

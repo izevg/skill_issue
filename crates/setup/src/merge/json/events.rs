@@ -84,8 +84,7 @@ fn update_group_hooks(
     for command in commands.iter_mut() {
         matched |= update_command(command, hook, id, program);
     }
-    let exclusively_owned = !commands.is_empty() && commands.iter().all(|cmd| owned(cmd, id));
-    if matched && exclusively_owned && !spec.matcher.is_empty() {
+    if matched && !spec.matcher.is_empty() {
         entry["matcher"] = json!(spec.matcher);
     }
     matched
