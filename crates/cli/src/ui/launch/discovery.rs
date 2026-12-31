@@ -14,6 +14,15 @@ use crate::output::{Failure, diagnostic, write, write_json};
 
 use super::{Credentials, Handoff, token};
 
+#[cfg(windows)]
+use self::{
+    process_id_windows as process_id, restrict_permissions_windows as restrict_permissions,
+};
+
+#[cfg(test)]
+#[path = "discovery/tests.rs"]
+mod tests;
+
 pub(in crate::ui) fn lock_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -51,8 +60,12 @@ impl Discovery {
         Ok(Self { path, _lock: lock })
     }
 
-    pub fn announce(&self, url: &str, handoff: Option<&Handoff>) -> Result<(), Failure> {
-        let output = io::stdout().lock();
+    pub fn announce(
+        &self,
+        output: impl Write,
+        url: &str,
+        handoff: Option<&Handoff>,
+    ) -> Result<(), Failure> {
         if let Some(handoff) = handoff {
             write(
                 output,
@@ -165,7 +178,7 @@ fn process_id(line: &str) -> io::Result<u32> {
 }
 
 #[cfg(windows)]
-fn process_id(line: &str) -> io::Result<u32> {
+fn process_id_windows(line: &str) -> io::Result<u32> {
     line.split("\",\"")
         .nth(1)
         .ok_or_else(|| io::Error::other("Missing process ID"))?
@@ -181,7 +194,7 @@ fn restrict_permissions(file: &File, _: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn restrict_permissions(_: &File, path: &Path) -> io::Result<()> {
+fn restrict_permissions_windows(_: &File, path: &Path) -> io::Result<()> {
     use std::process::Stdio;
 
     let identity = Command::new("whoami.exe")

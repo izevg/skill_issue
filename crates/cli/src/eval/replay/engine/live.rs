@@ -4,7 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -67,7 +67,7 @@ impl OnlineBudget {
         let store = SqliteStore::open(&local.paths.state_db)?;
         Ok(Self {
             store,
-            run_id: format!("eval:{}", crate::runtime::id()?),
+            run_id: format!("eval:{}", crate::runtime::id(getrandom::fill)?),
             endpoint,
             timeout_ms: effective
                 .timeout_hook_ms
@@ -115,6 +115,9 @@ fn planned_case_posts(
         .iter()
         .filter(|event| event["type"] == "hook_event")
         .count();
+    if turns == 0 {
+        return Ok(0);
+    }
     let mut total = 0_usize;
     for arm in ARMS.into_iter().filter(|arm| enabled(row, mode, arm)) {
         let candidates = if matches!(arm, "E3" | "E5") {
@@ -122,10 +125,8 @@ fn planned_case_posts(
         } else {
             catalog_len
         };
-        if turns > 0 && candidates > 0 {
-            check_eval_budget_preflight(per_turn_cap, 1, candidates)?;
-            total = total.saturating_add(turns.saturating_mul(worst_case_posts(candidates)));
-        }
+        check_eval_budget_preflight(per_turn_cap, 1, candidates)?;
+        total = total.saturating_add(turns.saturating_mul(worst_case_posts(candidates)));
     }
     Ok(total)
 }
@@ -280,13 +281,7 @@ impl LiveScorer {
                         allow_auth,
                     })
                 };
-                self.record(
-                    kind,
-                    candidates,
-                    body,
-                    &wire,
-                    started.elapsed().as_secs_f64() * 1_000.0,
-                );
+                self.record(kind, candidates, body, &wire, started.elapsed());
                 wire
             },
         );
@@ -306,7 +301,7 @@ impl LiveScorer {
         candidates: &[ScoredCandidateItem],
         body: &str,
         outcome: &ScorerWireOutcome,
-        elapsed_ms: f64,
+        elapsed: Duration,
     ) {
         if !outcome.attempted() {
             return;
@@ -320,7 +315,7 @@ impl LiveScorer {
         );
         trace.request_bodies.push(body.to_owned());
         trace.tokens += body.len().div_ceil(4);
-        trace.latency += elapsed_ms;
+        trace.latency += elapsed.as_secs_f64() * 1_000.0;
         trace.calls.push(call_label(kind, outcome));
     }
 }
@@ -395,3 +390,5 @@ impl SystemOneScorerPort for LiveScorer {
         ScorerWireOutcome::Skipped(SkipReason::PreflightDenied)
     }
 }
+#[cfg(test)]
+mod tests;

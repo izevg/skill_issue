@@ -9,7 +9,6 @@ publish.workspace = true
 [[bin]]
 name = "skill-issue"
 path = "src/main.rs"
-test = false
 
 [dependencies]
 skill-issue-domain.workspace = true

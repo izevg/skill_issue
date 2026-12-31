@@ -10,6 +10,10 @@ use skill_issue_application::ports::ClockPort;
 
 use crate::output::Failure;
 
+#[cfg(test)]
+#[path = "tests/http.rs"]
+mod tests;
+
 const MAX_HEADERS: u64 = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 const SECURITY_HEADERS: &str = concat!(

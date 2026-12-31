@@ -6,6 +6,9 @@ use skill_issue_domain::session::SessionRef;
 use super::{super::fixtures::field, validation::optional_array};
 use crate::output::Failure;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Default)]
 pub(super) struct DeliveryReplay {
     cleared: BTreeMap<String, (u64, BTreeSet<String>)>,

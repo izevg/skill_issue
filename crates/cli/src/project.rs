@@ -1,5 +1,9 @@
 //! Shared canonical Git project-root and worktree resolver.
 
+#[cfg(test)]
+#[path = "project/tests.rs"]
+mod tests;
+
 use std::{
     fs, io,
     path::{Path, PathBuf},

@@ -1,5 +1,7 @@
 mod catalog;
 mod governance;
+#[cfg(test)]
+mod tests;
 
 use serde_json::{Value, json};
 use skill_issue_adapters::sqlite_store::LatencyPercentiles;

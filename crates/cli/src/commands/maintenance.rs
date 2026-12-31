@@ -14,6 +14,10 @@ use crate::{
     runtime::{Local, current_project},
 };
 
+#[cfg(test)]
+#[path = "tests/maintenance.rs"]
+mod tests;
+
 type Apply = fn(&Plan, ApplyGuard<'_>) -> skill_issue_setup::Result<()>;
 
 fn setup_env() -> Result<Env, Failure> {
@@ -111,13 +115,19 @@ fn finish(plan: &Plan, guard: &Guard, apply: Apply) -> Result<ResultOutput, Fail
 }
 
 pub(super) fn uninstall(args: Uninstall) -> Result<ResultOutput, Failure> {
-    let env = setup_env()?;
-    let project = current_project()?;
+    uninstall_in(args, &setup_env()?, &current_project()?)
+}
+
+fn uninstall_in(
+    args: Uninstall,
+    env: &Env,
+    project: &std::path::Path,
+) -> Result<ResultOutput, Failure> {
     let plan = |id| {
         let scope = args
             .scope
             .map_or_else(|| Scope::default_for(id), Scope::from);
-        plan_uninstall(&env, &project, id, scope, args.force)
+        plan_uninstall(env, project, id, scope, args.force)
     };
     if let Some(id) = args.harness {
         return finish(&plan(id)?, &args.guard, apply_uninstall);
@@ -199,6 +209,13 @@ pub(super) fn plugin(target: Plugin) -> Result<ResultOutput, Failure> {
 }
 
 pub(crate) fn ui_installer(args: &Ui) -> Result<Option<ResultOutput>, Failure> {
+    ui_installer_with_env(args, setup_env)
+}
+
+fn ui_installer_with_env(
+    args: &Ui,
+    env: impl FnOnce() -> Result<Env, Failure>,
+) -> Result<Option<ResultOutput>, Failure> {
     if args.print_t3_json {
         return Ok(Some(ResultOutput::Text(format!(
             "{}\n",
@@ -206,7 +223,7 @@ pub(crate) fn ui_installer(args: &Ui) -> Result<Option<ResultOutput>, Failure> {
         ))));
     }
     if args.install_t3 {
-        install_t3(&setup_env()?, &current_project()?, args.port)?;
+        install_t3(&env()?, &current_project()?, args.port)?;
         return Ok(Some(json!({"schema_version":"1","installed":"t3"}).into()));
     }
     let editor = match (args.install_vscode, args.install_cursor) {
@@ -214,6 +231,6 @@ pub(crate) fn ui_installer(args: &Ui) -> Result<Option<ResultOutput>, Failure> {
         (_, true) => Editor::Cursor,
         _ => return Ok(None),
     };
-    let out = install_editor_extension(&setup_env()?, editor, VERSION, VSCODE_EXTENSION_FILES)?;
+    let out = install_editor_extension(&env()?, editor, VERSION, VSCODE_EXTENSION_FILES)?;
     Ok(Some(json!({"schema_version":"1","installed":out}).into()))
 }

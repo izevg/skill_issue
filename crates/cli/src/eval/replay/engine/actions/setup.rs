@@ -186,3 +186,84 @@ fn decode(value: &str, format: &str) -> Result<Value, Failure> {
 fn invalid() -> Failure {
     Failure::usage("Replay setup snapshot cannot be applied")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::test_support::{TestResult, fixture, require};
+
+    fn install(base: &Path) -> TestResult<Value> {
+        let row = fixture("R15")?;
+        let snapshots = row["harness_config_snapshots"]
+            .as_array()
+            .ok_or("Missing snapshots")?;
+        require(run(base, snapshots, &row["events"][0], "setup"))
+    }
+
+    #[test]
+    fn replay_setup_keeps_its_preimage_under_fixture_operator_data() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+
+        // Act
+        install(dir.path())?;
+        let operations = fs::read_dir(dir.path().join("operator-data/backups/setup"))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let manifests = operations
+            .iter()
+            .filter(|entry| entry.file_name() != "active")
+            .map(|entry| -> TestResult<Value> {
+                Ok(serde_json::from_slice(&fs::read(
+                    entry.path().join("manifest.json"),
+                )?)?)
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        let selections = manifests
+            .iter()
+            .map(|row| &row["selection"])
+            .collect::<Vec<_>>();
+
+        // Assert
+        assert_eq!(selections, [&json!("codex:project")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_install_has_no_idempotence_marker() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+
+        // Act
+        let installed = install(dir.path())?;
+
+        // Assert
+        assert_eq!(installed["owned_registration_count"], 1);
+        assert_eq!(installed["setup_idempotent_bytes_equal_seq"], Value::Null);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_setup_surfaces_unreadable_fixture_home_library() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        fs::create_dir_all(dir.path().join("setup-codex-toml/.codex/skills"))?;
+        std::os::unix::fs::symlink(".agents", dir.path().join(".agents"))?;
+        let row = fixture("R15")?;
+        let snapshots = row["harness_config_snapshots"]
+            .as_array()
+            .ok_or("Missing snapshots")?;
+
+        // Act
+        let code = crate::eval::replay::engine::test_support::error_code(run(
+            dir.path(),
+            snapshots,
+            &row["events"][0],
+            "setup",
+        ));
+
+        // Assert
+        assert_eq!(code, "INTERNAL_ERROR");
+        Ok(())
+    }
+}

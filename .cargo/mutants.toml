@@ -54,4 +54,7 @@ exclude_re = [
     '^crates/adapters/src/files\.rs(:[0-9]+:[0-9]+)?: replace sync_directory_metadata -> ',
     '^crates/adapters/src/update/install\.rs(:[0-9]+:[0-9]+)?: replace check_executable_metadata -> ',
     '^crates/adapters/src/update/install\.rs(:[0-9]+:[0-9]+)?: (replace swap_windows_executable -> |.* in swap_windows_executable\z)',
+    # Windows-only tasklist CSV parsing and SID/ACL verification cannot run on Unix.
+    '^crates/cli/src/ui/launch/discovery\.rs(:[0-9]+:[0-9]+)?: (?:replace process_id_windows -> .*|.* in process_id_windows)\z',
+    '^crates/cli/src/ui/launch/discovery\.rs(:[0-9]+:[0-9]+)?: (?:replace restrict_permissions_windows -> .*|.* in restrict_permissions_windows)\z',
 ]

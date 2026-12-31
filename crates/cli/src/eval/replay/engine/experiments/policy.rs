@@ -181,3 +181,21 @@ pub(super) fn render(event: &Value, frame: &str) -> Result<Value, Failure> {
         "frame_tokens":frame.len().div_ceil(4),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_explicit_reask_bypasses_cooldown_for_an_unchanged_top_skill() {
+        // Arrange
+        let turn = json!({"primary_recommended":"review","noul_replay_scores":{"review":0.9}});
+        let reask = json!({"payload":{"explicit_reask":true}});
+
+        // Act
+        let repeats = cooldown(Some(&turn), &turn, &reask);
+
+        // Assert
+        assert_eq!(repeats, Vec::<String>::new());
+    }
+}

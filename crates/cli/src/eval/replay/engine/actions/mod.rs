@@ -293,3 +293,32 @@ fn repair_request(engine: &Engine<'_>, event: &Value) -> Result<RepairRequest, F
         keyword_edit: None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::test_support::{
+        TestResult, engine, error_code, fixture, require,
+    };
+
+    #[test]
+    fn operator_apply_requires_a_proposed_repair() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let row = fixture("R08")?;
+        let engine = engine(dir.path(), &row)?;
+        let requested = require(repair_request(&engine, &json!({"skill_id":"sql-migrate"})))?;
+        let deps = RepairDeps { fs: &engine.fs };
+
+        // Act
+        let code = error_code(apply_proposed_repair(
+            &deps,
+            requested,
+            RepairOutcome::NoRepairNeeded,
+        ));
+
+        // Assert
+        assert_eq!(code, "INVALID_ARGS");
+        Ok(())
+    }
+}

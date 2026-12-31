@@ -27,6 +27,25 @@ use skill_issue_domain::update::Version;
 
 use crate::{TARGET, VERSION, output::Failure};
 
+#[cfg(test)]
+#[path = "runtime/tests.rs"]
+mod tests;
+
+#[cfg(test)]
+pub(crate) fn test_local(base: &Path) -> Local {
+    let paths = AppPaths {
+        config_file: base.join("config.toml"),
+        aliases_file: base.join("aliases.toml"),
+        state_db: base.join("state.db"),
+        data_dir: base.join("data"),
+        backups_dir: base.join("data/backups"),
+        cache_dir: base.join("cache"),
+        global_skill_root: base.join("home/.agents"),
+    };
+    let config = CentralConfig::new(&paths.config_file).with_operator_home(base.join("home"));
+    Local { paths, config }
+}
+
 #[derive(Clone)]
 pub(crate) struct Local {
     pub paths: AppPaths,
@@ -243,10 +262,11 @@ fn path_text(path: &Path) -> Result<String, Failure> {
         .ok_or_else(|| Failure::unavailable("Filesystem path is not valid UTF-8"))
 }
 
-pub(crate) fn id() -> Result<u64, Failure> {
+pub(crate) fn id(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<u64, Failure> {
     let mut bytes = [0; 8];
-    getrandom::fill(&mut bytes)
-        .map_err(|_| Failure::unavailable("Operating system entropy unavailable"))?;
+    fill(&mut bytes).map_err(|_| Failure::unavailable("Operating system entropy unavailable"))?;
     Ok(u64::from_le_bytes(bytes) & i64::MAX as u64)
 }
 

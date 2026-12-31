@@ -90,7 +90,7 @@ fn lookup(
             include_delivered,
             session: None,
             project_root: runtime.project().into(),
-            operation_id: format!("cli:{}", id()?),
+            operation_id: format!("cli:{}", id(getrandom::fill)?),
             turn_seq: None,
         },
     )?;
@@ -298,6 +298,10 @@ fn plan_report(plan: SkillRepairPlan) -> Value {
 fn no_repair() -> Value {
     json!({"schema_version":"1","status":"no_repair_needed"})
 }
+
+#[cfg(test)]
+#[path = "tests/skills.rs"]
+mod tests;
 
 fn unconfirmed_repair(plan: Option<&SkillRepairPlan>) -> Failure {
     let Some(plan) = plan else {

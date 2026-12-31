@@ -1,10 +1,14 @@
 //! Guarded CLI handlers for `skill-issue library aliases` (status/plan/apply/rollback/export/import).
 
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
 };
+
+#[cfg(test)]
+#[path = "tests/aliases.rs"]
+mod tests;
 
 use serde_json::{Value, json};
 use skill_issue_application::library::{
@@ -72,7 +76,6 @@ fn dispatch(
         AliasesAction::Export { out, json: as_json } => export(runtime, deps, out, as_json),
         AliasesAction::Import {
             file,
-            plan,
             apply,
             plan_id,
             expect_sha256,
@@ -83,7 +86,6 @@ fn dispatch(
             roots,
             ImportParams {
                 file,
-                plan,
                 apply,
                 plan_id,
                 expect_sha256,
@@ -273,7 +275,7 @@ fn check_export_target(
     resolved: &Path,
 ) -> Result<(), Failure> {
     for protected in protected_prefixes(runtime, deps) {
-        if resolved == protected || resolved.starts_with(&protected) {
+        if resolved.starts_with(&protected) {
             return Err(Failure::new(
                 6,
                 "GUARDED_WRITE_REQUIRED",
@@ -300,10 +302,17 @@ fn write_exclusive_export(
 ) -> Result<(), Failure> {
     let resolved = resolve_export_path(dest)?;
     check_export_target(runtime, deps, &resolved)?;
-    let mut file = OpenOptions::new()
+    let mut file = create_export(&resolved)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn create_export(resolved: &Path) -> Result<File, Failure> {
+    OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&resolved)
+        .open(resolved)
         .map_err(|err| {
             if err.kind() == io::ErrorKind::AlreadyExists {
                 Failure::new(
@@ -314,10 +323,7 @@ fn write_exclusive_export(
             } else {
                 Failure::from(err)
             }
-        })?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+        })
 }
 
 fn export(
@@ -351,7 +357,6 @@ fn export(
 
 struct ImportParams {
     file: PathBuf,
-    plan: bool,
     apply: bool,
     plan_id: Option<String>,
     expect_sha256: Option<String>,
@@ -364,7 +369,7 @@ fn import_overlay(
     params: ImportParams,
 ) -> Result<Value, Failure> {
     let raw = fs::read_to_string(&params.file)?;
-    if params.plan || !params.apply {
+    if !params.apply {
         return Ok(plan_json(plan_alias_import(deps, roots, &raw)?));
     }
     let guard = AliasApplyGuard {

@@ -24,7 +24,7 @@ pub(crate) fn compensate_failed_refresh(
         .unwrap_or("index refresh failed")
         .to_owned();
     match runtime.fs.rollback_repair(target, Some(backup_id), true) {
-        Ok(Some(restored)) if restored.applied => {
+        Ok(Some(_)) => {
             let mut err = refresh_err;
             err.envelope["error"]["details"]["rolled_back"] = json!(true);
             err.envelope["error"]["details"]["backup_id"] = json!(backup_id);

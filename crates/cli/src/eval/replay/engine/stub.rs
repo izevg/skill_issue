@@ -218,3 +218,71 @@ impl SystemOneScorerPort for Stub<'_> {
         parse_error()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::test_support::{TestResult, candidate};
+
+    #[test]
+    fn fixture_replies_accumulate_latency_and_rounded_token_cost_per_post() {
+        // Arrange
+        let stub = Stub::new(&[]);
+        let first = json!({"latency_ms": 1.5});
+        let second = json!({"latency_ms": 2.75});
+
+        // Act
+        let outcomes = [
+            stub.reply(Some(&first), "noul", &[], 0, "abcde"),
+            stub.reply(Some(&second), "noul", &[], 0, "123456789"),
+        ];
+        let trace = stub.trace();
+
+        // Assert
+        assert_eq!(
+            outcomes,
+            [
+                ScorerWireOutcome::Scores(ScorerChunkResult {
+                    observations: vec![]
+                }),
+                ScorerWireOutcome::Scores(ScorerChunkResult {
+                    observations: vec![]
+                }),
+            ]
+        );
+        assert_eq!(trace.latency, 4.25);
+        assert_eq!(trace.tokens, 5);
+    }
+
+    #[test]
+    fn unlabelled_noul_replies_skip_all_choice_response_shapes() -> TestResult {
+        // Arrange
+        let rows = [
+            json!({"turn_id":"t","choice":{"__none__":0.1,"review":0.4}}),
+            json!({"turn_id":"t","choice_groups":[{"p_none":0.1,"scores":{"review":0.5}}]}),
+            json!({"turn_id":"t","noul":{"review":0.8}}),
+        ];
+        let stub = Stub::new(&rows);
+        stub.begin("t");
+
+        // Act
+        let result = stub.send("noul", &[candidate(2, "review")], 0, "{}");
+        let trace = stub.trace();
+        let score = trace.scores.get("review").ok_or("Missing scored skill")?;
+
+        // Assert
+        assert_eq!(
+            result,
+            ScorerWireOutcome::Scores(ScorerChunkResult {
+                observations: vec![CachedObservation {
+                    handle: 2,
+                    group_id: 0,
+                    none_bps: None,
+                    score_bps: 8000,
+                }],
+            })
+        );
+        assert_eq!(score.raw, Probability::from_bps(8000));
+        Ok(())
+    }
+}

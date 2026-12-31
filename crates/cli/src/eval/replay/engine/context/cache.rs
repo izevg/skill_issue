@@ -120,3 +120,61 @@ impl ReplayCache {
 fn io(error: impl std::fmt::Display) -> ApplicationError {
     ApplicationError::IoError(error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::test_support::TestResult;
+
+    #[test]
+    fn distinct_artifact_kinds_keep_independent_metadata_for_identical_keys() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let mut cache = ReplayCache::new(dir.path().join("cache"));
+        let project = dir.path().join("AGENTS.md");
+        let skill = dir.path().join("SKILL.md");
+        fs::write(&project, "Workspace guidance")?;
+        fs::write(&skill, "Skill guidance")?;
+
+        // Act
+        cache.observe(ArtifactKind::Project, "shared", 5, &project)?;
+        cache.observe(ArtifactKind::Skill, "shared", 6, &skill)?;
+        let projects = cache.retained(ArtifactKind::Project, 5)?;
+        let skills = cache.retained(ArtifactKind::Skill, 6)?;
+
+        // Assert
+        assert_eq!(
+            (projects, skills),
+            (vec![String::from("shared")], vec![String::from("shared")])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_content_still_requires_its_persisted_cache_metadata() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let directory = dir.path().join("cache");
+        let artifact = dir.path().join("AGENTS.md");
+        fs::write(&artifact, "Workspace guidance")?;
+        let mut cache = ReplayCache::new(directory.clone());
+        cache.observe(ArtifactKind::Project, "alpha", 1, &artifact)?;
+        let persisted = fs::read_dir(directory)?
+            .next()
+            .ok_or("No persisted metadata")??;
+        fs::write(
+            persisted.path(),
+            r#"{"digest":"different","generation":1,"observed_at":1}"#,
+        )?;
+
+        // Act
+        let result = cache.observe(ArtifactKind::Project, "alpha", 2, &artifact);
+
+        // Assert
+        assert!(matches!(
+            result,
+            Err(ApplicationError::FingerprintMismatch(_))
+        ));
+        Ok(())
+    }
+}

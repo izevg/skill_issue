@@ -78,3 +78,6 @@ fn attests(arm: &Value, scenario: &str, side: &str, issuer: &str) -> bool {
 fn invalid() -> Failure {
     Failure::usage("Replay parity request could not be scored by its endpoint stub")
 }
+
+#[cfg(test)]
+mod tests;
