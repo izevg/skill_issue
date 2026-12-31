@@ -7,6 +7,10 @@ use skill_issue_domain::activation::Tier;
 
 use crate::{output::Failure, runtime::id};
 
+#[cfg(test)]
+#[path = "tests/probe.rs"]
+mod tests;
+
 use super::super::{
     Server,
     http::{Request, Response},
@@ -73,7 +77,7 @@ fn lookup(server: &Server, request: &Request) -> Result<Response, Failure> {
             include_delivered: true,
             session: None,
             project_root,
-            operation_id: format!("ui-lookup:{}", id()?),
+            operation_id: format!("ui-lookup:{}", id(getrandom::fill)?),
             turn_seq: None,
         },
     )?;

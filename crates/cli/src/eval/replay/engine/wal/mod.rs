@@ -233,3 +233,6 @@ fn scope_rows(
 fn invalid() -> Failure {
     Failure::usage("Replay WAL schedule does not match its fixture events")
 }
+
+#[cfg(test)]
+mod tests;

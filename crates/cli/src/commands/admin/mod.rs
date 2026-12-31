@@ -1,4 +1,6 @@
 mod doctor;
+#[cfg(test)]
+mod tests;
 
 use std::{fs, io, path::Path};
 
@@ -73,6 +75,10 @@ pub(crate) fn index_status(runtime: &Runtime) -> Result<Value, Failure> {
 
 pub(super) fn cache(action: Cache) -> Result<ResultOutput, Failure> {
     let cache = Local::discover()?.paths.cache_dir;
+    clear_cache(&cache, action)
+}
+
+fn clear_cache(cache: &Path, action: Cache) -> Result<ResultOutput, Failure> {
     let Cache::Clear {
         all,
         mutants,

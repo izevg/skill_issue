@@ -1,6 +1,6 @@
 use std::{
     env,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -8,7 +8,8 @@ use std::{
 
 use serde_json::json;
 use skill_issue_application::{
-    ports::{ClockPort, ConfigPort, LibraryFsPort},
+    ApplicationError,
+    ports::{ClockPort, ConfigPort, GlobalConfig, LibraryFsPort},
     push::{LifecycleDeps, LifecycleEvent, ToolObserveDeps, handle_lifecycle_event},
     update::{UpdateDeps, run_update},
 };
@@ -22,6 +23,10 @@ use skill_issue_harness::{
     protocol::{HookBinding, HookDeps, HookEventEvidence, run_hook},
 };
 
+#[cfg(test)]
+#[path = "tests/host.rs"]
+mod tests;
+
 use crate::{
     VERSION,
     args::Update,
@@ -29,8 +34,7 @@ use crate::{
     runtime::{Local, Runtime, id, verify_unbound},
 };
 
-pub(super) fn update(args: Update) -> Result<ResultOutput, Failure> {
-    let local = Local::discover()?;
+pub(super) fn update(local: &Local, args: Update) -> Result<ResultOutput, Failure> {
     let updater = local.updater()?;
     let mode = match (args.check, args.background) {
         (_, true) => UpdateInvocationMode::Background,
@@ -51,14 +55,23 @@ pub(super) fn update(args: Update) -> Result<ResultOutput, Failure> {
     Ok(json!({"schema_version":"1","outcome":format!("{result:?}")}).into())
 }
 
-fn schedule_update(runtime: &Runtime, event: &SkillEvent) -> Result<(), Failure> {
+fn schedule_update(
+    event: &SkillEvent,
+    load_config: impl FnOnce() -> Result<GlobalConfig, ApplicationError>,
+    spawn: impl FnOnce() -> io::Result<()>,
+) -> Result<(), Failure> {
     if !matches!(event, SkillEvent::SessionStart { .. }) {
         return Ok(());
     }
-    let cfg = runtime.local.config.load_global_config()?;
+    let cfg = load_config()?;
     if cfg.no_update_env || !cfg.update_check {
         return Ok(());
     }
+    spawn()?;
+    Ok(())
+}
+
+fn spawn_background_update() -> io::Result<()> {
     let mut command = Command::new(env::current_exe()?);
     command
         .args(["update", "--background"])
@@ -80,16 +93,8 @@ fn schedule_update(runtime: &Runtime, event: &SkillEvent) -> Result<(), Failure>
 }
 
 pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
-    const MAX_PAYLOAD: u64 = 4 * 1024 * 1024;
     let local = Local::gated()?;
-    let mut payload = String::new();
-    io::stdin()
-        .lock()
-        .take(MAX_PAYLOAD + 1)
-        .read_to_string(&mut payload)?;
-    if payload.len() as u64 > MAX_PAYLOAD {
-        return Err(Failure::usage("Hook payload exceeds its size limit"));
-    }
+    let payload = read_hook_payload(io::stdin().lock())?;
     let adapter = adapter_for(harness);
     // Plain tool observations carry no trusted invocation. Even opening the store can
     // run recovery, so acknowledge them before constructing the stateful runtime.
@@ -101,7 +106,11 @@ pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
         Ok(event) => event,
     };
     let runtime = Runtime::open(local)?;
-    if let Err(error) = schedule_update(&runtime, &event) {
+    if let Err(error) = schedule_update(
+        &event,
+        || runtime.local.config.load_global_config(),
+        spawn_background_update,
+    ) {
         diagnostic(
             error.envelope["error"]["message"]
                 .as_str()
@@ -125,14 +134,33 @@ pub(crate) fn hook(harness: HarnessId) -> Result<(), Failure> {
     }))
 }
 
+fn read_hook_payload(input: impl Read) -> Result<String, Failure> {
+    const MAX_PAYLOAD: u64 = 4 * 1024 * 1024;
+    let mut payload = String::new();
+    input.take(MAX_PAYLOAD + 1).read_to_string(&mut payload)?;
+    if payload.len() as u64 > MAX_PAYLOAD {
+        return Err(Failure::usage("Hook payload exceeds its size limit"));
+    }
+    Ok(payload)
+}
+
 fn emit_hook(response: Response) -> Result<(), Failure> {
-    if write(io::stdout().lock(), &response.stdout).is_err() {
-        diagnostic("skill-issue: could not write hook response");
-    }
-    if !response.stderr.is_empty() && write(io::stderr().lock(), &response.stderr).is_err() {
-        diagnostic("skill-issue: could not write hook diagnostic");
-    }
+    emit_hook_to(response, io::stdout(), io::stderr(), diagnostic);
     Ok(())
+}
+
+fn emit_hook_to(
+    response: Response,
+    stdout: impl Write,
+    stderr: impl Write,
+    mut report: impl FnMut(&str),
+) {
+    if write(stdout, &response.stdout).is_err() {
+        report("skill-issue: could not write hook response");
+    }
+    if !response.stderr.is_empty() && write(stderr, &response.stderr).is_err() {
+        report("skill-issue: could not write hook diagnostic");
+    }
 }
 
 fn resolve_hook_evidence(
@@ -312,7 +340,7 @@ fn resolve_git_scope(path: &Path) -> Option<(String, String)> {
 pub(crate) fn mcp() -> Result<(), Failure> {
     let runtime = Runtime::open(Local::gated()?)?;
     verify_unbound()?;
-    let counter = AtomicU64::new(id()?);
+    let counter = AtomicU64::new(id(getrandom::fill)?);
     let shared_roots: Vec<_> = runtime
         .roots
         .iter()

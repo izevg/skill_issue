@@ -189,3 +189,50 @@ impl Continuity {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::test_support::{
+        TestResult, engine, error_code, fixture, require,
+    };
+
+    #[test]
+    fn replay_arm_two_exposes_the_session_delivery_snapshot() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let row = fixture("R08")?;
+        let mut engine = engine(dir.path(), &row)?;
+        require(engine.event(&row["events"][1], ReplayMode::BaselinePush))?;
+        let mut breaker = TransportBreaker::new(Default::default());
+
+        // Act
+        let report = require(experiment(
+            &mut engine,
+            &row,
+            &row["events"][2],
+            "E2",
+            &mut breaker,
+        ))?;
+
+        // Assert
+        assert_eq!(
+            report["delivery_state_by_session"]["sess-r08"]["sql-migrate"],
+            "delivered"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_incomplete_fixture_ranked_retrieval_is_not_a_valid_sample() {
+        // Arrange
+        let config = json!({"retrieval_fixture_boundary":"fts5_alias_rank"});
+        let observed = json!({"degraded_reason":"bad_response"});
+
+        // Act
+        let code = error_code(verify_retrieval_scores(&config, &observed));
+
+        // Assert
+        assert_eq!(code, "INVALID_ARGS");
+    }
+}

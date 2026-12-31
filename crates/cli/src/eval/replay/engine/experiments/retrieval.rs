@@ -186,3 +186,61 @@ fn size(config: &Value, key: &str, default: usize) -> Result<usize, Failure> {
         usize::try_from(size).map_err(|_| Failure::usage("Replay shortlist limit is out of range"))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::test_support::{TestResult, engine, fixture, require};
+
+    #[test]
+    fn lexical_fill_skips_stale_and_duplicate_hits() {
+        // Arrange
+        let hits = ["removed", "sql-migrate", "sql-migrate"].map(String::from);
+        let eligible = ["git-rebase", "sql-migrate"].map(String::from);
+
+        // Act
+        let selected = tail(hits, &eligible, 2);
+
+        // Assert
+        assert_eq!(selected, ["sql-migrate", "git-rebase"]);
+    }
+
+    #[test]
+    fn a_catalog_at_the_limit_is_kept_without_a_lexical_query() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let row = fixture("R08")?;
+        let engine = engine(dir.path(), &row)?;
+        let project = engine.base.to_string_lossy();
+        let catalog = engine.store.list_eligible_skills(&project)?;
+        let settings = json!({"runtime_config":{"shortlist_m":2}});
+
+        // Act
+        let selected = require(shortlist(
+            &engine,
+            &settings,
+            &json!({}),
+            &catalog,
+            &project,
+        ))?;
+
+        // Assert
+        assert_eq!(selected.keys, ["git-rebase", "sql-migrate"]);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_document_reads_include_the_actual_skill_body() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let row = fixture("R08")?;
+        let engine = engine(dir.path(), &row)?;
+
+        // Act
+        let document = require(read_indexed_document(&engine, "sql-migrate"))?;
+
+        // Assert
+        assert_eq!(row["skill_catalog"][0]["raw_markdown"], document);
+        Ok(())
+    }
+}

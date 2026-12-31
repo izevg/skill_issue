@@ -11,6 +11,10 @@ use crate::{
 
 use super::Request;
 
+#[cfg(test)]
+#[path = "tests/governance.rs"]
+mod tests;
+
 pub(super) fn project_param(runtime: &Runtime, request: &Request) -> String {
     request
         .query

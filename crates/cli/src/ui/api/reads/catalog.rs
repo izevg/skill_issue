@@ -9,6 +9,10 @@ use super::{Request, governance::attach_governance};
 
 type Issues = BTreeMap<(String, String), Vec<Value>>;
 
+#[cfg(test)]
+#[path = "tests/catalog.rs"]
+mod tests;
+
 pub(super) fn read(runtime: &Runtime, request: &Request) -> Result<Value, Failure> {
     let project = request
         .query

@@ -160,3 +160,32 @@ impl ContextReplay {
 fn invalid() -> Failure {
     Failure::usage("Replay context cache event does not resolve to its materialized project")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::test_support::{TestResult, engine, fixture, require};
+
+    #[test]
+    fn project_mutation_without_a_wire_request_counts_the_local_context_markers() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let row = fixture("R13")?;
+        let engine = engine(dir.path(), &row)?;
+        let mut context = ContextReplay::new(&engine.base);
+        let mut observed = json!({});
+        require(context.observe(&engine, &row["events"][0], &mut observed))?;
+        let mut result = json!({});
+        let event = &row["events"][2];
+
+        // Act
+        require(context.observe(&engine, event, &mut result))?;
+
+        // Assert
+        assert_eq!(
+            result["context_marker_occurrences"],
+            json!({"ALPHA_MARKER":1,"BETA_MARKER":0})
+        );
+        Ok(())
+    }
+}

@@ -180,3 +180,24 @@ impl TransportBreaker {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::test_support::{TestResult, require};
+
+    #[test]
+    fn a_429_response_reports_rate_limiting() -> TestResult {
+        // Arrange
+        let response = ScorerWireOutcome::Http429 {
+            retry_after_raw: Some("3".into()),
+        };
+
+        // Act
+        let reason = require(wire_failure(response))?;
+
+        // Assert
+        assert_eq!(reason, Some("rate_limited"));
+        Ok(())
+    }
+}

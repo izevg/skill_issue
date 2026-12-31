@@ -1,6 +1,8 @@
 mod api;
 mod http;
 mod launch;
+#[cfg(test)]
+mod tests;
 
 use std::{
     io,
@@ -22,7 +24,7 @@ use crate::{
 
 use self::{
     http::{Request, Response},
-    launch::{Credentials, Discovery, open_browser},
+    launch::{Credentials, Discovery, Handoff, open_browser},
 };
 
 struct Server {
@@ -34,19 +36,41 @@ struct Server {
     operations: api::Operations,
 }
 
-pub(crate) fn run(args: Ui) -> Result<(), Failure> {
+pub(crate) fn start(args: Ui) -> Result<(), Failure> {
+    run(
+        args,
+        |args| {
+            let open = || Runtime::open(Local::gated()?);
+            bind(
+                args,
+                open_runtime(open, Instant::now, thread::sleep)?,
+                shutdown_signal,
+            )
+        },
+        |discovery, origin, handoff| discovery.announce(io::stdout().lock(), origin, handoff),
+        open_browser,
+    )
+}
+
+fn run(
+    args: Ui,
+    bind: impl FnOnce(&Ui) -> Result<(Server, TcpListener, Discovery), Failure>,
+    announce: impl FnOnce(&Discovery, &str, Option<&Handoff>) -> Result<(), Failure>,
+    open: impl FnOnce(&str) -> Result<(), Failure>,
+) -> Result<(), Failure> {
     if let Some(result) = ui_installer(&args)? {
         return Carrier::Human.emit(result);
     }
     let (server, listener, discovery) = bind(&args)?;
     let handoff = server.credentials.handoff(&server.origin)?;
-    discovery.announce(
+    announce(
+        &discovery,
         &server.origin,
         handoff.as_ref().filter(|_| !args.json_ready),
     )?;
     if let Some(handoff) = &handoff
         && args.open
-        && open_browser(&handoff.url).is_err()
+        && open(&handoff.url).is_err()
     {
         let message = if args.json_ready {
             "skill-issue: could not open browser"
@@ -58,13 +82,16 @@ pub(crate) fn run(args: Ui) -> Result<(), Failure> {
     serve(&Arc::new(server), listener).and(discovery.close())
 }
 
-fn bind(args: &Ui) -> Result<(Server, TcpListener, Discovery), Failure> {
-    let runtime = open_runtime()?;
+fn bind(
+    args: &Ui,
+    runtime: Runtime,
+    shutdown: impl FnOnce() -> Result<Arc<AtomicBool>, Failure>,
+) -> Result<(Server, TcpListener, Discovery), Failure> {
     let (listener, address) = listen(args.port)?;
     let authority = address.to_string();
     let origin = format!("http://{authority}");
     let credentials = Credentials::new(args.open, args.json_ready)?;
-    let shutdown = shutdown_signal()?;
+    let shutdown = shutdown()?;
     let isolated = args.port == 0 && args.json_ready;
     let discovery = Discovery::publish(
         &runtime.local.paths.cache_dir,
@@ -92,15 +119,17 @@ fn listen(port: u16) -> io::Result<(TcpListener, SocketAddr)> {
     Ok((listener, address))
 }
 
-fn open_runtime() -> Result<Runtime, Failure> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+fn open_runtime(
+    mut open: impl FnMut() -> Result<Runtime, Failure>,
+    now: impl Fn() -> Instant,
+    wait: impl Fn(Duration),
+) -> Result<Runtime, Failure> {
+    let deadline = now() + Duration::from_secs(2);
     loop {
-        match Runtime::open(Local::gated()?) {
+        match open() {
             // Concurrent first launches can contend while SQLite switches to WAL.
-            Err(error)
-                if error.envelope["error"]["code"] == "STORE_BUSY" && Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(30))
+            Err(error) if error.envelope["error"]["code"] == "STORE_BUSY" && now() < deadline => {
+                wait(Duration::from_millis(30))
             }
             result => return result,
         }
@@ -135,15 +164,20 @@ fn accept(
     active: &Arc<AtomicUsize>,
 ) -> Result<(), Failure> {
     while !server.shutdown.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((socket, _)) => spawn_client(server, socket, active)?,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(30))
-            }
-            Err(error) => return Err(error.into()),
+        match accepted_socket(listener.accept())? {
+            Some(socket) => spawn_client(server, socket, active)?,
+            None => thread::sleep(Duration::from_millis(30)),
         }
     }
     Ok(())
+}
+
+fn accepted_socket(result: io::Result<(TcpStream, SocketAddr)>) -> io::Result<Option<TcpStream>> {
+    match result {
+        Ok((socket, _)) => Ok(Some(socket)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 struct ConnectionSlot(Arc<AtomicUsize>);
@@ -169,13 +203,17 @@ fn spawn_client(
         .name("ui-http".into())
         .spawn(move || {
             let _slot = slot;
-            if let Err(error) = handle(&server, socket)
-                && !http::client_disconnected(&error)
-            {
-                diagnostic("skill-issue: dashboard connection failed");
-            }
+            report_connection(handle(&server, socket), diagnostic);
         })?;
     Ok(())
+}
+
+fn report_connection(result: io::Result<()>, report: impl FnOnce(&str)) {
+    if let Err(error) = result
+        && !http::client_disconnected(&error)
+    {
+        report("skill-issue: dashboard connection failed");
+    }
 }
 
 fn handle(server: &Server, mut stream: TcpStream) -> io::Result<()> {

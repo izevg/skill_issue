@@ -15,26 +15,43 @@ use sha2::{Digest, Sha256};
 
 use crate::output::Failure;
 
+#[cfg(test)]
+mod tests;
+
 const MAX_FIXTURE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn load(path: &Path, schema: &str) -> Result<Vec<Value>, Failure> {
     let file = File::open(path)?;
     if file.metadata()?.len() > MAX_FIXTURE_BYTES {
-        return Err(Failure::usage("Evaluation fixture exceeds its size limit"));
+        return Err(size_limit_error());
     }
+    load_bounded(BufReader::new(file), MAX_FIXTURE_BYTES, schema)
+}
+
+fn load_bounded(input: impl BufRead, limit: u64, schema: &str) -> Result<Vec<Value>, Failure> {
     let schema = serde_json::from_str(schema)
         .map_err(|_| Failure::unavailable("Embedded fixture schema is invalid"))?;
     let validator = jsonschema::draft202012::new(&schema)
         .map_err(|_| Failure::unavailable("Embedded fixture schema cannot be compiled"))?;
-    let records = BufReader::new(file.take(MAX_FIXTURE_BYTES + 1))
+    let mut bounded = input.take(limit);
+    let records = bounded
+        .by_ref()
         .lines()
         .enumerate()
         .map(|(index, line)| fixture(index, line?, &validator))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>();
+    if bounded.limit() == 0 && !bounded.into_inner().fill_buf()?.is_empty() {
+        return Err(size_limit_error());
+    }
+    let records = records?;
     if records.is_empty() {
         return Err(Failure::usage("Evaluation fixture is empty"));
     }
     Ok(records)
+}
+
+fn size_limit_error() -> Failure {
+    Failure::usage("Evaluation fixture exceeds its size limit")
 }
 
 fn fixture(

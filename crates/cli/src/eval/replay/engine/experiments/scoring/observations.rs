@@ -73,3 +73,29 @@ pub(in crate::eval::replay::engine::experiments) fn ranked_metrics(
     observed["gold_precision_at_5"] = json!(matches as f64 / 5.0);
     observed["gold_rank_max"] = json!(ranks);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sixth_ranked_gold_skill_does_not_count_at_five() {
+        // Arrange
+        let ranking = ["a", "b", "c", "d", "e", "f"].map(String::from);
+        let gold = [json!("e"), json!("f")];
+        let mut result = json!({});
+
+        // Act
+        ranked_metrics(&Trace::default(), Some(&ranking), &gold, &mut result);
+
+        // Assert
+        assert_eq!(
+            result,
+            json!({
+                "gold_recall_at_5":0.5,
+                "gold_precision_at_5":0.2,
+                "gold_rank_max":{"e":5,"f":6},
+            })
+        );
+    }
+}

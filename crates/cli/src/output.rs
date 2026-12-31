@@ -9,7 +9,12 @@ use skill_issue_application::ApplicationError;
 use skill_issue_harness::mcp::error_envelope;
 use skill_issue_setup::SetupError;
 
+#[cfg(test)]
+#[path = "output/tests.rs"]
+mod tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum Carrier {
     Human,
     Json,
@@ -19,6 +24,7 @@ pub(crate) enum Carrier {
     Background,
 }
 
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Failure {
     pub exit: u8,
     pub envelope: Value,
@@ -173,7 +179,10 @@ impl Carrier {
     }
 
     pub fn emit(self, output: ResultOutput) -> Result<(), Failure> {
-        let mut stdout = io::stdout().lock();
+        self.emit_to(output, io::stdout().lock())
+    }
+
+    fn emit_to(self, output: ResultOutput, mut stdout: impl Write) -> Result<(), Failure> {
         match output {
             ResultOutput::Silent => Ok(()),
             ResultOutput::Text(text) => write(stdout, &text).map_err(Failure::from),

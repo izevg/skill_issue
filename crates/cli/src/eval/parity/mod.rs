@@ -2,6 +2,9 @@ mod checks;
 mod live;
 mod wire;
 
+#[cfg(test)]
+mod tests;
+
 use std::{collections::BTreeMap, fs, io, path::Path};
 
 use serde_json::{Value, json};
@@ -89,9 +92,7 @@ fn compare_wires(row: &Value, mode: &str) -> Result<([ArmScores; 2], wire::Group
     let b = &row["endpoint_b"];
     let wire_a = wire(row, a)?;
     let wire_b = wire(row, b)?;
-    if wire_a.ordered != wire_b.ordered
-        || (mode != "noul_vs_choice" && wire_a.canonical != wire_b.canonical)
-    {
+    if mode != "noul_vs_choice" && wire_a.canonical != wire_b.canonical {
         return Err(invalid());
     }
     let thresholds = thresholds(row.get("thresholds"))?;

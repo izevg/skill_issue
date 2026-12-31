@@ -5,6 +5,8 @@ mod experiments;
 mod live;
 mod runner;
 mod stub;
+#[cfg(test)]
+mod test_support;
 mod wal;
 
 use std::sync::Arc;
@@ -110,4 +112,27 @@ fn metrics(observations: &[Value], row: &Value) -> Value {
         "loaded_skills_est":loaded,"scorer_tokens_est":scored,
         "net_tokens_saved_est":baseline as i128 - i128::from(frame),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_use_nearest_rank_latencies_and_count_only_true_abstentions() {
+        // Arrange
+        let observations = [
+            json!({"recommended":[],"abstain_recorded":true,"latency_ms":75}),
+            json!({"recommended":["review"],"abstain_recorded":false,"latency_ms":12}),
+            json!({"recommended":["plan"],"latency_ms":25}),
+        ];
+
+        // Act
+        let result = metrics(&observations, &json!({}));
+
+        // Assert
+        assert_eq!(result["abstention_rate"], json!(1.0 / 3.0));
+        assert_eq!(result["latency_p50_ms"], 25.0);
+        assert_eq!(result["latency_p95_ms"], 75.0);
+    }
 }

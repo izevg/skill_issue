@@ -18,6 +18,9 @@ use crate::{
 use super::super::fixtures::{array, strict_value};
 use super::{emit, invalid};
 
+#[cfg(test)]
+mod tests;
+
 pub(super) fn reject_unattested(args: &Parity, rows: &[Value]) -> Result<(), Failure> {
     let same_endpoint = validate_arguments(args)?;
     let local = Local::discover()?;
@@ -120,7 +123,7 @@ fn thresholds(raw: Option<&str>) -> Result<(), Failure> {
 fn plan(args: &Parity, rows: &[Value]) -> Result<(u64, u64), Failure> {
     let mut per_endpoint = 5_u64;
     let mut max_case = 1;
-    let mut holdout = 0;
+    let mut matched_holdout = false;
     for row in rows.iter().filter(|row| row["split"] == "holdout") {
         let primitive = |mode| match mode {
             Primitive::Choice => "choice",
@@ -141,9 +144,9 @@ fn plan(args: &Parity, rows: &[Value]) -> Result<(u64, u64), Failure> {
         };
         max_case = max_case.max(posts);
         per_endpoint = per_endpoint.saturating_add(posts);
-        holdout += 1;
+        matched_holdout = true;
     }
-    if holdout == 0 {
+    if !matched_holdout {
         return Err(Failure::usage(
             "Live parity fixtures must contain matching holdout turns",
         ));

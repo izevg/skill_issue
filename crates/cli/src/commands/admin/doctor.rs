@@ -17,6 +17,10 @@ use crate::{
     runtime::{Local, Runtime, build_target, id},
 };
 
+#[cfg(test)]
+#[path = "doctor_tests.rs"]
+mod tests;
+
 pub(in crate::commands) fn doctor_command(args: Doctor) -> Result<ResultOutput, Failure> {
     let strict = args.strict;
     let result = Local::gated()
@@ -38,7 +42,7 @@ pub(crate) fn doctor(runtime: &Runtime, args: Doctor) -> Result<Value, Failure> 
     });
     let request = DoctorRequest {
         project_root: runtime.project().into(),
-        operation_id: format!("doctor:{}", id()?),
+        operation_id: format!("doctor:{}", id(getrandom::fill)?),
         strict: args.strict,
         probe_scorer: args.probe_scorer,
         probe_mode: mode,

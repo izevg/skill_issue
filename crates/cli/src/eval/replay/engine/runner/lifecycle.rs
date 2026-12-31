@@ -189,3 +189,6 @@ fn invalid() -> Failure {
         "Native Codex SessionStart did not provide the expected replay identity and source",
     )
 }
+
+#[cfg(test)]
+mod tests;

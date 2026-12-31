@@ -17,12 +17,16 @@ pub(in crate::eval::replay::engine) fn observe_corrupt_hook(
     let judge = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     judge.set_nonblocking(true)?;
     let output = invoke(engine, event, &format!("http://{}", judge.local_addr()?))?;
-    let calls = match judge.accept() {
-        Ok(_) => 1,
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
-        Err(error) => return Err(error.into()),
-    };
+    let calls = observed_calls(judge.accept().map(|_| ()))?;
     report(output, calls)
+}
+
+fn observed_calls(accepted: io::Result<()>) -> Result<u64, Failure> {
+    match accepted {
+        Ok(()) => Ok(1),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn report(output: Output, calls: u64) -> Result<Value, Failure> {
@@ -89,5 +93,23 @@ fn forward_system_env(command: &mut Command) {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::test_support::error_code;
+
+    #[test]
+    fn an_accept_failure_cannot_be_reported_as_zero_scorer_calls() {
+        // Arrange
+        let accept = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+
+        // Act
+        let code = error_code(observed_calls(accept));
+
+        // Assert
+        assert_eq!(code, "PERMISSION_DENIED");
     }
 }

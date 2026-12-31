@@ -2,6 +2,9 @@ mod fixtures;
 mod parity;
 mod replay;
 
+#[cfg(test)]
+mod test_support;
+
 use crate::{
     args::{Eval, EvalAction},
     output::{Carrier, Failure},

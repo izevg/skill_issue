@@ -369,3 +369,6 @@ fn delivered(states: &Value) -> Vec<&String> {
         .map(|(skill, _)| skill)
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

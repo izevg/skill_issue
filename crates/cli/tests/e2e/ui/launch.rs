@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufRead, Read},
+    io::Read,
     net::{Ipv4Addr, TcpListener},
     os::unix::fs::PermissionsExt,
     path::Path,
@@ -11,7 +11,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{Dashboard, Http, Sandbox, TestResult, spawn_dashboard};
+use super::{Dashboard, Http, Sandbox, TestResult, spawn_dashboard, startup_line};
 
 pub(super) fn available_port() -> TestResult<String> {
     Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
@@ -26,20 +26,21 @@ pub(super) fn interactive(
 ) -> TestResult<(Dashboard, String, String)> {
     command.args(["--port", &available_port()?]);
     let (child, mut stdout) = spawn_dashboard(command)?;
-    let mut lines = stdout.by_ref().lines();
-    let url = lines.next().ok_or("Interactive dashboard URL")??;
-    let handoff = lines.next().ok_or("Interactive handoff URL")??;
-    let capability = lines.next().ok_or("Interactive bootstrap capability")??;
+    let url = startup_line(&mut stdout)?;
+    let handoff = startup_line(&mut stdout)?;
+    let capability = startup_line(&mut stdout)?;
     let handoff = handoff
+        .trim_end()
         .strip_prefix("Browser handoff URL: ")
         .ok_or("Handoff URL label")?
         .into();
     let capability = capability
+        .trim_end()
         .strip_prefix("Bootstrap capability: ")
         .ok_or("Capability label")?
         .into();
     let path = sandbox.path().join("cache/skill-issue/ui-session.json");
-    let dashboard = Dashboard::from_discovery(child, stdout, &url, path)?;
+    let dashboard = Dashboard::from_discovery(child, stdout, url.trim_end(), path)?;
     Ok((dashboard, handoff, capability))
 }
 

@@ -1,4 +1,7 @@
 mod discovery;
+#[cfg(test)]
+#[path = "launch/tests.rs"]
+mod tests;
 
 use std::{
     process::{Command, Stdio},
@@ -104,6 +107,10 @@ impl Credentials {
     }
 
     pub fn exchange(&self, request: &Request) -> Response {
+        self.exchange_at(request, Instant::now)
+    }
+
+    fn exchange_at(&self, request: &Request, now: impl FnOnce() -> Instant) -> Response {
         if request.method != "POST" {
             return Response::problem(405, "METHOD_NOT_ALLOWED", "Bootstrap requires POST");
         }
@@ -120,7 +127,7 @@ impl Credentials {
                 .as_bytes()
                 .ct_eq(input.capability.as_bytes())
                 .into();
-            valid && Instant::now() < capability.expires
+            valid && now() < capability.expires
         }) {
             return Response::problem(
                 401,

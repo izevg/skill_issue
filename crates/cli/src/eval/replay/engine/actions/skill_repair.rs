@@ -188,3 +188,46 @@ fn issue_name(code: SkillIssueCode, message: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::test_support::{TestResult, engine, fixture, require};
+
+    #[test]
+    fn catalog_scan_does_not_label_valid_skill_names_invalid() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let row = fixture("R08")?;
+        let engine = engine(dir.path(), &row)?;
+
+        // Act
+        let diagnostics = require(catalog_diagnostics(&engine))?;
+
+        // Assert
+        assert_eq!(diagnostics, (vec![], vec![]));
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_diagnostics_distinguish_delimiters_from_malformed_frontmatter() {
+        // Arrange
+        let diagnoses = [
+            (SkillIssueCode::InvalidFrontmatter, "invalid YAML mapping"),
+            (SkillIssueCode::InvalidFrontmatter, "missing delimiters"),
+            (
+                SkillIssueCode::InvalidSkillId,
+                "contains disallowed characters",
+            ),
+        ];
+
+        // Act
+        let labels = diagnoses.map(|(kind, detail)| issue_name(kind, detail));
+
+        // Assert
+        assert_eq!(
+            labels,
+            [None, Some("missing_frontmatter"), Some("invalid_name")]
+        );
+    }
+}

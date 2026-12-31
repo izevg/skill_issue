@@ -265,3 +265,77 @@ fn merge(target: &mut Value, fields: Value) {
         target.extend(fields);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::replay::engine::{
+        stub::ReplyScore,
+        test_support::{TestResult, engine, fixture, require},
+    };
+    use skill_issue_application::admin::parity::Probability;
+
+    #[test]
+    fn read_only_production_frame_renders_the_skill_selected_by_policy() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let row = fixture("R08")?;
+        let engine = engine(dir.path(), &row)?;
+        let catalog = engine
+            .store
+            .list_eligible_skills(&engine.base.to_string_lossy())?;
+        let policy = engine.config.load_global_config()?.policy;
+        let thresholds = require(scoring::thresholds(policy))?;
+        let trace = Trace {
+            scores: BTreeMap::from([(
+                "sql-migrate".into(),
+                ReplyScore {
+                    raw: Probability::from_bps(9900),
+                    none: None,
+                },
+            )]),
+            ..Trace::default()
+        };
+        let mut observed = json!({});
+
+        // Act
+        let frame = require(production_frame(
+            &catalog,
+            &trace,
+            thresholds,
+            policy,
+            &mut observed,
+        ))?;
+
+        // Assert
+        assert_eq!(observed["required"], json!(["sql-migrate"]));
+        assert_eq!(
+            frame,
+            "Relevant skills:\n- Required: sql-migrate — sql-migrate\nLoad with load_skill(skill_id).\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_selected_frame_key_resolves_its_indexed_skill_metadata() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let row = fixture("R08")?;
+        let engine = engine(dir.path(), &row)?;
+        let catalog = engine
+            .store
+            .list_eligible_skills(&engine.base.to_string_lossy())?;
+        let keys = ["sql-migrate".into()];
+
+        // Act
+        let candidates = frame_records(&catalog, &keys);
+        let names = candidates
+            .iter()
+            .map(|candidate| candidate.name.as_str())
+            .collect::<Vec<_>>();
+
+        // Assert
+        assert_eq!(names, ["sql-migrate"]);
+        Ok(())
+    }
+}

@@ -53,7 +53,7 @@ fn dispatch(command: Command, carrier: Carrier) -> Result<(), Failure> {
     match command {
         Command::Mcp => commands::mcp(),
         Command::Eval(args) => eval::run(args, carrier),
-        Command::Ui(args) => ui::run(args),
+        Command::Ui(args) => ui::start(args),
         command => carrier.emit(commands::run(command)?),
     }
 }

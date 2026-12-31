@@ -15,6 +15,10 @@ use super::super::{
 };
 use super::failure_response;
 
+#[cfg(test)]
+#[path = "tests/feed.rs"]
+mod tests;
+
 pub(super) fn stream(server: &Server, request: &Request, socket: &mut TcpStream) -> io::Result<()> {
     // An unusable cursor requests resynchronization.
     let mut cursor = request

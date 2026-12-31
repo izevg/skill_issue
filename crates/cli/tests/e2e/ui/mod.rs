@@ -48,8 +48,7 @@ impl Dashboard {
     }
 
     fn read_ready((child, mut stdout): (Running, BufReader<ChildStdout>)) -> TestResult<Self> {
-        let mut line = String::new();
-        stdout.read_line(&mut line)?;
+        let line = startup_line(&mut stdout)?;
         let ready: Value = serde_json::from_str(&line)?;
         if ready["schema_version"] != "1" || ready["pid"] != child.0.id() {
             return Err("Invalid dashboard ready frame".into());
@@ -200,6 +199,37 @@ fn spawn_dashboard(mut command: Command) -> TestResult<(Running, BufReader<Child
     let mut child = Running(child);
     let stdout = child.0.stdout.take().ok_or("dashboard stdout pipe")?;
     Ok((child, BufReader::new(stdout)))
+}
+
+fn startup_line(stdout: &mut impl BufRead) -> TestResult<String> {
+    let mut line = String::new();
+    if stdout.read_line(&mut line)? == 0 {
+        return Err("Dashboard stdout closed before readiness output".into());
+    }
+    Ok(line)
+}
+
+#[test]
+fn dashboard_readiness_reports_early_clean_child_exit() -> TestResult {
+    // Arrange
+    let command = {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]);
+        command
+    };
+
+    // Act
+    let (mut child, mut stdout) = spawn_dashboard(command)?;
+    let result = startup_line(&mut stdout).map_err(|error| error.to_string());
+    let status = child.0.wait()?;
+
+    // Assert
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(
+        result,
+        Err("Dashboard stdout closed before readiness output".into())
+    );
+    Ok(())
 }
 
 pub(crate) struct Http {

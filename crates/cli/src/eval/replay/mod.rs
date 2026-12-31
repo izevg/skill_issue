@@ -3,6 +3,9 @@ mod delivery;
 mod engine;
 mod validation;
 
+#[cfg(test)]
+mod tests;
+
 use std::{collections::BTreeSet, io};
 
 use serde_json::{Value, json};

@@ -227,3 +227,6 @@ fn relative(path: &str) -> Result<&Path, Failure> {
 fn invalid() -> Failure {
     Failure::usage("Replay fixture reference or event sequence is inconsistent")
 }
+
+#[cfg(test)]
+mod tests;

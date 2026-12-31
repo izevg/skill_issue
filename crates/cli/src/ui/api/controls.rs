@@ -28,6 +28,10 @@ use super::{
     PRINCIPAL, failure_status, missing,
 };
 
+#[cfg(test)]
+#[path = "tests/controls.rs"]
+mod tests;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepairPlan {
@@ -320,20 +324,20 @@ fn acquire(runtime: &Runtime, principal: &str, lease: Option<&File>) -> Result<b
 }
 
 fn wait_for_lease(server: &Server) -> Result<bool, Failure> {
-    let operations = &server.operations;
     while !server.shutdown.load(Ordering::Relaxed) {
-        if operations.owns_lease
-            || acquire(
-                &server.runtime,
-                &operations.principal,
-                operations.lease.as_ref(),
-            )?
-        {
+        if lease_ready(&server.runtime, &server.operations)? {
             return Ok(true);
         }
         thread::sleep(Duration::from_millis(120));
     }
     Ok(false)
+}
+
+fn lease_ready(runtime: &Runtime, operations: &Operations) -> Result<bool, Failure> {
+    Ok(
+        operations.owns_lease
+            || acquire(runtime, &operations.principal, operations.lease.as_ref())?,
+    )
 }
 
 pub(in crate::ui) fn work(server: &Server) -> Result<(), Failure> {

@@ -2,6 +2,8 @@ mod controls;
 mod feed;
 mod probe;
 mod reads;
+#[cfg(test)]
+mod tests;
 
 use std::{io, net::TcpStream};
 

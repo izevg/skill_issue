@@ -234,17 +234,18 @@ fn configuration(local: &Local, row: &Value, offline: bool) -> Result<Config, Fa
     let mut global = local.config.load_global_config()?;
     // Replay models fixture policy. The operator's breaker governs physical sends separately.
     global.breaker = Default::default();
-    let mut endpoint = local.config.load_endpoint_config()?;
-    if offline {
+    let endpoint = if offline {
         let pin = row["scorer_stub"]["endpoint_pin"]
             .as_str()
             .unwrap_or("fixture@1.0.0");
-        endpoint = SystemOneEndpointConfig::validate_new("http://127.0.0.1:1", pin, None)?;
         global.scorer_enabled = true;
         global.invocation.max_posts_per_session = PostLimit::Unlimited;
         global.invocation.max_posts_per_minute = PostLimit::Unlimited;
         global.invocation.max_posts_per_turn = PostLimit::Unlimited;
-    }
+        SystemOneEndpointConfig::validate_new("http://127.0.0.1:1", pin, None)?
+    } else {
+        local.config.load_endpoint_config()?
+    };
     let options = &row["runtime_config"];
     global.shortlist_max = usize_field(options, "shortlist_m", global.shortlist_max);
     global.policy.max_required = usize_field(options, "max_required", global.policy.max_required);
@@ -376,3 +377,6 @@ fn fixture_symlink(parent: &Path, link: &str) -> Result<(), Failure> {
     std::os::unix::fs::symlink(target, parent)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
