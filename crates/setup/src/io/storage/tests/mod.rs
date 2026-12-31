@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::{canonical_target, existing_directory, metadata, prune_dirs};
+use super::{canonical_target, existing_directory, prune_dirs};
 use crate::{Result, SetupError};
 
 #[cfg(unix)]
@@ -14,7 +14,7 @@ fn metadata_surfaces_non_not_found_io_errors() -> Result<()> {
     let impossible_child = file.join("child");
 
     // Act
-    let result = metadata(&impossible_child);
+    let result = super::metadata(&impossible_child);
 
     // Assert
     assert!(matches!(result, Err(SetupError::Io { path, .. }) if path == impossible_child));
