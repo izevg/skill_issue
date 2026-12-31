@@ -242,6 +242,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn replay_reports_a_changed_marker_even_when_the_config_decodes_identically() -> TestResult {
+        // Arrange
+        let snapshot = json!({
+            "raw_before": "# Maintained by the user\nmode = 'safe'\n",
+            "owned_command": "skill-issue hook codex",
+            "preserved_markers": ["Maintained by the user"],
+        });
+        let after = "# Maintained by the installer\nmode = 'safe'\n";
+
+        // Act
+        let observed = require(observations(&snapshot, "toml", after))?;
+
+        // Assert
+        assert_eq!(observed["decoded_structural_equal_before"], true);
+        assert_eq!(observed["preserved_byte_ranges_equal_before"], false);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn replay_setup_surfaces_unreadable_fixture_home_library() -> TestResult {

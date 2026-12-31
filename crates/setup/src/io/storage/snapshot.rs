@@ -112,3 +112,28 @@ impl Snapshot {
         Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_rejects_a_regular_file_replaced_after_inspection()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Arrange
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.json");
+        let replacement = directory.path().join("replacement.json");
+        fs::write(&path, b"original")?;
+        fs::write(&replacement, b"replacement")?;
+        let entry = fs::symlink_metadata(&path)?;
+        fs::rename(replacement, &path)?;
+
+        // Act
+        let result = Snapshot::read_regular(&path, &entry);
+
+        // Assert
+        assert!(matches!(result, Err(SetupError::InvalidFileType(rejected)) if rejected == path));
+        Ok(())
+    }
+}

@@ -72,6 +72,20 @@ fn stale_session_file_names_require_a_complete_url_safe_nonce() {
     assert_eq!(pids, [Some("42"), None, None]);
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn live_process_snapshot_contains_the_current_pid() -> io::Result<()> {
+    // Arrange
+    let current_pid = process::id();
+
+    // Act
+    let pids = live_pids()?;
+
+    // Assert
+    assert!(pids.contains(&current_pid));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn process_snapshot_parses_a_padded_pid() -> io::Result<()> {

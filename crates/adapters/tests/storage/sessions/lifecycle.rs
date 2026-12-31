@@ -165,6 +165,42 @@ fn fork_preserves_parent_focus_without_inheriting_it() -> TestResult {
 }
 
 #[test]
+fn fork_persists_the_domain_receipt_under_the_parent_session() -> TestResult {
+    // Arrange
+    let (_dir, store, _clock) = database()?;
+    let parent = session()?;
+    start(&store, &parent)?;
+    let child = SessionRef::try_child(parent.key.harness.clone(), parent.scope.clone(), "child")?;
+    let parent_pk = session_primary_key(&parent.key);
+    let at = 3;
+    let fork = LifecycleTransition::Fork {
+        parent,
+        child,
+        event_ts_ms: at,
+    };
+
+    // Act
+    let outcome = store.apply_lifecycle(&fork)?;
+    let db = rusqlite::Connection::open(store.path())?;
+    let (owner, receipt, timestamp): (String, String, i64) = db.query_row(
+        "SELECT session_pk, event_id, event_ts_ms FROM processed_events
+         WHERE event_kind = 'domain' AND json_type(event_id, '$.fork') = 'object'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let receipt: serde_json::Value = serde_json::from_str(&receipt)?;
+
+    // Assert
+    assert_eq!(outcome, LifecycleCommitOutcome::Applied);
+    assert_eq!((owner, timestamp), (parent_pk, at));
+    assert_eq!(
+        receipt,
+        serde_json::json!({"fork":{"generation":1,"child":{"harness":"Codex","host":{"Child":"child"}}}})
+    );
+    Ok(())
+}
+
+#[test]
 fn focus_state_replaces_expired_windows_and_clears_when_idle() -> TestResult {
     // Arrange
     let (_dir, store, clock) = database()?;

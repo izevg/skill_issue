@@ -159,6 +159,30 @@ fn plugin_start_preserves_session_and_working_directory() -> Result<(), Box<dyn 
     Ok(())
 }
 
+#[test]
+fn plugin_session_start_sends_the_notice_only_to_the_user() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Arrange
+    let adapter = adapter_for(HarnessId::Openclaw);
+    let input = r#"{"v":1,"event":"start","session_id":"s","cwd":"/work"}"#;
+    let event = adapter.parse_event(&native_frame(input))?;
+    let user_text = "The skill library needs attention.";
+    let notice = SkillOutcome::UserNotice {
+        user_text: user_text.into(),
+    };
+
+    // Act
+    let reply = adapter.render(&event, &notice);
+    let frame: serde_json::Value = serde_json::from_str(&reply.stdout)?;
+
+    // Assert
+    assert_eq!(
+        frame,
+        serde_json::json!({"v":1,"block":false,"user_text":user_text})
+    );
+    Ok(())
+}
+
 fn prompt_details(event: &SkillEvent) -> Option<(&str, &str)> {
     match event {
         SkillEvent::PromptSubmit {
