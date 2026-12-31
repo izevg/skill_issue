@@ -32,7 +32,7 @@ struct Server {
     credentials: Credentials,
     authority: String,
     origin: String,
-    shutdown: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
     operations: api::Operations,
 }
 
@@ -85,13 +85,13 @@ fn run(
 fn bind(
     args: &Ui,
     runtime: Runtime,
-    shutdown: impl FnOnce() -> Result<Arc<AtomicBool>, Failure>,
+    running: impl FnOnce() -> Result<Arc<AtomicBool>, Failure>,
 ) -> Result<(Server, TcpListener, Discovery), Failure> {
     let (listener, address) = listen(args.port)?;
     let authority = address.to_string();
     let origin = format!("http://{authority}");
     let credentials = Credentials::new(args.open, args.json_ready)?;
-    let shutdown = shutdown()?;
+    let running = running()?;
     let isolated = args.port == 0 && args.json_ready;
     let discovery = Discovery::publish(
         &runtime.local.paths.cache_dir,
@@ -106,7 +106,7 @@ fn bind(
         credentials,
         authority,
         origin,
-        shutdown,
+        running,
         operations,
     };
     Ok((server, listener, discovery))
@@ -137,11 +137,11 @@ fn open_runtime(
 }
 
 fn shutdown_signal() -> Result<Arc<AtomicBool>, Failure> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&shutdown);
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))
+    let running = Arc::new(AtomicBool::new(true));
+    let signal = Arc::clone(&running);
+    ctrlc::set_handler(move || signal.store(false, Ordering::Relaxed))
         .map_err(|_| Failure::unavailable("Could not install dashboard shutdown handler"))?;
-    Ok(shutdown)
+    Ok(running)
 }
 
 fn serve(server: &Arc<Server>, listener: TcpListener) -> Result<(), Failure> {
@@ -151,7 +151,7 @@ fn serve(server: &Arc<Server>, listener: TcpListener) -> Result<(), Failure> {
         .name("ui-operations".into())
         .spawn(move || api::work(&worker))?;
     let result = accept(server, listener, &active);
-    server.shutdown.store(true, Ordering::Relaxed);
+    server.running.store(false, Ordering::Relaxed);
     let finished = operations
         .join()
         .map_err(|_| Failure::unavailable("Dashboard worker stopped unexpectedly"));
@@ -163,7 +163,7 @@ fn accept(
     listener: TcpListener,
     active: &Arc<AtomicUsize>,
 ) -> Result<(), Failure> {
-    while !server.shutdown.load(Ordering::Relaxed) {
+    while server.running.load(Ordering::Relaxed) {
         match accepted_socket(listener.accept())? {
             Some(socket) => spawn_client(server, socket, active)?,
             None => thread::sleep(Duration::from_millis(30)),

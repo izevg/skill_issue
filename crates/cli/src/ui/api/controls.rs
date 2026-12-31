@@ -324,7 +324,7 @@ fn acquire(runtime: &Runtime, principal: &str, lease: Option<&File>) -> Result<b
 }
 
 fn wait_for_lease(server: &Server) -> Result<bool, Failure> {
-    while !server.shutdown.load(Ordering::Relaxed) {
+    while server.running.load(Ordering::Relaxed) {
         if lease_ready(&server.runtime, &server.operations)? {
             return Ok(true);
         }
@@ -344,7 +344,7 @@ pub(in crate::ui) fn work(server: &Server) -> Result<(), Failure> {
     if !wait_for_lease(server)? {
         return Ok(());
     }
-    while !server.shutdown.load(Ordering::Relaxed) {
+    while server.running.load(Ordering::Relaxed) {
         match work_one(&server.runtime, &server.operations.principal) {
             Ok(true) => continue,
             Ok(false) => thread::sleep(Duration::from_millis(120)),

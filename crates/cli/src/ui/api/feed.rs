@@ -32,7 +32,7 @@ pub(super) fn stream(server: &Server, request: &Request, socket: &mut TcpStream)
         Err(error) => return failure_response(error.into()).send(socket),
     };
     sse_headers(&mut *socket)?;
-    while !server.shutdown.load(Ordering::Relaxed) {
+    while server.running.load(Ordering::Relaxed) {
         match batch {
             FeedReplay::Resync => {
                 socket

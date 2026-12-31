@@ -24,7 +24,7 @@ fn json_startup_announces_discovery_without_the_browser_capability() -> Result<(
     // Act
     run(
         args,
-        |args| bind(args, runtime, || Ok(Arc::new(AtomicBool::new(true)))),
+        |args| bind(args, runtime, || Ok(Arc::new(AtomicBool::new(false)))),
         |discovery, origin, handoff| discovery.announce(&mut ready, origin, handoff),
         |url| {
             browser.set(url.to_owned());
