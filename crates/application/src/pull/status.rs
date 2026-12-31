@@ -63,7 +63,7 @@ pub struct SkillStatusOutput {
     pub bindings: Vec<BindingStatusEntry>,
 }
 
-fn binding_label(status: &BindingStatus) -> &'static str {
+pub(super) fn binding_label(status: &BindingStatus) -> &'static str {
     match status {
         BindingStatus::Fresh => "discovered",
         BindingStatus::Eligible => "eligible",

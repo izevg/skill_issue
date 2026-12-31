@@ -14,6 +14,8 @@ const PLAN_ID: &str = "3a72ef626dea634940ae5a2bdff9160eec173882eb7a29c7090553222
 const REPAIRED: &str =
     "---\nname: \"broken\"\ndescription: \"\"\n---\n# Plain body without frontmatter\n";
 
+mod planning;
+
 fn seed_broken_skill(fs: &MemoryFs) -> String {
     let root_id = ObjId { dev: 1, ino: 1 };
     let file_id = ObjId { dev: 1, ino: 11 };

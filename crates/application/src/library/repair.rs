@@ -7,6 +7,9 @@ use skill_issue_domain::safety::{
 };
 
 use crate::ApplicationError;
+
+#[cfg(test)]
+mod tests;
 use crate::ports::{
     BackupCreateRequest, GuardedReplaceRequest, LibraryFsPort, RawSkillFile, ReadFileResult,
     RepairPlanId, ScopedSkillRoot, SkillFileTarget,
@@ -161,7 +164,7 @@ fn frontmatter_diff(path: &str, before: &str, after: &str) -> String {
     let old = frontmatter_text(before).unwrap_or_default();
     let new = frontmatter_text(after).unwrap_or_default();
     let old_count = old.lines().count();
-    let old_start = usize::from(old_count > 0);
+    let old_start = usize::from(old_count != 0);
     let new_count = new.lines().count();
     let mut patch =
         format!("--- a/{path}\n+++ b/{path}\n@@ -{old_start},{old_count} +1,{new_count} @@\n");

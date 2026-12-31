@@ -166,3 +166,27 @@ pub(super) fn unified_diff(path: &str, before: &str, after: &str) -> String {
     }
     patch
 }
+
+#[cfg(test)]
+mod tests {
+    use super::unified_diff;
+
+    #[test]
+    fn diff_ends_each_changed_line_once() {
+        // Arrange
+        let before = "schema_version = 1\nold";
+        let after = "schema_version = 1\nnew";
+
+        // Act
+        let diff = unified_diff("aliases.toml", before, after);
+
+        // Assert
+        assert_eq!(
+            diff,
+            concat!(
+                "--- a/aliases.toml\n+++ b/aliases.toml\n@@ -1,2 +1,2 @@\n",
+                "-schema_version = 1\n-old\n+schema_version = 1\n+new\n",
+            )
+        );
+    }
+}

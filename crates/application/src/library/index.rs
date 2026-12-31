@@ -264,10 +264,7 @@ fn suppress_overlay_satisfied_keywords(
 ) {
     let satisfied: BTreeSet<(&str, &str)> = records
         .iter()
-        .filter(|rec| {
-            rec.governance.overlay_status == OverlayStatus::Active
-                && !rec.governance.effective_aliases.is_empty()
-        })
+        .filter(|rec| rec.governance.overlay_status == OverlayStatus::Active)
         .map(|rec| (rec.key.scope_root_id.as_str(), rec.rel_path.as_str()))
         .collect();
     if satisfied.is_empty() {

@@ -12,6 +12,7 @@ use crate::fixtures::{
 };
 
 mod authorization;
+mod delivery;
 mod eligibility;
 
 fn base_req(session: Option<SessionRef>, query: &str, op: &str, limit: usize) -> SearchRequest {

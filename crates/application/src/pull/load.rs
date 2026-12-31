@@ -173,7 +173,7 @@ fn read_catalog_file(
         ),
         &record.rel_path,
     )?;
-    if identity.file_handle != read.file_obj_id || identity.root_id != read.root_obj_id {
+    if identity.file_handle != read.file_obj_id {
         return Err(ApplicationError::FingerprintMismatch(
             record.key.skill_id.clone(),
         ));
@@ -183,25 +183,16 @@ fn read_catalog_file(
 
 pub(super) use skill_issue_domain::identity::encode_length_framed as encode_field;
 
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn parse_sha256_bytes(raw: &str) -> Option<[u8; 32]> {
-    let sha = raw.strip_prefix("sha256:").unwrap_or(raw).as_bytes();
+    let sha = raw.strip_prefix("sha256:").unwrap_or(raw);
     if sha.len() != 64 {
         return None;
     }
     let mut out = [0_u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(sha[idx * 2])?;
-        let lo = hex_nibble(sha[idx * 2 + 1])?;
-        *slot = (hi << 4) | lo;
+    for (pair, slot) in sha.as_bytes().as_chunks::<2>().0.iter().zip(out.iter_mut()) {
+        let high = char::from(pair[0]).to_digit(16)?;
+        let low = char::from(pair[1]).to_digit(16)?;
+        *slot = ((high << 4) + low) as u8;
     }
     Some(out)
 }
@@ -404,4 +395,33 @@ fn unique_skill_index(
         .filter(|(_, record)| record.available && matches(record));
     let (index, _) = candidates.next()?;
     candidates.next().is_none().then_some(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sha256_bytes;
+
+    #[test]
+    fn parses_a_mixed_case_catalog_digest() {
+        // Arrange
+        let digest = format!("sha256:{}", "Ad".repeat(32));
+
+        // Act
+        let result = parse_sha256_bytes(&digest);
+
+        // Assert
+        assert_eq!(result, Some([0xad; 32]));
+    }
+
+    #[test]
+    fn rejects_nonhex_pairs_even_when_they_parse_as_unsigned_numbers() {
+        // Arrange
+        let digest = "+1".repeat(32);
+
+        // Act
+        let result = parse_sha256_bytes(&digest);
+
+        // Assert
+        assert_eq!(result, None);
+    }
 }

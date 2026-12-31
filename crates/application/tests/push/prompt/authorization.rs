@@ -40,6 +40,24 @@ impl ConfigPort for LivePolicy<'_> {
 }
 
 #[test]
+fn config_port_without_root_probe_reports_no_global_root() -> Result<(), String> {
+    // Arrange
+    let config = StaticConfig::valid()?;
+    let revoked = Cell::new(false);
+    let runtime = LivePolicy {
+        base: &config,
+        revoked: &revoked,
+    };
+
+    // Act
+    let present = runtime.global_skill_root_present();
+
+    // Assert
+    assert_eq!(present, Ok(false));
+    Ok(())
+}
+
+#[test]
 fn audit_choice_cache_requires_fresh_policy_check() -> Result<(), String> {
     let h = PushHarness::new(1_000)?;
     let revoked = Cell::new(false);

@@ -18,6 +18,7 @@ const CATALOG_SHA: &str = "sha256:63d8ba7220c32b37a84bb6e09c5b9d125b311e4bbdd1e0
 const DIRECTORY: ObjId = ObjId { dev: 1, ino: 10 };
 
 mod binding;
+mod selectors;
 
 fn canonical_record() -> skill_issue_application::ports::IndexedSkillRecord {
     let mut record = make_skill_record("sql-opt", "SQL tuning");

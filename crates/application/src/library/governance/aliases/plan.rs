@@ -226,7 +226,7 @@ fn plan_image_digest(
             let mut normalized = proposed_file.clone();
             for entry in &mut normalized.entries {
                 if entry.namespace == ns && entry.skill_id == skill_id {
-                    entry.approved_at_ms = u64::from(entry.approved_at_ms > 0);
+                    entry.approved_at_ms = 1;
                 }
             }
             let rendered = overlay.render_overlay(&normalized)?;

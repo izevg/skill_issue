@@ -8,6 +8,8 @@ use skill_issue_domain::session::{DeliveryChannel, SkillKey, TerminalPayload, Tr
 
 use super::*;
 
+mod origins;
+
 const BODY_64: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn unbound_payload() -> McpLoadPayload {
@@ -65,6 +67,7 @@ struct CaseSpec<'a> {
     body_hash: Option<&'a str>,
     terminal_inv: Option<u64>,
     visibility: Option<bool>,
+    live_bytes: u64,
 }
 
 fn unbound_spec<'a>(
@@ -80,6 +83,7 @@ fn unbound_spec<'a>(
         body_hash,
         terminal_inv: None,
         visibility: receipt.then_some(true),
+        live_bytes: 64,
     }
 }
 
@@ -91,6 +95,7 @@ fn bound_spec<'a>(session_id: &'a str, tool_id: &'a str, stage: LoadStageOutcome
         body_hash: Some("file-sql-opt"),
         terminal_inv: Some(41),
         visibility: Some(true),
+        live_bytes: 64,
     }
 }
 
@@ -105,7 +110,24 @@ fn run_mcp_case(
     ),
     String,
 > {
+    run_with_origin(spec, observation, 2_000, |_, _| {})
+}
+
+fn run_with_origin(
+    spec: CaseSpec<'_>,
+    observation: McpLoadSkillObservation,
+    event_ts_ms: i64,
+    edit_origin: impl FnOnce(&mut McpInvocation, &mut VisibilityInput),
+) -> Result<
+    (
+        ToolObserveOutcome,
+        u64,
+        crate::fixtures::memory_store::MemoryStore,
+    ),
+    String,
+> {
     let (sref, store, fs, clock) = native_fixture(spec.session_id, 2_000)?;
+    set_live_artifact_bytes(&fs, spec.live_bytes)?;
     if let Some(hex) = spec.body_hash {
         fs.set_digest(BODY_64.as_bytes(), hex);
     }
@@ -126,20 +148,27 @@ fn run_mcp_case(
     };
     let visibility_receipt = spec.visibility.map(|whole| {
         let bridge = MemoryFs::default();
-        bridge.set_digest(BODY_64.as_bytes(), "file-sql-opt");
+        let mut visibility = VisibilityInput {
+            body: BODY_64,
+            digest: "file-sql-opt",
+            time_ms: 2_000,
+        };
+        let mut origin = McpInvocation {
+            session: sref.clone(),
+            tool_id: spec.tool_id.into(),
+            bound_id: spec.terminal_inv,
+            channel: DeliveryChannel::Mcp,
+            key: SkillKey::new(ROOT_ID, "sql-opt", "sha256:fp-sql-opt"),
+            event_ts_ms,
+        };
+        edit_origin(&mut origin, &mut visibility);
+        bridge.set_digest(visibility.body.as_bytes(), visibility.digest);
         Box::new(McpVisibilityReceipt::from_verified_insertion(
             &bridge,
-            McpInvocation {
-                session: sref.clone(),
-                tool_id: spec.tool_id.into(),
-                bound_id: spec.terminal_inv,
-                channel: DeliveryChannel::Mcp,
-                key: SkillKey::new(ROOT_ID, "sql-opt", "sha256:fp-sql-opt"),
-                event_ts_ms: 2_000,
-            },
-            BODY_64,
+            origin,
+            visibility.body,
             whole,
-            2_000,
+            visibility.time_ms,
         ))
     });
     let req = ToolObserveRequest {
@@ -151,9 +180,28 @@ fn run_mcp_case(
         },
         workspace_rel_path: None,
         host_receipt: None,
-        event_ts_ms: 2_000,
+        event_ts_ms,
     };
     Ok((handle_tool_observed(&deps, &req), inv, store))
+}
+
+fn set_live_artifact_bytes(fs: &MemoryFs, bytes: u64) -> Result<(), String> {
+    let mut stats = fs.stats.borrow_mut();
+    let artifact = stats
+        .get_mut(&(ROOT_ID.into(), SKILL_PATH.into()))
+        .ok_or("fixture missing stat route")?
+        .as_mut()
+        .map_err(|error| error.to_string())?
+        .as_mut()
+        .ok_or("fixture missing artifact")?;
+    artifact.utf8_bytes = bytes;
+    Ok(())
+}
+
+struct VisibilityInput {
+    body: &'static str,
+    digest: &'static str,
+    time_ms: i64,
 }
 
 #[test]
@@ -204,7 +252,8 @@ fn authenticated_observation_without_visibility_receipt_records_load_requested_n
 #[test]
 fn verified_visibility_receipt_promotes_bound_mcp_load_without_restaging() -> Result<(), String> {
     // Arrange
-    let observation = obs("sql-opt", false, true, Some(bound_payload(1, 41)));
+    let mut observation = obs("sql-opt", false, true, Some(bound_payload(1, 41)));
+    observation.expected_fingerprint = Some("sha256:fp-sql-opt".into());
     let spec = bound_spec(
         "mcp-bound-ok",
         "call-bound-1",

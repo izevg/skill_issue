@@ -49,3 +49,62 @@ fn validate_reports_duplicate_skill_id_shadowing() -> Result<(), String> {
     assert!(fs.events.borrow().is_empty());
     Ok(())
 }
+
+#[test]
+fn validation_resolves_contained_neighbor_file_and_directory_links() -> Result<(), String> {
+    // Arrange
+    let fs = MemoryFs::default();
+    let consumer = make_raw_skill(
+        "consumer",
+        concat!(
+            "---\nname: consumer\ndescription: Sample\nkeywords: [example]\n---\n",
+            "[Guide](../provider/guide.md) [Dir](../provider/) [Wrong kind](../provider/guide.md/) ",
+            "[Missing](../provider/missing.md) [Escaped](../blocked/SKILL.md)\n",
+        ),
+        10,
+    );
+    let mut provider = make_raw_skill(
+        "provider",
+        "---\nname: provider\ndescription: Sample\nkeywords: [example]\n---\n",
+        11,
+    );
+    provider
+        .resources
+        .push(skill_issue_application::ports::ResourceEntry {
+            rel_path: "guide.md".into(),
+            kind: "reference".into(),
+            bytes: 32,
+            sha256: "resource-digest".into(),
+        });
+    let mut blocked = make_raw_skill(
+        "blocked",
+        "---\nname: blocked\ndescription: Sample\n---\n",
+        12,
+    );
+    blocked.observations.clear();
+    fs.scanned
+        .borrow_mut()
+        .extend([consumer, provider, blocked]);
+
+    // Act
+    let summary = validate_library(&ValidateDeps { fs: &fs }, &[global_root()])
+        .map_err(|error| error.to_string())?;
+    let diagnostics: Vec<_> = summary.entries[0]
+        .diagnostics
+        .iter()
+        .map(|item| item.message.as_str())
+        .collect();
+
+    // Assert
+    assert_eq!(summary.rejected_paths, 1);
+    assert_eq!(summary.total_diagnostics, 3);
+    assert_eq!(
+        diagnostics,
+        [
+            "referenced resource '../provider/guide.md/' does not exist",
+            "referenced resource '../provider/missing.md' does not exist",
+            "referenced resource '../blocked/SKILL.md' does not exist",
+        ]
+    );
+    Ok(())
+}

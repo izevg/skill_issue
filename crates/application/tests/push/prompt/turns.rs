@@ -12,6 +12,95 @@ pub(super) fn focus(h: &PushHarness, strong: u64, at: u32) -> Option<FocusSnapsh
 }
 
 #[test]
+fn weak_touch_is_not_used_at_pass_through_limit() -> Result<(), String> {
+    // Arrange
+    let h = PushHarness::with_records(1_000, make_many_records(64))?;
+    let mut current = snapshot(&h.sref);
+    current.weak_touch_mask = 4;
+    h.store.reserve("p1", 1, current);
+    h.scorer
+        .set_noul((0..64).collect(), MockScorer::score_single(0, 8_000));
+
+    // Act
+    let output = h.send("p1", "review changes", 1_000);
+    let commits = h.store.scored_commits.borrow();
+
+    // Assert
+    assert!(matches!(output, PushOutcome::Recommended(_)));
+    assert_eq!(commits[0].used_weak_mask, 0);
+    Ok(())
+}
+
+#[test]
+fn scorer_response_with_only_unknown_handles_cannot_commit_candidates() -> Result<(), String> {
+    // Arrange
+    let h = PushHarness::new(1_000)?;
+    h.scorer
+        .set_noul(vec![0], MockScorer::score_single(2, 8_000));
+
+    // Act
+    let output = h.send("p1", "optimize query", 1_000);
+
+    // Assert
+    assert_eq!(
+        output,
+        PushOutcome::Degraded {
+            reason: "bad_response",
+            detail: "empty scored candidate set".into()
+        }
+    );
+    assert_eq!(h.store.scored_commits.borrow().len(), 0);
+    Ok(())
+}
+
+#[test]
+fn delivered_binding_is_excluded_from_automatic_recommendation() -> Result<(), String> {
+    // Arrange
+    let h = PushHarness::new(1_000)?;
+    let mut current = snapshot(&h.sref);
+    current.bindings.push(BindingSnapshot {
+        key: make_skill_record("sql-opt", "SQL tuning").key,
+        status: BindingStatus::Delivered,
+        delivered_via: Some(skill_issue_domain::session::DeliveryChannel::Mcp),
+        score: None,
+        last_recommended_turn: None,
+        reentry_armed: false,
+    });
+    h.store.reserve("p1", 1, current);
+
+    // Act
+    let output = h.send("p1", "optimize query", 1_000);
+
+    // Assert
+    assert_eq!(output, PushOutcome::Skipped(SkipReason::Empty));
+    assert_eq!(h.scorer.total_posts(), 0);
+    Ok(())
+}
+
+#[test]
+fn no_longer_recommendable_hydrated_skill_cannot_become_required() -> Result<(), String> {
+    // Arrange
+    let h = PushHarness::new(1_000)?;
+    let mut row = make_skill_record("sql-opt", "SQL tuning");
+    row.recommendable = false;
+    h.store
+        .payloads
+        .set(("/repo".into(), 1, row.key.clone()), row);
+    h.scorer
+        .set_noul(vec![0], MockScorer::score_single(0, 8_500));
+
+    // Act
+    let output = h.send("p1", "optimize query", 1_000);
+    let commits = h.store.scored_commits.borrow();
+
+    // Assert
+    assert!(matches!(output, PushOutcome::Recommended(_)));
+    assert_eq!(commits[0].candidates[0].observation.tier, Tier::None);
+    assert!(!commits[0].candidates[0].observation.eligible);
+    Ok(())
+}
+
+#[test]
 fn complete_score_consumes_only_the_snapshotted_focus_bits() -> Result<(), String> {
     // Arrange
     let mut h = PushHarness::new(1_000)?;

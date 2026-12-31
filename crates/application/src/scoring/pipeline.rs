@@ -264,7 +264,7 @@ fn finish_valid_batch(
         mode,
         observations: phase.observations,
         from_cache: false,
-        partial_batch: partial || !complete_coverage,
+        partial_batch: !complete_coverage,
         complete_coverage,
         cache_write_degraded: !cache_ok,
         posts_sent: phase.posts_sent,

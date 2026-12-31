@@ -46,7 +46,7 @@ pub struct ValidateSummary {
     pub total_diagnostics: usize,
 }
 
-fn mark_duplicates(entries: &mut [ValidatedSkillEntry]) -> usize {
+fn mark_duplicates(entries: &mut [ValidatedSkillEntry]) {
     let duplicates = duplicate_indices(
         entries
             .iter()
@@ -78,7 +78,6 @@ fn mark_duplicates(entries: &mut [ValidatedSkillEntry]) -> usize {
             message,
         });
     }
-    duplicates.len()
 }
 
 /// Validates all `SKILL.md` files across `roots` strictly read-only, including duplicate detection.
@@ -88,11 +87,9 @@ pub fn validate_library(
 ) -> Result<ValidateSummary, ApplicationError> {
     let mut entries = Vec::new();
     let mut rejected_paths = 0_usize;
-    let mut total_diagnostics = 0_usize;
     for root in roots {
         let (raw_files, scan_issues) = deps.fs.scan_root_with_issues(root)?;
         for issue in scan_issues {
-            total_diagnostics += 1;
             entries.push(ValidatedSkillEntry {
                 scope_root_id: root.scope_root_id.clone(),
                 rel_path: issue.path,
@@ -115,7 +112,6 @@ pub fn validate_library(
                 rejected_paths += 1;
                 continue;
             };
-            total_diagnostics += report.diagnostics.len();
             entries.push(ValidatedSkillEntry {
                 scope_root_id: root.scope_root_id.clone(),
                 rel_path: raw.rel_path,
@@ -129,7 +125,8 @@ pub fn validate_library(
             });
         }
     }
-    total_diagnostics += mark_duplicates(&mut entries);
+    mark_duplicates(&mut entries);
+    let total_diagnostics = entries.iter().map(|entry| entry.diagnostics.len()).sum();
     Ok(ValidateSummary {
         entries,
         rejected_paths,
