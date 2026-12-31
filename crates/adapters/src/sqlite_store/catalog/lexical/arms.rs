@@ -1,15 +1,18 @@
 //! Phase 2 scoped FTS5 `analysis` column matching (protected literals, stems, AC concepts).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU16,
+};
 
 use rusqlite::Connection;
 use skill_issue_application::{ApplicationError, ports::LexicalAnalyzerPort};
 use skill_issue_domain::retrieval::{
-    ConceptEvidenceKind, ConceptHit, ProtectedLiteral, ProtectedLiteralKind, RetrievalArmConfig,
+    ConceptEvidenceKind, ConceptHit, ProtectedLiteral, RetrievalArmConfig,
     bounded_concept_signal_bps, tokenize_query,
 };
 
-use super::{SurfaceTermEvidence, VisibleDoc, phrase_positions, record_surface_kind};
+use super::{SurfaceTermEvidence, VisibleDoc, phrase_positions};
 use crate::lexical::{Phase2LexicalAnalyzer, stem_single_token};
 use crate::sqlite_store::sql_error;
 
@@ -39,17 +42,6 @@ fn query_analysis_docs(
         }
     }
     Ok(docs)
-}
-
-fn is_punctuated_literal(kind: ProtectedLiteralKind) -> bool {
-    matches!(
-        kind,
-        ProtectedLiteralKind::LanguageToken
-            | ProtectedLiteralKind::CliFlag
-            | ProtectedLiteralKind::SlashedPath
-            | ProtectedLiteralKind::DottedPath
-            | ProtectedLiteralKind::HyphenSlug
-    )
 }
 
 fn record_bm25_concept_provenance(
@@ -82,8 +74,8 @@ fn matched_phrase_kinds(
         return Ok(kinds);
     }
     let parts: Vec<_> = phrase.split_whitespace().map(str::to_owned).collect();
-    for (doc, col, _) in phrase_positions(ctx.db, ctx.visible, &parts, false)? {
-        record_surface_kind(&mut kinds, doc, &col);
+    for (doc, _, _) in phrase_positions(ctx.db, ctx.visible, &parts, false)? {
+        kinds.insert(doc, ConceptEvidenceKind::Literal);
     }
     Ok(kinds)
 }
@@ -127,11 +119,8 @@ fn add_protected_literal_hits(
             continue;
         }
         let df = u32::try_from(matched.len()).unwrap_or(u32::MAX);
-        let already_surface = if is_punctuated_literal(literal.kind) {
-            None
-        } else {
-            surface_evidence.get(&literal.raw)
-        };
+        // Punctuated literals cannot match the unicode61 single-token surface keys.
+        let already_surface = surface_evidence.get(&literal.raw);
         let concept_ids = ctx.analyzer.concept_ids_for_surface(&literal.raw);
         for doc in matched {
             record_bm25_concept_provenance(
@@ -214,9 +203,9 @@ fn collect_concept_signals(
             per_doc_hits.entry(doc).or_default().push(hit.clone());
         }
         let body_weight = u16::try_from((u32::from(hit.weight_bps) * 2) / 5).unwrap_or(0);
-        if body_weight > 0 {
+        if let Some(body_weight) = NonZeroU16::new(body_weight) {
             let body_hit = ConceptHit {
-                weight_bps: body_weight,
+                weight_bps: body_weight.get(),
                 ..hit.clone()
             };
             for doc in query_analysis_docs(ctx, &hit.fts_body_token())? {
@@ -224,14 +213,12 @@ fn collect_concept_signals(
             }
         }
     }
-    let mut signals = BTreeMap::new();
-    for (doc, hits) in per_doc_hits {
-        let signal = bounded_concept_signal_bps(&hits);
-        if signal > 0 {
-            signals.insert(doc, signal);
-        }
-    }
-    Ok(signals)
+    Ok(per_doc_hits
+        .into_iter()
+        .filter_map(|(doc, hits)| {
+            NonZeroU16::new(bounded_concept_signal_bps(&hits)).map(|signal| (doc, signal.get()))
+        })
+        .collect())
 }
 
 pub(super) fn collect_phase2_signals(

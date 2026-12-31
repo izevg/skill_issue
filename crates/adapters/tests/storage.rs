@@ -1,5 +1,7 @@
 #[path = "storage/cache.rs"]
 mod cache;
+#[path = "storage/controls/mod.rs"]
+mod controls;
 #[path = "storage/observability/mod.rs"]
 mod observability;
 #[path = "storage/permits.rs"]

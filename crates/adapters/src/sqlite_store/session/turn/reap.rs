@@ -7,6 +7,10 @@ use skill_issue_domain::governor::SkipReason;
 
 use super::{apply_skip, pk, rows, sql_error, state};
 
+#[cfg(test)]
+#[path = "reap_tests.rs"]
+mod tests;
+
 pub(super) fn insert_reservation(
     db: &Connection,
     id: &str,

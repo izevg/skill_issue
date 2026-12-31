@@ -365,16 +365,21 @@ fn v2_held_reader_defers_cleanup_until_retry_and_scrubs_legacy_prompt_bytes() ->
     reader.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM sessions;")?;
     let clock = TestClock::new(500);
     // Act
-    let upgraded = SqliteStore::open_with_clock(&path, clock.clone())?;
+    let upgraded =
+        SqliteStore::open_with_timeout_and_clock(&path, std::time::Duration::ZERO, clock.clone())?;
     let pending_while_held = upgraded.cleanup_pending()?;
+    let finished_while_held = upgraded.finish_pending_cleanup()?;
     reader.execute_batch("COMMIT;")?;
     drop(reader);
+    let finished_after_release = upgraded.finish_pending_cleanup()?;
     let reopened = SqliteStore::open_with_clock(&path, clock)?;
     let pending_after_retry = reopened.cleanup_pending()?;
     let db_bytes = fs::read(&path)?;
     let wal_bytes = sidecar::read_if_present(&path, "-wal")?;
     // Assert
     assert!(pending_while_held);
+    assert!(!finished_while_held);
+    assert!(finished_after_release);
     assert!(!pending_after_retry);
     assert!(
         !db_bytes

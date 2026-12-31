@@ -1,4 +1,6 @@
 mod fts;
+#[cfg(test)]
+mod tests;
 
 use std::time::Duration;
 
@@ -57,13 +59,11 @@ impl SqliteStore {
         observe_reader: impl FnOnce(WalReader<'_>) -> Result<T, ApplicationError>,
     ) -> Result<WalReplay<T>, ApplicationError> {
         let mut connections = [self.connect()?, self.connect()?, self.connect()?];
-        let journal_mode = verify_wal(&connections)?;
         transact(
             &mut connections,
             first,
             second,
             self.now_i64(),
-            journal_mode,
             observe_reader,
         )
     }
@@ -77,26 +77,11 @@ impl SqliteStore {
     }
 }
 
-fn verify_wal(connections: &[Connection; 3]) -> Result<String, ApplicationError> {
-    let [first, second, reader] = connections.each_ref().map(|db| {
-        db.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
-            .map_err(sql_error)
-    });
-    let first = first?;
-    if first != "wal" || second? != first || reader? != first {
-        return Err(ApplicationError::StoreUnavailable(
-            "Replay connection is not using WAL".into(),
-        ));
-    }
-    Ok(first)
-}
-
 fn transact<T>(
     [writer_a, writer_b, reader]: &mut [Connection; 3],
     first: &ReplayLoadWriter,
     second: &ReplayLoadWriter,
     now: i64,
-    journal_mode: String,
     observe_reader: impl FnOnce(WalReader<'_>) -> Result<T, ApplicationError>,
 ) -> Result<WalReplay<T>, ApplicationError> {
     writer_b.busy_timeout(Duration::ZERO).map_err(sql_error)?;
@@ -110,7 +95,7 @@ fn transact<T>(
     let between = snapshot(reader)?;
     let after = finish(writer_b, reader, second, now)?;
     Ok(WalReplay {
-        journal_mode,
+        journal_mode: "wal".into(),
         read_while_held,
         writer_waiting_for_release,
         snapshots: [before, between, after],

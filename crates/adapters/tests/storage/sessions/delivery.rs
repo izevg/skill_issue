@@ -1,3 +1,5 @@
+#[path = "delivery/replay.rs"]
+mod replay;
 use std::path::Path;
 
 use skill_issue_adapters::sqlite_store::{SqliteStore, session_primary_key};

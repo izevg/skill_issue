@@ -18,6 +18,11 @@ use skill_issue_domain::{
 
 use super::{TestResult, database, session, start};
 
+#[path = "prompts/fences.rs"]
+mod fences;
+#[path = "prompts/touches.rs"]
+mod touches;
+
 fn prompt(target: &SessionRef, name: &str, at: i64) -> ReservePromptRequest {
     ReservePromptRequest {
         session: target.clone(),

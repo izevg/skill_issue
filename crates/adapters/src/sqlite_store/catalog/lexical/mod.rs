@@ -2,6 +2,8 @@
 
 mod arms;
 mod normalize;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,15 +44,15 @@ pub(super) struct VisibleDoc {
     pub(super) record: skill_issue_application::ports::RetrievalSkill,
 }
 
-fn field_weight(col: &str) -> f64 {
-    match col {
+fn field_weight(col: &str) -> Option<f64> {
+    Some(match col {
         "name" => STAGE1_FIELD_WEIGHTS[0],
         "description" => STAGE1_FIELD_WEIGHTS[1],
         "keywords" => STAGE1_FIELD_WEIGHTS[2],
         "headings" => STAGE1_FIELD_WEIGHTS[3],
         "body_text" => STAGE1_FIELD_WEIGHTS[4],
-        _ => 0.0,
-    }
+        _ => return None,
+    })
 }
 
 fn load_visible_population(
@@ -76,18 +78,6 @@ fn load_visible_population(
     Ok(entries.into_iter().collect())
 }
 
-fn record_surface_kind(kinds: &mut BTreeMap<i64, ConceptEvidenceKind>, doc: i64, column: &str) {
-    let kind = if column == "keywords" {
-        ConceptEvidenceKind::Alias
-    } else {
-        ConceptEvidenceKind::Literal
-    };
-    kinds
-        .entry(doc)
-        .and_modify(|prev| *prev = (*prev).max(kind))
-        .or_insert(kind);
-}
-
 fn accumulate_tf_row(
     row: &rusqlite::Row<'_>,
     visible: &BTreeMap<i64, VisibleDoc>,
@@ -100,10 +90,11 @@ fn accumulate_tf_row(
     }
     let col: String = row.get(1).map_err(sql_error)?;
     let count: i64 = row.get(2).map_err(sql_error)?;
-    let weight = field_weight(&col);
-    if weight > 0.0 && count > 0 {
+    if let Some(weight) = field_weight(&col) {
+        // GROUP BY produces a row only when COUNT(*) is positive.
         *tfs.entry(doc).or_insert(0.0) += weight * (count as f64);
-        record_surface_kind(kinds, doc, &col);
+        // All surface fields already earn BM25 credit, including keyword aliases.
+        kinds.insert(doc, ConceptEvidenceKind::Literal);
     }
     Ok(())
 }
@@ -198,8 +189,7 @@ fn collect_phrase_tfs(
 ) -> Result<BTreeMap<i64, f64>, ApplicationError> {
     let mut tfs = BTreeMap::new();
     for (doc, col, _) in phrase_positions(db, visible, parts, prefix)? {
-        let weight = field_weight(&col);
-        if weight > 0.0 {
+        if let Some(weight) = field_weight(&col) {
             *tfs.entry(doc).or_insert(0.0) += weight;
         }
     }
@@ -284,7 +274,7 @@ fn score_visible_hits(
             scoped_bm25_score(meta.token_count, avgdl, doc_count, hits)
         });
         let concept_signal_bps = concept_signals.get(&doc).copied().unwrap_or(0);
-        if bm25 < 0.0 || concept_signal_bps > 0 {
+        if bm25.is_sign_negative() || concept_signal_bps != 0 {
             scored.push(LexicalCandidateHit {
                 record: meta.record.clone(),
                 evidence: LexicalEvidence {
@@ -301,9 +291,9 @@ fn score_visible_hits(
 
 fn sort_hits(hits: &mut [LexicalCandidateHit]) {
     hits.sort_by(|a, b| {
-        (b.evidence.bm25 < 0.0)
-            .cmp(&(a.evidence.bm25 < 0.0))
-            .then_with(|| a.evidence.bm25.total_cmp(&b.evidence.bm25))
+        a.evidence
+            .bm25
+            .total_cmp(&b.evidence.bm25)
             .then_with(|| {
                 b.evidence
                     .concept_signal_bps
