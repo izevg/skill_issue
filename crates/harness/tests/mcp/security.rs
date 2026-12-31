@@ -313,6 +313,36 @@ fn public_containment_codes_are_allowlisted() {
 }
 
 #[test]
+fn overlay_recovery_error_reports_backup_and_nested_codes_without_private_details() {
+    // Arrange
+    let error = ApplicationError::OverlayRecovery {
+        backup_id: "bkp-42".into(),
+        refresh: Box::new(ApplicationError::StoreUnavailable("private-refresh".into())),
+        restore: Box::new(ApplicationError::PostImageMismatch(
+            "private-restore".into(),
+        )),
+    };
+
+    // Act
+    let envelope = error_envelope(&error);
+
+    // Assert
+    assert_eq!(envelope["error"]["code"], "OVERLAY_RECOVERY_REQUIRED");
+    assert_eq!(envelope["error"]["retryable"], false);
+    assert_eq!(
+        envelope["error"]["details"],
+        json!({
+            "rolled_back": false,
+            "recovery_backup_id": "bkp-42",
+            "refresh_error": "STORE_BUSY",
+            "rollback_error": "POST_IMAGE_MISMATCH",
+        })
+    );
+    assert!(!envelope.to_string().contains("private-refresh"));
+    assert!(!envelope.to_string().contains("private-restore"));
+}
+
+#[test]
 fn startup_validates_scorer_before_accepting_mcp_requests() -> Result<(), Error> {
     // Arrange
     let fixture = Fixture::new()?.with_bad_scorer();
