@@ -25,7 +25,7 @@ pub(in crate::library_fs) enum Entry {
 impl Node {
     pub(in crate::library_fs) fn anchor(path: &Path) -> Result<Self, ApplicationError> {
         let canonical = dunce::canonicalize(path).map_err(contain_io)?;
-        let flags = READ_FLAGS | OFlags::DIRECTORY;
+        let flags = READ_FLAGS.union(OFlags::DIRECTORY);
         let mut fd = fs::openat(CWD, "/", flags, Mode::empty()).map_err(os_error)?;
         for component in canonical.components() {
             if let Component::Normal(name) = component {

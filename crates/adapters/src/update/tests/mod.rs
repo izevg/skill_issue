@@ -4,6 +4,28 @@ use super::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+#[cfg(unix)]
+#[test]
+fn dropping_the_guard_unlocks_even_with_a_duplicate_handle() -> TestResult {
+    // Arrange
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("update.lock");
+    let lock = state::lock_file(&path)?;
+    let contender = state::lock_file(&path)?;
+    let duplicate = lock.try_clone()?;
+    lock.try_lock()?;
+    let guard = UnlockOnDrop(lock);
+
+    // Act
+    drop(guard);
+    let acquired = contender.try_lock();
+    drop(duplicate);
+
+    // Assert
+    assert!(acquired.is_ok(), "{acquired:?}");
+    Ok(())
+}
+
 pub(super) fn version(text: &str) -> TestResult<Version> {
     Version::parse(text).map_err(|error| error.to_string().into())
 }

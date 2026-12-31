@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use super::{
-    create_lock_directory, lock_all, lock_directory, lock_root, private_directory, verify_lock,
+    create_lock_directory, lock_all, lock_directory, lock_paths, lock_root, private_directory,
+    verify_lock,
 };
 use crate::{Result, SetupError};
 
@@ -102,6 +103,39 @@ fn lock_all_acquires_deduplicated_exclusive_handles() -> Result<()> {
     // Assert
     assert_eq!(locks.len(), 2);
     Ok(())
+}
+
+#[test]
+fn colliding_target_keys_share_one_lock_path() {
+    // Arrange
+    let directory = Path::new("locks");
+    let targets = ["first.json", "second.json"].map(PathBuf::from);
+
+    // Act
+    let paths = lock_paths(directory, targets.into_iter(), |_| "shared-key".into());
+
+    // Assert
+    assert_eq!(paths, [directory.join("shared-key")]);
+}
+
+#[test]
+fn lock_paths_preserve_target_order_when_keys_sort_differently() {
+    // Arrange
+    let directory = Path::new("locks");
+    let targets = ["second.json", "first.json"].map(PathBuf::from);
+    let keys = std::collections::HashMap::from([
+        (b"first.json".as_slice(), "last-key"),
+        (b"second.json".as_slice(), "first-key"),
+    ]);
+
+    // Act
+    let paths = lock_paths(directory, targets.into_iter(), |target| keys[target].into());
+
+    // Assert
+    assert_eq!(
+        paths,
+        [directory.join("last-key"), directory.join("first-key")]
+    );
 }
 
 #[test]

@@ -321,4 +321,35 @@ mod tests {
         assert_eq!(code, "INVALID_ARGS");
         Ok(())
     }
+
+    #[test]
+    fn operator_repair_does_not_install_unapproved_replacement_bytes() -> TestResult {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let row = fixture("R08")?;
+        let mut engine = engine(dir.path(), &row)?;
+        let path = engine
+            .skill_paths
+            .get("sql-migrate")
+            .ok_or("Missing skill fixture")?
+            .clone();
+        let original = fs::read_to_string(&path)?;
+        let replacement = "---\nname: sql-migrate\ndescription: Review schema changes.\n---\n";
+        let event = json!({
+            "skill_id":"sql-migrate",
+            "payload":{
+                "approved":false, "after_bytes":replacement, "after_sha256":hash(replacement),
+                "backup_bytes":original, "backup_sha256":hash(&original),
+            },
+        });
+
+        // Act
+        let code = error_code(engine.admin_event(&event, "operator_repair"));
+        let contents = fs::read_to_string(path)?;
+
+        // Assert
+        assert_eq!(code, "INVALID_ARGS");
+        assert_eq!(contents, original);
+        Ok(())
+    }
 }

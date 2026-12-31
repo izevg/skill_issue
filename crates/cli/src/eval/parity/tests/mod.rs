@@ -126,3 +126,18 @@ fn one_sided_score_does_not_count_as_a_single_candidate_pair() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_control_comparison_requires_matching_candidate_keys() -> TestResult {
+    // Arrange
+    let control = parity_case("P01-noul-single-gold")?;
+    let mut variant = parity_case("P03-noul-ru")?;
+    variant["expected_checks"] = json!({"control_ref":"P01-noul-single-gold"});
+
+    // Act
+    let error = failure(offline(&[control, variant]))?;
+
+    // Assert
+    assert_eq!(error["code"], "INVALID_ARGS");
+    Ok(())
+}

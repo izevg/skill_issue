@@ -4,6 +4,18 @@ use std::path::Path;
 use super::{canonical_target, existing_directory, prune_dirs};
 use crate::{Result, SetupError};
 
+#[test]
+fn hex_encodes_lowercase_nibbles_and_preserves_leading_zeroes() {
+    // Arrange
+    let digest = [0x01, 0x23, 0xab, 0xef];
+
+    // Act
+    let encoded = super::hex(&digest);
+
+    // Assert
+    assert_eq!(encoded, "0123abef");
+}
+
 #[cfg(unix)]
 #[test]
 fn metadata_surfaces_non_not_found_io_errors() -> Result<()> {
