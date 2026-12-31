@@ -43,6 +43,7 @@ pub(crate) fn metadata(path: &Path) -> Result<Option<Metadata>> {
 }
 
 pub(crate) fn canonical_target(path: &Path) -> Result<PathBuf> {
+    reject_parent_components(path)?;
     let path = std::path::absolute(path).map_err(|error| SetupError::io(path, error))?;
     reject_parent_components(&path)?;
     let parent = parent(&path)?;

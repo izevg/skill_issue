@@ -4,6 +4,7 @@ use std::path::Path;
 use super::{canonical_target, existing_directory, metadata, prune_dirs};
 use crate::{Result, SetupError};
 
+#[cfg(unix)]
 #[test]
 fn metadata_surfaces_non_not_found_io_errors() -> Result<()> {
     // Arrange
