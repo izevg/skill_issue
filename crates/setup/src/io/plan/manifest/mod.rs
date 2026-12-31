@@ -151,3 +151,6 @@ fn verify_saved(new: &Manifest, existing: &Manifest, path: &Path) -> Result<()> 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

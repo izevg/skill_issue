@@ -53,3 +53,6 @@ fn append(diff: &mut String, prefix: char, lines: &[&str]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -62,9 +62,17 @@ fn locate(source: &str) -> Result<(Option<Member>, usize, bool), String> {
                 previous_separator: previous,
             });
         }
-        let is_comma = source.as_bytes().get(separator) == Some(&b',');
+        let Some(&next) = source.as_bytes().get(separator) else {
+            return Err("incomplete JSON object".into());
+        };
+        if next == b'}' {
+            return Ok((found, value_end, true));
+        }
+        if next != b',' {
+            return Err("expected `,` or `}` in JSON object".into());
+        }
         previous = Some(separator);
-        offset = separator + usize::from(is_comma);
+        offset = separator + 1;
     }
 }
 

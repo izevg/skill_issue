@@ -78,8 +78,7 @@ fn update_codex_group(group: &mut Table, spec: &Hook, command: &str) -> (bool, b
         .iter_mut()
         .map(|hook| update(hook, HarnessId::Codex, command))
         .fold((false, false), combine);
-    let exclusively_owned = !inner.is_empty() && inner.iter().all(|h| owned(h, HarnessId::Codex));
-    if matched && exclusively_owned {
+    if matched {
         changed |= sync_matcher(group, spec.matcher);
     }
     (matched, changed)
@@ -97,13 +96,12 @@ fn remove_codex(
         .and_then(|doc| doc.get("hooks"))
         .and_then(Item::as_table);
     let mut changed = false;
-    table.retain(|name, item| {
+    table.retain(|_, item| {
         let Some(groups) = item.as_array_of_tables_mut() else {
             return true;
         };
-        let removed = strip_groups(groups);
-        changed |= removed;
-        !removed || !groups.is_empty() || base.is_some_and(|base| base.contains_key(name))
+        changed |= strip_groups(groups);
+        !groups.is_empty()
     });
     if changed && table.is_empty() && base.is_none() {
         document.remove("hooks");
@@ -124,8 +122,7 @@ fn strip_groups(groups: &mut ArrayOfTables) -> bool {
             };
             let touched = strip(inner, HarnessId::Codex);
             removed |= touched;
-            !touched
-                || !inner.is_empty()
+            !inner.is_empty()
                 || group
                     .iter()
                     .any(|(key, _)| !matches!(key, "hooks" | "matcher"))
@@ -143,7 +140,7 @@ pub(super) fn kimi(source: &str, edit: Edit<'_>) -> Edited {
             array(document.as_table_mut(), "hooks")?,
             &program.hook_command(HarnessId::Kimi),
         ),
-        Edit::Remove { original } => remove_kimi(&mut document, original)?,
+        Edit::Remove { .. } => remove_kimi(&mut document)?,
     };
     Ok(changed.then(|| document.to_string()))
 }
@@ -171,7 +168,7 @@ fn install_kimi(entries: &mut ArrayOfTables, command: &str) -> bool {
     changed
 }
 
-fn remove_kimi(document: &mut DocumentMut, original: Option<&str>) -> Result<bool, String> {
+fn remove_kimi(document: &mut DocumentMut) -> Result<bool, String> {
     let Some(item) = document.get_mut("hooks") else {
         return Ok(false);
     };
@@ -180,10 +177,7 @@ fn remove_kimi(document: &mut DocumentMut, original: Option<&str>) -> Result<boo
         .ok_or("`hooks` is not an array of tables")?;
     let changed = strip(entries, HarnessId::Kimi);
     if changed && entries.is_empty() {
-        let original = original.map(parse).transpose()?;
-        if original.is_none_or(|base| !base.contains_key("hooks")) {
-            document.remove("hooks");
-        }
+        document.remove("hooks");
     }
     Ok(changed)
 }

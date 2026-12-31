@@ -7,6 +7,7 @@ use super::{Identity, Snapshot, metadata, parent};
 use crate::{Result, SetupError};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+const MAX_TEMP_ATTEMPTS: usize = 64;
 
 pub(crate) fn replace(path: &Path, before: &Snapshot, after: Option<&[u8]>) -> Result<()> {
     let directory = parent(path)?;
@@ -97,15 +98,20 @@ fn link_backup(temporary: &Path, path: &Path, directory: &Path) -> Result<()> {
 pub(in crate::io) fn create_dirs(path: &Path) -> Result<()> {
     let missing = super::missing_parents(&path.join(".skill-issue-entry"))?;
     for directory in missing.iter().rev() {
-        match fs::create_dir(directory) {
-            Ok(()) => sync_directory(parent(directory)?)?,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                Identity::directory(directory)?;
-            }
-            Err(error) => return Err(SetupError::io(directory, error)),
-        }
+        ensure_dir(directory)?;
     }
     Ok(())
+}
+
+fn ensure_dir(directory: &Path) -> Result<()> {
+    match fs::create_dir(directory) {
+        Ok(()) => sync_directory(parent(directory)?),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            Identity::directory(directory)?;
+            Ok(())
+        }
+        Err(error) => Err(SetupError::io(directory, error)),
+    }
 }
 
 fn with_staged(
@@ -138,6 +144,10 @@ fn finish_temp(path: &Path, result: Result<()>) -> Result<()> {
 }
 
 fn temp_file(directory: &Path) -> Result<(PathBuf, File)> {
+    temp_file_with(directory, &NEXT_TEMP)
+}
+
+fn temp_file_with(directory: &Path, next: &AtomicU64) -> Result<(PathBuf, File)> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -145,8 +155,8 @@ fn temp_file(directory: &Path) -> Result<(PathBuf, File)> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    loop {
-        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let sequence = next.fetch_add(1, Ordering::Relaxed);
         let path = directory.join(format!(
             ".skill-issue-{}-{sequence}.tmp",
             std::process::id()
@@ -157,6 +167,10 @@ fn temp_file(directory: &Path) -> Result<(PathBuf, File)> {
             Err(error) => return Err(SetupError::io(&path, error)),
         }
     }
+    Err(SetupError::io(
+        directory,
+        std::io::Error::new(ErrorKind::AlreadyExists, "exhausted temporary file names"),
+    ))
 }
 
 fn write(
@@ -191,3 +205,6 @@ pub(in crate::io) fn sync_directory(path: &Path) -> Result<()> {
         .and_then(|directory| directory.sync_all())
         .map_err(|error| SetupError::io(path, error))
 }
+
+#[cfg(test)]
+mod tests;

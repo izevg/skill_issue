@@ -1,10 +1,13 @@
-use std::fs;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-use super::{create_lock_directory, private_directory};
+use super::{
+    create_lock_directory, lock_all, lock_directory, lock_root, private_directory, verify_lock,
+};
 use crate::{Result, SetupError};
 
 #[test]
@@ -84,4 +87,74 @@ fn test_lock_root() -> Result<(TempDir, PathBuf)> {
         .uid();
     let directory = root.join(format!("skill-issue-setup-locks-{uid}"));
     Ok((temporary, directory))
+}
+
+#[test]
+fn lock_all_acquires_deduplicated_exclusive_handles() -> Result<()> {
+    // Arrange
+    let temporary = tempfile::tempdir().map_err(|error| SetupError::io(Path::new("."), error))?;
+    let first = temporary.path().join("first.json");
+    let second = temporary.path().join("second.json");
+
+    // Act
+    let locks = lock_all([first.clone(), first, second].into_iter())?;
+
+    // Assert
+    assert_eq!(locks.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn lock_directory_returns_an_existing_absolute_directory() -> Result<()> {
+    // Arrange
+    // Process runtime or temp directory is already available.
+
+    // Act
+    let directory = lock_directory()?;
+
+    // Assert
+    assert!(directory.is_absolute());
+    assert!(directory.is_dir());
+    Ok(())
+}
+
+#[test]
+fn lock_root_uses_absolute_runtime_dir_and_falls_back_otherwise() {
+    // Arrange
+    let absolute = PathBuf::from("/tmp/skill-issue-runtime-test");
+
+    // Act
+    let chosen = lock_root(Some(OsString::from(&absolute)));
+    let from_relative = lock_root(Some(OsString::from("relative/runtime")));
+    let from_empty = lock_root(Some(OsString::from("")));
+    let from_none = lock_root(None);
+
+    // Assert
+    assert_eq!(chosen, absolute);
+    assert_eq!(from_relative, std::env::temp_dir());
+    assert_eq!(from_empty, std::env::temp_dir());
+    assert_eq!(from_none, std::env::temp_dir());
+}
+
+#[test]
+fn verify_lock_rejects_a_replaced_lock_file_inode() -> Result<()> {
+    // Arrange
+    let temporary = tempfile::tempdir().map_err(|error| SetupError::io(Path::new("."), error))?;
+    let path = temporary.path().join("entry.lock");
+    let handle = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| SetupError::io(&path, error))?;
+    fs::remove_file(&path).map_err(|error| SetupError::io(&path, error))?;
+    fs::write(&path, b"new-inode").map_err(|error| SetupError::io(&path, error))?;
+
+    // Act
+    let result = verify_lock(&path, &handle);
+
+    // Assert
+    assert!(matches!(result, Err(SetupError::InvalidFileType(failed)) if failed == path));
+    Ok(())
 }

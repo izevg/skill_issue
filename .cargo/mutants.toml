@@ -12,9 +12,11 @@ minimum_test_timeout = 60
 
 # Every mutant is either caught by a test or a gap to close. Add an entry here, with a
 # concrete equivalence or platform justification, only for a mutant that cannot be tested.
-# `check_missing_ancestors` and `forward_system_env` are `#[cfg(windows)]`-only helpers;
-# cargo-mutants parses AST without evaluating cfg predicates, so Linux runs cannot exercise them.
+# `check_missing_ancestors`, `forward_system_env`, and `identity_from_created` are
+# `#[cfg(windows)]`/`#[cfg(not(unix))]`-only helpers; cargo-mutants parses AST without
+# evaluating cfg predicates, so Unix runs cannot compile or exercise them.
 exclude_re = [
     "check_missing_ancestors",
     "forward_system_env",
+    "identity_from_created",
 ]

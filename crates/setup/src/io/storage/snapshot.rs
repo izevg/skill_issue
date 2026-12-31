@@ -16,22 +16,19 @@ pub(in crate::io) struct Identity {
 }
 
 impl Identity {
-    #[cfg(unix)]
     pub(in crate::io) fn from_metadata(_path: &Path, metadata: &Metadata) -> Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        Ok(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-
-    #[cfg(not(unix))]
-    pub(in crate::io) fn from_metadata(path: &Path, metadata: &Metadata) -> Result<Self> {
-        Ok(Self {
-            created: metadata
-                .created()
-                .map_err(|error| SetupError::io(path, error))?,
-        })
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            identity_from_created(_path, metadata)
+        }
     }
 
     pub(in crate::io) fn directory(path: &Path) -> Result<Self> {
@@ -41,6 +38,15 @@ impl Identity {
         }
         Self::from_metadata(path, &entry)
     }
+}
+
+#[cfg(not(unix))]
+fn identity_from_created(path: &Path, metadata: &Metadata) -> Result<Identity> {
+    Ok(Identity {
+        created: metadata
+            .created()
+            .map_err(|error| SetupError::io(path, error))?,
+    })
 }
 
 #[derive(Clone, Debug, Default)]
