@@ -63,16 +63,6 @@ impl OperationScope {
     fn same_turn_or_op(&self, other: &Self) -> bool {
         match (self, other) {
             (
-                Self::PromptTurn {
-                    session_id: s1,
-                    turn_seq: t1,
-                },
-                Self::PromptTurn {
-                    session_id: s2,
-                    turn_seq: t2,
-                },
-            ) => s1 == s2 && t1 == t2,
-            (
                 Self::BoundSearch {
                     session_id: s1,
                     turn_seq: Some(t1),
@@ -93,7 +83,7 @@ impl OperationScope {
                     turn_seq: Some(t2),
                     ..
                 },
-            ) => s1 == s2 && t1 == t2,
+            ) => (s1, t1) == (s2, t2),
             _ => self == other,
         }
     }

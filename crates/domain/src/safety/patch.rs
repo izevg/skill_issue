@@ -177,7 +177,9 @@ pub fn apply_patch(patch: &OwnershipKeyedPatch, doc: &Doc) -> (Doc, Ownership) {
 }
 
 fn is_strict_prefix(parent: &[String], child: &[String]) -> bool {
-    child.len() > parent.len() && child[..parent.len()] == *parent
+    child
+        .strip_prefix(parent)
+        .is_some_and(|rest| !rest.is_empty())
 }
 
 fn is_container_empty(entries: &[ScopedEntry], existing: &[Vec<String>], c: &[String]) -> bool {
@@ -198,16 +200,10 @@ pub fn remove_patch(own: &Ownership, doc: &Doc) -> Doc {
         .cloned()
         .collect();
     let mut existing = doc.existing_containers.clone();
-    loop {
-        let removable = own
-            .created_containers
-            .iter()
-            .position(|c| existing.contains(c) && is_container_empty(&entries, &existing, c));
-        let Some(idx) = removable else {
-            break;
-        };
-        let target = &own.created_containers[idx];
-        existing.retain(|c| c != target);
+    while let Some(index) = existing.iter().position(|c| {
+        own.created_containers.contains(c) && is_container_empty(&entries, &existing, c)
+    }) {
+        existing.remove(index);
     }
     Doc {
         entries,

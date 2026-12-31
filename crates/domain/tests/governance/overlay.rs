@@ -1,3 +1,5 @@
+mod protocol;
+
 use skill_issue_domain::governance::{
     AliasOverlayEntry, AliasOverlayFile, EffectiveEvidenceStatus, EvidencePins, EvidenceStatus,
     LiveSkillDigest, NamespaceBinding, OVERLAY_SCHEMA_VERSION, OverlayContextDigests,

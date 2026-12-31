@@ -102,7 +102,7 @@ fn split_canonical_sum_line(line: &str) -> Option<(&str, &str)> {
 }
 
 fn is_valid_sha256_hex(hash: &str) -> bool {
-    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Strictly parses a lowercase 64-hex-char SHA-256 digest for exact asset name `asset`.

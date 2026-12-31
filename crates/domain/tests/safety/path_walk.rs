@@ -22,6 +22,24 @@ fn validate_relative_path_rejects_parent_underflow() {
 }
 
 #[test]
+fn containment_walk_rejects_empty_and_absolute_path_strings() {
+    // Arrange
+    let paths = ["", "/SKILL.md"];
+
+    // Act
+    let parsed = paths.map(validate_relative_path);
+
+    // Assert
+    assert_eq!(
+        parsed,
+        [
+            Err(WalkOutcome::EscapeDenied),
+            Err(WalkOutcome::EscapeDenied)
+        ]
+    );
+}
+
+#[test]
 fn walk_observations_returns_real_attested_identity_through_symlink() {
     // Arrange
     let root = ObjId { dev: 7, ino: 1 };
@@ -120,6 +138,84 @@ fn step(parent_id: ObjId, component: &str, entry: WalkEntry) -> WalkStepObservat
         component: component.to_string(),
         entry,
     }
+}
+
+#[test]
+fn path_under_includes_the_root_and_descendants() {
+    // Arrange
+    let root = &["a", "b"];
+    let targets: [&[&str]; 3] = [&["a", "b"], &["a", "b", "c"], &["a"]];
+
+    // Act
+    let contained = targets.map(|target| is_path_under(root, target));
+
+    // Assert
+    assert_eq!(contained, [true, true, false]);
+}
+
+#[test]
+fn walk_rejects_root_names_that_are_not_single_portable_segments() {
+    // Arrange
+    let root = ObjId { dev: 7, ino: 1 };
+    let names = ["", "a\0b", "a/b", "a\\b", "A:b"];
+
+    // Act
+    let outcomes = names.map(|name| walk_observations(root, name, "SKILL.md", &[]));
+
+    // Assert
+    assert_eq!(outcomes, std::array::from_fn(|_| WalkOutcome::EscapeDenied));
+}
+
+#[test]
+fn walk_preserves_each_terminal_lookup_outcome() {
+    // Arrange
+    let root = ObjId { dev: 7, ino: 1 };
+    let entries = [
+        WalkEntry::Missing,
+        WalkEntry::PermissionDenied,
+        WalkEntry::InvalidFileType,
+        WalkEntry::CrossMount,
+        WalkEntry::IoError,
+    ];
+
+    // Act
+    let outcomes =
+        entries.map(|entry| walk_observations(root, "root", "a", &[step(root, "a", entry)]));
+
+    // Assert
+    assert_eq!(
+        outcomes,
+        [
+            WalkOutcome::BrokenTarget,
+            WalkOutcome::PermissionDenied,
+            WalkOutcome::InvalidFileType,
+            WalkOutcome::EscapeDenied,
+            WalkOutcome::IoError
+        ]
+    );
+}
+
+#[test]
+fn initial_component_budget_is_inclusive() {
+    // Arrange
+    let root = ObjId { dev: 7, ino: 1 };
+    let max = skill_issue_domain::safety::path_walk::MAX_STEPS;
+
+    // Act
+    let outcomes = [max - 1, max, max + 1].map(|len| {
+        let relative = vec!["."; len].join("/");
+        walk_observations(root, "root", &relative, &[])
+    });
+
+    // Assert
+    assert_eq!(
+        outcomes,
+        [
+            WalkOutcome::InvalidFileType,
+            WalkOutcome::InvalidFileType,
+            WalkOutcome::DepthExceeded
+        ]
+    );
 }
 
 fn obj(ino: u64) -> ObjId {

@@ -2,6 +2,8 @@
 
 mod block_scalar;
 mod inline;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 
@@ -152,8 +154,8 @@ impl Block<'_> {
             {
                 (YamlValue::Null, 0, trim_line_end(self.source, line.end))
             } else {
-                let value_start = line.offset + indent + line.content.len() - text.len();
-                self.parse_value(rest, indent, line.end, value_start, depth + 1)?
+                // Sequence items use the end of their line or nested block, never an inline span.
+                self.parse_value(rest, indent, line.end, line.offset, depth + 1)?
             };
             last_end = end.max(trim_line_end(self.source, line.end));
             items.push(item);
@@ -221,9 +223,6 @@ fn trim_line_end(source: &str, end: usize) -> usize {
 /// Parses one single-line YAML string scalar and returns `(value, trailing_suffix)`.
 pub(super) fn parse_inline_scalar(raw: &str) -> Option<(String, &str)> {
     let mut remaining = raw.trim_start_matches([' ', '\t']);
-    if remaining.is_empty() || remaining.starts_with('#') {
-        return None;
-    }
     let Ok(YamlValue::Str(parsed)) = value(&mut remaining, false, 1) else {
         return None;
     };

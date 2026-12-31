@@ -1,3 +1,5 @@
+mod boundaries;
+
 use skill_issue_domain::governance::{
     AuditSkillInput, CollisionRelation, DomainInferenceInput, aggregate_hygiene,
     detect_scope_collisions, infer_advisory_domain, is_canonical_domain, normalize_domain,

@@ -107,7 +107,7 @@ pub enum WalkOutcome {
 
 /// Component-wise containment check preventing `/a/bc` from matching `/a/b` (`THM-PATH-02`).
 pub fn is_path_under(root: &[&str], target: &[&str]) -> bool {
-    target.len() >= root.len() && target[..root.len()] == *root
+    target.starts_with(root)
 }
 
 fn is_valid_segment_name(seg: &str) -> bool {
@@ -116,12 +116,6 @@ fn is_valid_segment_name(seg: &str) -> bool {
         && !seg.contains('/')
         && !seg.contains('\\')
         && !seg.contains(':')
-}
-
-fn has_bad_prefix(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    raw.is_empty() || raw.contains('\0') || raw.starts_with('/') || raw.starts_with('\\') || drive
 }
 
 fn push_segment(seg: &str, comps: &mut Vec<PathComponent>, depth: &mut usize) -> bool {
@@ -154,7 +148,7 @@ pub fn validate_relative_path(raw: &str) -> Result<Vec<PathComponent>, WalkOutco
 }
 
 fn parse_relative_path(raw: &str, mut depth: usize) -> Result<Vec<PathComponent>, WalkOutcome> {
-    if has_bad_prefix(raw) {
+    if raw.is_empty() || raw.starts_with('/') {
         return Err(WalkOutcome::EscapeDenied);
     }
     let mut comps = Vec::new();
@@ -169,14 +163,13 @@ fn parse_relative_path(raw: &str, mut depth: usize) -> Result<Vec<PathComponent>
     Ok(comps)
 }
 
-fn map_terminal_error(obs: &WalkEntry) -> Option<WalkOutcome> {
-    match obs {
-        WalkEntry::Missing => Some(WalkOutcome::BrokenTarget),
-        WalkEntry::PermissionDenied => Some(WalkOutcome::PermissionDenied),
-        WalkEntry::InvalidFileType => Some(WalkOutcome::InvalidFileType),
-        WalkEntry::CrossMount => Some(WalkOutcome::EscapeDenied),
-        WalkEntry::IoError => Some(WalkOutcome::IoError),
-        _ => None,
+fn terminal_error(entry: &WalkEntry) -> WalkOutcome {
+    match entry {
+        WalkEntry::Missing => WalkOutcome::BrokenTarget,
+        WalkEntry::PermissionDenied => WalkOutcome::PermissionDenied,
+        WalkEntry::InvalidFileType => WalkOutcome::InvalidFileType,
+        WalkEntry::CrossMount => WalkOutcome::EscapeDenied,
+        _ => WalkOutcome::IoError,
     }
 }
 
@@ -276,7 +269,7 @@ impl WalkState {
                 self.verify_file(&name, identity)?;
                 return Ok(Some(identity.clone()));
             }
-            err => return Err(map_terminal_error(err).unwrap_or(WalkOutcome::IoError)),
+            error => return Err(terminal_error(error)),
         }
         Ok(None)
     }

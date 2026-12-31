@@ -122,3 +122,65 @@ fn unsupported_host_has_no_release_target() {
     // Assert
     assert_eq!(target, None);
 }
+
+#[test]
+fn checksum_row_requires_at_least_one_byte_of_filename() {
+    // Arrange
+    let digest = "a".repeat(64);
+    let sum = format!("{digest}  a");
+    let nameless = format!("{digest}  ");
+
+    // Act
+    let result = (checksum_of(&sum, "a"), checksum_of(&nameless, ""));
+
+    // Assert
+    assert_eq!(result, (Some(digest), None));
+}
+
+#[test]
+fn exact_length_checksum_containing_non_hex_is_rejected() {
+    // Arrange
+    let manifest = format!("{}x  archive.tar.gz", "a".repeat(63));
+
+    // Act
+    let digest = checksum_of(&manifest, "archive.tar.gz");
+
+    // Assert
+    assert_eq!(digest, None);
+}
+
+#[test]
+fn extracted_executable_name_matches_archive_platform() {
+    // Arrange
+    let targets = [Target::MacArm64, Target::WindowsArm64];
+
+    // Act
+    let names = targets.map(Target::binary_name);
+
+    // Assert
+    assert_eq!(names, ["skill-issue", "skill-issue.exe"]);
+}
+
+#[test]
+fn release_parser_rejects_leading_zeroes_but_accepts_a_zero_component() {
+    // Arrange
+    let inputs = ["1.02.3", "1.0.3"];
+
+    // Act
+    let results = inputs.map(|input| Version::parse(input).map(|version| version.to_string()));
+
+    // Assert
+    assert_eq!(results, [Err(VersionError::Malformed), Ok("1.0.3".into())]);
+}
+
+#[test]
+fn malformed_version_error_identifies_the_expected_release_format() {
+    // Arrange
+    let error = VersionError::Malformed;
+
+    // Act
+    let text = error.to_string();
+
+    // Assert
+    assert_eq!(text, "not a version of the form X.Y.Z");
+}

@@ -243,7 +243,7 @@ pub fn normalize_aliases(raw: &[String]) -> Option<Vec<String>> {
             }
         }
     }
-    (!out.is_empty()).then_some(out)
+    Some(out)
 }
 
 /// Canonical length-framed byte payload for one entry's alias list digest.

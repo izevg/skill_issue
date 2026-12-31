@@ -198,3 +198,4 @@ fn worst_case_posts_matches_chunk_formula() {
     assert_eq!(for_64, 6);
     assert_eq!(for_128, 11);
 }
+mod boundaries;

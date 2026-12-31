@@ -167,39 +167,39 @@ fn fence_marker(trimmed: &str) -> Option<&str> {
 }
 
 fn link_targets<'a>(prose: &'a str, definitions: &BTreeMap<String, &'a str>) -> Vec<&'a str> {
-    let bytes = prose.as_bytes();
     let mut out = Vec::new();
     let mut openings = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 1,
-            b'`' => i += code_span_len(&prose[i..]) - 1,
-            b'[' => openings.push(i + 1),
-            b']' => {
+    let mut skip_before = 0;
+    for (i, ch) in prose.char_indices() {
+        if i < skip_before {
+            continue;
+        }
+        match ch {
+            '\\' => skip_before = i + 2,
+            '`' => skip_before = i + code_span_len(&prose[i..]),
+            '[' => openings.push(i + 1),
+            ']' => {
                 if let Some(start) = openings.pop()
                     && let Some((target, consumed)) =
                         destination(&prose[start..i], &prose[i + 1..], definitions)
                 {
                     out.push(target);
-                    i += consumed;
+                    skip_before = i + 1 + consumed;
                 }
             }
             _ => {}
         }
-        i += 1;
     }
     out
 }
 
 fn code_span_len(text: &str) -> usize {
-    let run = text.len() - text.trim_start_matches('`').len();
-    let mut offset = run;
-    while let Some(index) = text[offset..].find('`') {
-        let start = offset + index;
-        offset = text.len() - text[start..].trim_start_matches('`').len();
-        if offset - start == run {
-            return offset;
+    let mut rest = text.trim_start_matches('`');
+    let run = text.len() - rest.len();
+    while let Some((_, candidate)) = rest.split_once('`') {
+        rest = candidate.trim_start_matches('`');
+        if candidate.len() - rest.len() + 1 == run {
+            return text.len() - rest.len();
         }
     }
     run
