@@ -187,4 +187,30 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn pending_buffered_completions_count_against_the_parallelism_window()
+    -> Result<(), skill_issue_application::ApplicationError> {
+        // Arrange
+        let mut window = Window {
+            next_send: 2,
+            next_observation: 0,
+            pending: BTreeMap::from([(1, None)]),
+            in_flight: BTreeSet::from([0]),
+            exhausted: false,
+        };
+        let mut driver = Driver {
+            posts: vec![expired_post(43)?].into_iter(),
+            observations: Vec::new(),
+        };
+        let (send, _received) = mpsc::channel();
+        // Act
+        thread::scope(|scope| {
+            window.fill(scope, &SystemOneClient, &mut driver, 2, &send);
+        });
+        // Assert
+        assert_eq!(window.in_flight.len(), 1);
+        assert_eq!(driver.posts.len(), 1);
+        Ok(())
+    }
 }
