@@ -6,7 +6,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::support::{Sandbox, TestResult, json_response, run_input};
+use crate::support::{Sandbox, TestResult, json_response};
 
 struct WorktreeFixture {
     sandbox: Sandbox,
@@ -14,7 +14,6 @@ struct WorktreeFixture {
     linked: PathBuf,
     unrelated: PathBuf,
     primary_canon: String,
-    linked_canon: String,
 }
 
 impl WorktreeFixture {
@@ -37,10 +36,6 @@ impl WorktreeFixture {
         let primary_canon = dunce::canonicalize(&primary)?
             .to_str()
             .ok_or("primary utf8")?
-            .to_owned();
-        let linked_canon = dunce::canonicalize(&linked)?
-            .to_str()
-            .ok_or("linked utf8")?
             .to_owned();
         let skills_root = primary.join(".project-skills");
         fs::create_dir_all(skills_root.join("skills/pdf-extract/references"))?;
@@ -70,7 +65,6 @@ impl WorktreeFixture {
             linked,
             unrelated,
             primary_canon,
-            linked_canon,
         })
     }
 
@@ -210,8 +204,12 @@ fn unrelated_git_repo_cannot_see_primary_project_skills() -> TestResult {
 #[cfg(unix)]
 #[test]
 fn linked_worktree_hook_keeps_distinct_worktree_id_and_http_lookup_matches_primary() -> TestResult {
+    use crate::support::run_input;
+
     // Arrange
     let fx = WorktreeFixture::create()?;
+    let linked = dunce::canonicalize(&fx.linked)?;
+    let linked_canon = linked.to_str().ok_or("linked utf8")?;
     let payload = json!({
         "hook_event_name": "SessionStart",
         "session_id": "wt-sess",
@@ -241,8 +239,8 @@ fn linked_worktree_hook_keeps_distinct_worktree_id_and_http_lookup_matches_prima
     // Assert
     assert_eq!(hook_out.status.code(), Some(0));
     assert_eq!(status["sessions"][0]["project_key"], fx.primary_canon);
-    assert_eq!(status["sessions"][0]["worktree_path"], fx.linked_canon);
-    assert_ne!(fx.primary_canon, fx.linked_canon);
+    assert_eq!(status["sessions"][0]["worktree_path"], linked_canon);
+    assert_ne!(fx.primary_canon, linked_canon);
     assert_eq!(linked_lookup.status, 200);
     assert_eq!(linked_body["count"], 1);
     assert_eq!(linked_body["results"][0]["skill_id"], "pdf-extract");

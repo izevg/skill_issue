@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::fs;
 
 use skill_issue_setup::{Editor, SetupError, install_editor_extension, uninstall_editor_extension};

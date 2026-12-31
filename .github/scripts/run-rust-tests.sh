@@ -192,9 +192,7 @@ def run_case(target, root, binary, case):
 
 
 def budget(target):
-    if target.startswith("skill-issue-domain::") or "::unittests " in target:
-        return 100
-    if target.startswith("skill-issue-application::"):
+    if target.startswith(("skill-issue-domain::", "skill-issue-application::")):
         return 100
     return 10_000
 

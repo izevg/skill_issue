@@ -1,4 +1,4 @@
-use crate::sqlite_store::{SqliteStore, catalog::backfill_indexed_token_counts};
+use crate::sqlite_store::SqliteStore;
 use rusqlite::{
     Connection,
     trace::{TraceEvent, TraceEventCodes},
@@ -35,14 +35,15 @@ pub(in crate::sqlite_store) fn record_decode() {
 fn seed_winners(dir: &tempfile::TempDir) -> Result<SqliteStore, Box<dyn std::error::Error>> {
     let store = SqliteStore::open(dir.path().join("cost.db"))?;
     store.write(|db| {
+        // Each FTS document has one name token, one description token and two body tokens.
         db.execute_batch("INSERT INTO skill_roots VALUES ('global','global',NULL,'/root',10,1,'global');
             WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<1000)
             INSERT INTO skills(scope_root_id,skill_id,rel_path,canonical_dir,name,description,
-              search_body,content_fingerprint,file_sha256,body_bytes,token_estimate,mtime_ns,indexed_at_ms)
+              search_body,content_fingerprint,file_sha256,body_bytes,token_estimate,mtime_ns,indexed_at_ms,
+              indexed_token_count)
             SELECT 'global',printf('w%04d',i),'skill',i,'Doc','Guide',
               CASE i WHEN 1 THEN 'common sparse' ELSE 'common plain' END,
-              i,'digest',10,3,1,1 FROM seq;").map_err(crate::sqlite_store::sql_error)?;
-        backfill_indexed_token_counts(db)
+              i,'digest',10,3,1,1,4 FROM seq;").map_err(crate::sqlite_store::sql_error)
     })?;
     Ok(store)
 }
