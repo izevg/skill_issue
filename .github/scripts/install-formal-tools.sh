@@ -10,7 +10,7 @@ readonly ELAN_URL="https://github.com/leanprover/elan/releases/download/${ELAN_V
 readonly ELAN_SHA256="797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4"
 
 readonly TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
-readonly TLA_SHA256="649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf"
+readonly TLA_SHA256="31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c"
 
 readonly COMM_URL="https://github.com/tlaplus/CommunityModules/releases/download/202505152026/CommunityModules-deps-202505152026.jar"
 readonly COMM_SHA256="044e8ecdfbca92d51d7eb4469422c2a7da1fe25dc8ad39c4a90e6622d6da4d99"
