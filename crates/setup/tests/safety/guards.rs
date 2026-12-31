@@ -49,6 +49,8 @@ fn replacement_with_identical_bytes_changes_the_plan_identity() -> TestResult {
     // Arrange
     let sandbox = Sandbox::new()?;
     let path = sandbox.write("project/.cursor/hooks.json", r#"{"version":1}"#)?;
+    #[cfg(not(unix))]
+    std::thread::sleep(std::time::Duration::from_millis(25));
     let replacement = sandbox.write("project/.cursor/replacement", r#"{"version":1}"#)?;
     let original = sandbox.setup_plan(HarnessId::Cursor)?;
     fs::rename(replacement, &path)?;

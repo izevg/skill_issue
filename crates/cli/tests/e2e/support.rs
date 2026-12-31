@@ -1,9 +1,11 @@
+#[cfg(unix)]
+use std::process::{Child, ExitStatus};
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Output, Stdio},
+    process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -53,6 +55,12 @@ impl Sandbox {
             .env("SKILL_ISSUE_NO_UPDATE", "1")
             .env("SYSTEMONE_MODEL_URL", "http://127.0.0.1:1")
             .env("SYSTEMONE_MODEL_PIN", "fixture@1.0.0");
+        #[cfg(windows)]
+        for key in ["SystemRoot", "WINDIR", "COMSPEC"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
         cmd
     }
 
@@ -222,8 +230,10 @@ fn write_probe(socket: &mut TcpStream, status: &str, reply: &[u8]) -> io::Result
     socket.write_all(reply)
 }
 
+#[cfg(unix)]
 pub(crate) struct Running(pub Child);
 
+#[cfg(unix)]
 impl Running {
     pub fn stop(&mut self) -> TestResult<ExitStatus> {
         let status = Command::new("kill")
@@ -236,6 +246,7 @@ impl Running {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Running {
     fn drop(&mut self) {
         match self.0.try_wait() {

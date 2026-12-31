@@ -31,9 +31,11 @@ pub enum Target {
     WindowsArm64,
 }
 
-const TARGET_TRIPLES: [(&str, Target); 6] = [
+const TARGET_TRIPLES: [(&str, Target); 8] = [
     ("x86_64-unknown-linux-musl", Target::LinuxX64),
     ("aarch64-unknown-linux-musl", Target::LinuxArm64),
+    ("x86_64-unknown-linux-gnu", Target::LinuxX64),
+    ("aarch64-unknown-linux-gnu", Target::LinuxArm64),
     ("x86_64-apple-darwin", Target::MacX64),
     ("aarch64-apple-darwin", Target::MacArm64),
     ("x86_64-pc-windows-msvc", Target::WindowsX64),
@@ -41,7 +43,7 @@ const TARGET_TRIPLES: [(&str, Target); 6] = [
 ];
 
 impl Target {
-    /// Resolves a target from its exact Rust target triple.
+    /// Resolves a host triple to a release target. GNU Linux hosts use static musl builds.
     pub fn from_triple(triple: &str) -> Option<Self> {
         TARGET_TRIPLES
             .iter()

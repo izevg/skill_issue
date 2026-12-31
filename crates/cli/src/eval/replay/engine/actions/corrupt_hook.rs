@@ -45,7 +45,7 @@ fn report(output: Output, calls: u64) -> Result<Value, Failure> {
 }
 
 fn invoke(engine: &Engine<'_>, event: &Value, url: &str) -> Result<Output, Failure> {
-    let base = engine.dir.path();
+    let base = &engine.base;
     let mut command = Command::new(std::env::current_exe()?);
     let id = field(event, "session_id")?;
     let prompt = field(event, "prompt")?;
@@ -55,6 +55,8 @@ fn invoke(engine: &Engine<'_>, event: &Value, url: &str) -> Result<Output, Failu
         .env("HOME", base)
         .env("USERPROFILE", base)
         .env("XDG_CONFIG_HOME", base.join("config"))
+        .env("APPDATA", base.join("config"))
+        .env("LOCALAPPDATA", base.join("data"))
         .env("SKILL_ISSUE_DATA_DIR", base.join("data"))
         .env("SKILL_ISSUE_CACHE_DIR", base.join("cache"))
         .env("SKILL_ISSUE_DB", engine.store.path())
@@ -65,6 +67,8 @@ fn invoke(engine: &Engine<'_>, event: &Value, url: &str) -> Result<Output, Failu
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    forward_system_env(&mut command);
     let mut child = command.spawn()?;
     let payload =
         json!({"hook_event_name":"UserPromptSubmit","session_id":id,"cwd":base,"prompt":prompt});
@@ -77,4 +81,13 @@ fn invoke(engine: &Engine<'_>, event: &Value, url: &str) -> Result<Output, Failu
     let output = child.wait_with_output()?;
     written?;
     Ok(output)
+}
+
+#[cfg(windows)]
+fn forward_system_env(command: &mut Command) {
+    for key in ["SystemRoot", "WINDIR", "COMSPEC"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
 }

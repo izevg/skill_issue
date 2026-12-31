@@ -62,7 +62,7 @@ impl ContextReplay {
     ) -> Result<(), Failure> {
         for scope in scopes {
             let key = scope.as_str().ok_or_else(invalid)?;
-            let path = rooted(engine.dir.path(), key)?.join("AGENTS.md");
+            let path = rooted(&engine.base, key)?.join("AGENTS.md");
             self.project_entry(key, seq, &path)?;
         }
         for (skill, path) in &engine.skill_paths {
@@ -102,7 +102,7 @@ impl ContextReplay {
             field(event, "repo_root")?,
             field(event, "worktree_id")?
         );
-        let path = project(engine.dir.path(), event)?.join("AGENTS.md");
+        let path = project(&engine.base, event)?.join("AGENTS.md");
         let (text, entry) = self.project_entry(&key, seq, &path)?;
         let request = optional_array(result, "scorer_request_bodies").first();
         let sent_state = request

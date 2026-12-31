@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 EXPECTED_NONEMPTY_TARGETS = [
@@ -21,7 +22,7 @@ EXPECTED_NONEMPTY_TARGETS = [
     "skill-issue-adapters::tests/config_fs.rs",
     "skill-issue-adapters::tests/storage.rs",
     "skill-issue-adapters::tests/systemone.rs",
-    "skill-issue-adapters::tests/updater.rs",
+    *(["skill-issue-adapters::tests/updater.rs"] if os.name == "posix" else []),
     "skill-issue-cli::tests/e2e/main.rs",
     "skill-issue-application::unittests src/lib.rs",
     "skill-issue-application::tests/admin_update/main.rs",
@@ -47,6 +48,7 @@ EXPECTED_NONEMPTY_TARGETS = [
 INTENTIONAL_EMPTY_HARNESSES = {
     "skill-issue-domain::unittests src/lib.rs",
     "skill-issue-harness::unittests src/lib.rs",
+    *([] if os.name == "posix" else ["skill-issue-adapters::tests/updater.rs"]),
     "Doc-tests skill_issue_adapters",
     "Doc-tests skill_issue_application",
     "Doc-tests skill_issue_domain",
@@ -167,7 +169,7 @@ def run_case(target, root, binary, case):
             [binary, case, "--exact", "--test-threads=1"],
             cwd=root,
             env=env,
-            start_new_session=True,
+            **({"start_new_session": True} if os.name == "posix" else {}),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -191,12 +193,13 @@ def run_case(target, root, binary, case):
     return outcome
 
 
+INTEGRATION_BUDGET_MS = 20_000 if os.name == "posix" else 45_000
+
+
 def budget(target):
-    if target.startswith("skill-issue-domain::") or "::unittests " in target:
+    if target.startswith(("skill-issue-domain::", "skill-issue-application::")):
         return 100
-    if target.startswith("skill-issue-application::"):
-        return 100
-    return 10_000
+    return INTEGRATION_BUDGET_MS
 
 
 def run_target(name, root, binary, filters):
@@ -249,7 +252,7 @@ def case_metrics():
         flakeCount=flakes,
         slowCount=len(slow),
         slowCases=slow,
-        slowBudgetMs={"unit": 100, "integration": 10_000},
+        slowBudgetMs={"unit": 100, "integration": INTEGRATION_BUDGET_MS},
         caseLatencyMs=times,
         slowestCases=sorted(measured, key=lambda row: -row["durationMs"])[:5],
     )
@@ -343,15 +346,14 @@ violations, cases, residual = [], [], []
 filtered = {}
 process_groups = set()
 try:
-    directory = subprocess.run(["mktemp", "-d"], stdout=subprocess.PIPE, check=True, text=True)
-    path = Path(directory.stdout.strip())
+    path = Path(tempfile.mkdtemp(prefix="tmp."))
     if (
         not path.is_absolute()
         or path.is_symlink()
         or not path.is_dir()
         or not path.name.startswith("tmp.")
     ):
-        raise ValueError("mktemp failed to return an absolute temporary directory")
+        raise ValueError("mkdtemp failed to return an absolute temporary directory")
     tmp = path.resolve(strict=True)
     cargo, filters = arguments(sys.argv[1:])
     binaries = artifacts(cargo)

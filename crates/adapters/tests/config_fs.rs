@@ -12,7 +12,7 @@ use skill_issue_application::{
     ApplicationError,
     ports::{
         BackupCreateRequest, ConfigPort, GuardedReplaceRequest, LibraryFsPort, RootKind,
-        ScopedSkillRoot, SkillFileTarget, SkillResourceReadRequest,
+        ScopedSkillRoot, SkillFileTarget,
     },
 };
 use skill_issue_domain::{
@@ -207,6 +207,7 @@ fn scan_attests_the_file_and_indexes_the_resource_manifest() -> TestResult {
 #[cfg(unix)]
 fn resource_cannot_link_to_a_sibling_skill_directory() -> TestResult {
     // Arrange
+    use skill_issue_application::ports::SkillResourceReadRequest;
     use std::os::unix::fs::symlink;
     let lib = library()?;
     let agents = Path::new(&lib.root.root_path);

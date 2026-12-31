@@ -15,7 +15,10 @@ use skill_issue_domain::safety::{
 
 use crate::output::Failure;
 
-use super::{super::super::super::fixtures::text, Engine, verify};
+use super::{
+    super::{super::super::fixtures::text, data::to_fixture_path},
+    Engine, verify,
+};
 
 pub(super) fn approve(
     engine: &Engine<'_>,
@@ -129,8 +132,8 @@ fn inspect_root(
     containment: &mut Vec<&'static str>,
 ) -> Result<(), Failure> {
     for file in engine.fs.scan_root(root)? {
-        let public = fixture_path(
-            engine.dir.path(),
+        let public = to_fixture_path(
+            &engine.base,
             &Path::new(&root.root_path).join(&file.rel_path),
         )?;
         let report = parse_and_validate_skill_md(&file.content, &file.dir_slug);
@@ -173,11 +176,6 @@ fn inspect_containment(
         }) => Ok(Some("path_traversal_blocked")),
         Err(error) => Err(error.into()),
     }
-}
-
-fn fixture_path(base: &Path, path: &Path) -> Result<String, Failure> {
-    let relative = path.strip_prefix(base).map_err(|_| mismatch())?;
-    Ok(format!("/fixture/{}", relative.display()))
 }
 
 fn issue_name(code: SkillIssueCode, message: &str) -> Option<&'static str> {

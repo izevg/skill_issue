@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use serde_json::{Value, json};
 use skill_issue_adapters::sqlite_store::ReplayLoadWriter;
@@ -15,7 +15,7 @@ use crate::{args::ReplayMode, output::Failure};
 use super::{
     super::super::fixtures::{array, field},
     Replay,
-    data::Engine,
+    data::{Engine, to_fixture_path},
     experiments, expose_primary, metrics,
 };
 
@@ -219,12 +219,8 @@ fn scope_rows(
 ) -> Result<Value, Failure> {
     let mut scopes = BTreeMap::<String, BTreeMap<String, Vec<String>>>::new();
     for (session, skills) in states {
-        let project = std::path::Path::new(&session.scope.project_root)
-            .strip_prefix(engine.dir.path())
-            .map_err(|_| invalid())?;
-        let scope = scopes
-            .entry(format!("/fixture/{}", project.display()))
-            .or_default();
+        let project = to_fixture_path(&engine.base, Path::new(&session.scope.project_root))?;
+        let scope = scopes.entry(project).or_default();
         if !skills.is_empty()
             && let HostIdentity::Root(id) = session.key.host
         {

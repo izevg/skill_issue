@@ -64,7 +64,7 @@ pub(super) fn production(
     row: &Value,
     events: &[Value],
 ) -> Result<Vec<Value>, Failure> {
-    let mut context = super::context::ContextReplay::new(engine.dir.path());
+    let mut context = super::context::ContextReplay::new(&engine.base);
     let mut delivery = super::super::delivery::DeliveryReplay::default();
     let mut observations = Vec::with_capacity(events.len());
     for event in events {
@@ -136,7 +136,7 @@ fn eligible_catalog(
         .sessions
         .get(&session.key)
         .ok_or_else(|| Failure::unavailable("Replay session missing from the delivery registry"))?;
-    let root = project(engine.dir.path(), event)?;
+    let root = project(&engine.base, event)?;
     let root = root.to_string_lossy().into_owned();
     let mut catalog = engine.store.list_eligible_skills(&root)?;
     catalog.retain(|skill| {

@@ -44,9 +44,7 @@ impl Engine<'_> {
             "storage_fault" => self.corrupt(),
             "storage_recover" => self.recover_storage(),
             "catalog_mutation" | "project_mutation" => self.mutation(event, kind),
-            "setup" | "uninstall" => {
-                setup::run(self.dir.path(), self.harness_snapshots, event, kind)
-            }
+            "setup" | "uninstall" => setup::run(&self.base, self.harness_snapshots, event, kind),
             "dry_run_repair" | "operator_repair" | "operator_rollback" => {
                 self.repair_event(event, kind)
             }
@@ -58,7 +56,7 @@ impl Engine<'_> {
         let health = self.store.health_check()?;
         let records = self
             .store
-            .list_eligible_skills(&self.dir.path().to_string_lossy())?;
+            .list_eligible_skills(&self.base.to_string_lossy())?;
         let skills: Vec<_> = records.iter().map(|record| &record.key.skill_id).collect();
         let issues: Vec<_> = self
             .store
@@ -85,7 +83,7 @@ impl Engine<'_> {
 
     fn recover_storage(&mut self) -> Result<Value, Failure> {
         let path = self.store.path().to_owned();
-        fs::rename(&path, self.dir.path().join("corrupt-state.db"))?;
+        fs::rename(&path, self.base.join("corrupt-state.db"))?;
         self.store = SqliteStore::open_with_clock(&path, self.clock.clone())?;
         self.index()?;
         self.catalog()
@@ -101,7 +99,7 @@ impl Engine<'_> {
             )
         } else {
             (
-                project(self.dir.path(), event)?.join("AGENTS.md"),
+                project(&self.base, event)?.join("AGENTS.md"),
                 "after_bytes",
                 "after_hash",
             )

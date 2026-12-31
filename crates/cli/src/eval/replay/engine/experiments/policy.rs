@@ -21,7 +21,7 @@ pub(super) fn production(
         return Ok(());
     }
     let previous = recent_turn(event, prior);
-    let root = project(engine.dir.path(), event)?;
+    let root = project(&engine.base, event)?;
     let records = engine.store.list_eligible_skills(&root.to_string_lossy())?;
     let repeated = cooldown(previous.map(|(_, turn)| turn), observed, event);
     let (metadata, suppressed) = conflicts(&records, observed);
