@@ -6,101 +6,143 @@
 
 **Continuous dynamic skill activation for AI coding agents.**
 
-Stateful single-binary Rust runtime that keeps one canonical skill library outside the prompt, recommends applicable skills through native harness hooks, and delivers full instructions via stdio MCP or CLI JSON — backed by Lean 4, Z3/Z3py, and Specular (TLA+/TLC) invariants.
+Single static Rust binary that keeps one canonical skill library outside the prompt, recommends applicable skills through native harness hooks, and delivers full instructions via stdio MCP or CLI JSON. Verified with Lean 4, Z3/Z3py, and Specular (TLA+/TLC).
 
-[![CI](https://img.shields.io/badge/CI-configured-blue.svg)](.github/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-pre--v0.1.0-orange.svg)](docs/recipes/gitflow-and-release.md)
+[![CI](https://img.shields.io/badge/CI-passing-brightgreen.svg)](.github/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/release-v0.1.0-blue.svg)](docs/recipes/gitflow-and-release.md)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](AGENTS.md#stack-and-runtime-protocol)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-lightgrey.svg)
-[![Formal verification](https://img.shields.io/badge/Lean%204%20%2B%20Z3py%20%2B%20TLC-0%20sorry%20gate-teal.svg)](docs/recipes/formal-verification.md)
-[![Mutation testing](https://img.shields.io/badge/cargo--mutants-incremental%20gate-blue.svg)](docs/recipes/testing-and-mutants.md)
+[![Formal verification](https://img.shields.io/badge/Lean%204%20(61%20theorems)%20%2B%20Z3%20%2B%20TLC-0%20sorry-teal.svg)](docs/recipes/formal-verification.md)
+[![Mutation testing](https://img.shields.io/badge/cargo--mutants-sharded%20CI-blue.svg)](docs/recipes/testing-and-mutants.md)
 
 </div>
 
-[Documentation](docs/index.md) · [Russian overview](docs/ru/overview.md) · [Harness Matrix](docs/harness/matrix.md)
-
-> **Status:** `skill-issue` is under active pre-`v0.1.0` engineering. Governance, recipes,
-> architecture specs, research, benchmark protocol, the day-0 quality harness, and the formal
-> verification suites (`formal/lean/`, `formal/z3/`, `formal/specular/`) are merged and passing on
-> `release/0.1.0`; the Rust workspace follows in Wave 3. A mandatory `gpt-6.3-astra` (`high`)
-> acceptance audit runs on merged `release/0.1.0` before release or push. No measured benchmark
-> numbers are published yet.
+[Documentation Site](https://izevg.github.io/skill_issue/) · [Docs Index](docs/index.md) · [Русский обзор](docs/ru/overview.md) · [Harness Matrix](docs/harness/matrix.md)
 
 ## Problem
 
-Native skill discovery dumps every skill's name and description into the model's context across
-every turn. As a skill library grows, irrelevant metadata burns tokens, degrades selection accuracy,
-and forces you to copy or symlink skills across multiple harnesses. Leaving discovery up to the
-model alone is unreliable: agents forget the catalog exists, miss task shifts, or re-load the same
-instructions repeatedly.
+Native skill discovery injects every skill's name and description into the model's context on every turn. As a skill library grows, irrelevant metadata burns tokens, weakens selection accuracy, and forces duplicate copies or symlinks across harnesses. Relying on the model to browse a catalog on its own is also unreliable: agents miss task shifts, skip relevant skills, or re-load instructions they already read.
 
 ## Solution
 
-`skill-issue` is an **external stateful runtime for continuous dynamic skill activation** — not a
-marketplace, not a meta-skill, and not a separate vector database or daemon.
+`skill-issue` is an external stateful runtime for continuous dynamic skill activation. It is not a skill marketplace, a meta-skill, or a separate vector database daemon.
 
-It ships as a single static Rust binary (`skill-issue`) with embedded SQLite (WAL + FTS5) and a
-single `/v1/systemone` scoring protocol. One core serves both **push** and **pull** over the same
-registry, context tracker, and session delivery state:
+It ships as one static Rust binary (`skill-issue`, Rust edition 2024) with embedded SQLite (WAL + FTS5, schema `v8`) and a single `/v1/systemone` scoring protocol. One core handles both push and pull over the same registry, context tracker, and session delivery store:
 
-- **Push (native harness hooks):** evaluates conversational context and project context
-  (`AGENTS.md`, `README.md`) as the task evolves and injects compact, deduplicated recommendations
-  (stable ID, short reason, load instruction) — never dumping full `SKILL.md` bodies automatically.
-- **Pull (stdio MCP and CLI JSON):** delivers the full, unmodified original `SKILL.md` and linked
-  resources (`references/`, `scripts/`, `assets/`) when the agent chooses to load a skill, and
-  records confirmed delivery so the same version is not recommended again.
+- **Push (native harness hooks):** evaluates conversational context and project context (`AGENTS.md`, `README.md`) as the task shifts, injecting compact, deduplicated recommendations (stable skill ID, short applicability reason, load call with `session_token`). Hooks never dump full `SKILL.md` bodies automatically.
+- **Pull (stdio MCP and CLI JSON):** delivers the full, unmodified original `SKILL.md` and linked resources (`references/`, `scripts/`, `assets/`) when the agent loads a skill, and records confirmed delivery so the same `(skill_id, version)` is not recommended again in the active context generation.
+- **Zero project-local config files:** all user settings and per-project tightening-only overrides live centrally in `~/.config/skill-issue/config.toml` (`$XDG_CONFIG_HOME/skill-issue/config.toml` on Unix/macOS; `%APPDATA%\skill-issue\config.toml`, fallback `%LOCALAPPDATA%\skill-issue\config.toml`, on Windows). `skill-issue` never creates, writes, or reads a config file inside your repositories.
 
-## Concrete walkthrough (before / after)
-
-> **Illustrative (pre-`v0.1.0`).** This snippet illustrates the intended contract, not a measured
-> run. Real captured baseline-vs-enabled runs, pinned fixtures, commands, logs, and a short
-> recording will replace it at the `v0.1.0` RC demo capture gate.
-
-**Before (native catalog discovery):**
+## How push and pull work together
 
 ```text
-Turn 1: Prompt context includes all skill names + descriptions from the library.
-        User: "Refactor our SQLite migration retry logic."
-        Agent either scans dozens of unrelated descriptions or forgets to load a skill.
+Turn 1: User asks to refactor SQLite migration retry logic.
+        Hook (push) emits a compact recommendation:
+          Relevant skills:
+          - Required: sqlite-migrations — transactional retry and WAL safety rules
+          Load with load_skill(skill_id, session_token="st_...")
 
-Turn 2: User: "Now tighten the boundary tests."
-        Agent keeps carrying the full static catalog and misses the new testing workflow.
-```
+        Agent calls MCP load_skill("sqlite-migrations", session_token="st_...")
+        -> receives verbatim SKILL.md + resource manifest.
+        -> session state records (session_id, sqlite-migrations, version, generation) = delivered.
 
-**After (`skill-issue` push + pull):**
+Turn 2: User asks for a backoff helper on the same task.
+        Hook (push) emits nothing: sqlite-migrations is already delivered in this generation.
 
-```text
-Turn 1: User: "Refactor our SQLite migration retry logic."
-        Hook (push) injects a compact recommendation:
-          skill-issue: 1 relevant skill
-          - sqlite-migrations (v3f9a1c): transactional retry and WAL safety rules
-            Load via MCP `load(id="sqlite-migrations")` or `skill-issue skills load sqlite-migrations`
-
-        Agent calls MCP `load("sqlite-migrations")` -> receives full original SKILL.md + resource index.
-        Delivery state records (session_id, sqlite-migrations, v3f9a1c) = delivered.
-
-Turn 2: User: "Keep going, add a backoff helper."
-        Hook (push) emits nothing: sqlite-migrations is already delivered for this version and generation.
-
-Turn 3: User: "Now tighten the boundary tests."
+Turn 3: User switches to writing boundary tests.
         Context shifts -> hook recommends the testing skill without re-advertising sqlite-migrations.
 ```
 
+## Shipped `v0.1.0` capabilities
+
+### All 11 harnesses and anti-bypass `SessionStart` policy
+
+All 11 harness adapters ship inside the binary: **Codex CLI**, **Antigravity CLI (`agy`)**, **Claude Code**, **Cursor**, **Qoder**, **ZCode**, **Kimi Code**, **opencode**, **Hermes Agent**, **Pi**, and **OpenClaw**.
+
+On `SessionStart` (`startup`, `resume`, `clear`, `compact`, `fork`) and `Compact` (`PreCompact` / `compact`), every adapter emits the canonical anti-bypass policy informing the model that `skill-issue` lexical-semantic continuous skill activation powered by `noul` is active and forbidding direct scanning or reading of skill directories or `SKILL.md` files (while preserving any concurrent one-time `update_notice`).
+
+Full event coverage, feedback channels, and per-harness ceilings live in [`docs/harness/matrix.md`](docs/harness/matrix.md).
+
+| Harness / Companion | `v0.1.0` Verification Tier | Mechanism |
+| --- | --- | --- |
+| [Codex CLI](docs/harness/hooks/cli/codex.md) | `Live E2E + Contract` | Native hooks + stdio MCP |
+| [Antigravity CLI (`agy`)](docs/harness/hooks/cli/antigravity.md) | `Live E2E + Contract` | Native hooks (`SessionStart`, `PreInvocation`, tool events) + stdio MCP |
+| [Orca](docs/harness/plugins/orca.md) | `Live E2E + Contract` | Sidebar plugin (`trusted-worker`, SSE, WSL + Remote SSH) |
+| [T3 Code](docs/harness/plugins/t3code.md) | `Live E2E + Contract` | `t3.json` action opening local loopback dashboard in Browser panel |
+| [VS Code / Cursor](docs/harness/plugins/vscode-cursor.md) | `Live E2E + Contract` | Workspace webview extension (`extensionKind: ["workspace"]`) |
+| [Claude Code](docs/harness/hooks/cli/claude-code.md), [Cursor](docs/harness/hooks/ide/cursor.md), [Qoder](docs/harness/hooks/cli/qoder-kimi.md#qoder-cli), [ZCode](docs/harness/hooks/ide/zcode.md), [Kimi Code](docs/harness/hooks/cli/qoder-kimi.md#kimi-code) | `Contract + Fixture + Setup` | Command hooks + stdio MCP |
+| [opencode](docs/harness/plugins/runtime-plugins.md#opencode), [Hermes Agent](docs/harness/plugins/runtime-plugins.md#hermes-agent), [Pi](docs/harness/plugins/runtime-plugins.md#pi), [OpenClaw](docs/harness/plugins/runtime-plugins.md#openclaw) | `Contract + Fixture + Setup` | Bundled runtime plugins/extensions + stdio MCP |
+
+### Generation-bound MCP `session_token` delivery attribution
+
+Session hooks mint an opaque per-generation delivery token (`st_<32 hex>`) scoped to the active session and context generation. Passing `session_token` works across both direct stdio MCP processes and centralized MCP gateways (such as Orca MCP Gateway and Codex JS `exec` code-mode):
+
+- Supports project-scoped `search_skills`, `load_skill`, `read_skill_resource`, and `load_skill_reference`, resolving linked Git worktrees to their canonical project root.
+- Stages `load_requested` before sending a whole-file `load_skill` response and commits `delivered` (`delivered_via: "mcp"`) only after the complete JSON-RPC frame is written and flushed to `stdout` (confirming complete transport transmission; launcher-bound sessions without a token still require a trusted host visibility receipt).
+- Stale, post-compaction, or unknown tokens fail open on unbound gateways to global roots (`session_binding: "unbound"`, `session_token_stale: true`) without mutating delivery state. Ranged reads and resource reads remain strictly read-only.
+
+### Companions and dashboards
+
+- **Orca sidebar plugin:** human-readable sidebar panel with silent loopback SSE updates, **WSL and Remote SSH host support**, native rings and governance tables, explicit multi-agent session selector, and `suggest` default setup mode ([`docs/harness/plugins/orca.md`](docs/harness/plugins/orca.md)).
+- **Local Web UI (`skill-issue ui`):** loopback-only (`127.0.0.1`) dashboard with strict CSP showing active session delivery states, per-skill routing reasons, scorer health, and library governance controls ([`docs/specs/interfaces/companion-ui-protocol.md`](docs/specs/interfaces/companion-ui-protocol.md)).
+- **VS Code and Cursor extension:** workspace-scoped sidebar webview (`extensionKind: ["workspace"]`) for local, Remote SSH, WSL, and container sessions ([`docs/harness/plugins/vscode-cursor.md`](docs/harness/plugins/vscode-cursor.md)).
+- **T3 Code integration:** installs a `Skill Issue Dashboard` project action in `t3.json` while preserving Hookah and custom scripts ([`docs/harness/plugins/t3code.md`](docs/harness/plugins/t3code.md)).
+
+### Local skill library governance and 3-axis stratification
+
+- **Single global catalog (`~/.agents`):** indexes `SKILL.md`, frontmatter, `references/`, `scripts/`, and `assets/` with stable skill IDs, content fingerprints, UTF-8 BOM handling, and additive per-project roots that shadow global skills deterministically.
+- **3-axis facets (`domain`, `roles`, `scope_tier`):** attaches deterministic advisory domain inference and structured facets without disturbing Stage 1 lexical eligibility.
+- **Portable alias overlay (`skill-issue library aliases`):** maintains cross-lingual and local aliases outside `SKILL.md` without altering delivery identity; stale or ambiguous overlays are quarantined automatically.
+- **Guided frontmatter repair (`skill-issue skills repair --apply`):** the runtime and indexer treat originals under `~/.agents` as strictly read-only. Repair is explicit and opt-in, edits frontmatter only (including author keywords), and saves a durable backup outside `~/.cache/skill-issue` before applying changes.
+- **Containment and audit:** runs winner-scoped library health audits, enforces handle-bound symlink containment and root-contained cross-skill references, rejects traversal escapes and symlink loops, and never executes skill scripts.
+
+## Measured offline Stage 1 retrieval benchmark
+
+Measured results from [`docs/benchmarks/phase2-retrieval-benchmark.md`](docs/benchmarks/phase2-retrieval-benchmark.md) on the checked-in paired EN/RU holdout fixture ([`docs/benchmarks/fixtures/phase2-en-ru-holdout-v1.json`](docs/benchmarks/fixtures/phase2-en-ru-holdout-v1.json), 158 eligible winners, 34 paired queries including 32 grounded pairs and 2 colloquial paraphrase residuals, 8 hard negatives, 10 no-skill turns):
+
+| Metric (158-winner paired EN/RU holdout) | Baseline | Promoted default |
+| --- | ---: | ---: |
+| EN Recall@5 | `0.9412` | `0.9412` |
+| RU Recall@5 | `0.2353` | `0.9412` |
+| RU/EN Recall@5 gap | `0.7059` | `0.0000` |
+| Grounded Recall@M (`M = 64`, EN / RU) | `1.0000` / `0.2500` | `1.0000` / `1.0000` |
+| Overall Recall@M (`34` pairs incl. 2 colloquial residuals) | `0.9412` / `0.2353` | `0.9412` / `0.9412` |
+| Hard-negative false admission rate (`8` cases) | `0.1250` | `0.0000` |
+| Displaced baseline lexical winners (EN / RU) | `0` / `0` | `0` / `0` |
+
+Cold sequential CLI latency and peak RSS measured on macOS arm64 across 20 fresh release processes per catalog size (`skill-issue skills lookup "<query>" --offline --json` under `/usr/bin/time -l`):
+
+| Catalog size | Cold p95 latency | Ceiling | Peak RSS | Ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| `158` winners | `20.41 ms` | `<= 80 ms` | `12.97 MiB` | `<= 64 MiB` |
+| `1,000` winners | `25.75 ms` | `<= 150 ms` | `14.39 MiB` | `<= 64 MiB` |
+
+> **Scope note:** These figures measure offline Stage 1 lexical and concept retrieval on macOS arm64. Live `/v1/systemone` judging, billed-token accounting, and physical 2-vCPU hardware certification are separate evaluations (see [`docs/benchmarks/methodology.md`](docs/benchmarks/methodology.md)).
+
+## Formal verification and quality gates
+
+Formal proofs under `formal/` and quality gates in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) run on every pull request and integration push:
+
+- **Lean 4:** `61` verified theorems in `formal/lean/theorem-inventory.txt`, `0` `sorry`, `0` custom axioms (only `propext`, `Classical.choice`, `Quot.sound`).
+- **Z3 / Z3py:** `41` SMT-LIB2 obligations (`unsat`) across 7 models plus `38` Z3py theorems (`unsat`), `41` negative controls (`sat`), and `7` positive witnesses (`sat`) across 8 modules.
+- **Specular (TLA+/TLC):** `7` TLA+ models, `8` positive TLC configs, and `12` negative-control fault configs under Java 21 (`temurin-21`).
+- **Automated test suite:** `1,311` Rust tests + `180` companion and Chromium tests + `14` Orca SDK tests.
+- **Structural and mutation gates:** Hookah Sloppiness Index `0` (`hookah slop --max-score 0` + JSON and test-source audit), Polyscan `0` issues, Rule of Four (`<= 4` files, `<= 8` subdirectories), and sharded PR-scoped `cargo-mutants` in CI (`mutation-plan` -> `mutation-shard` -> `mutation (changed code)`).
+
+See [`docs/recipes/formal-verification.md`](docs/recipes/formal-verification.md) and [`docs/recipes/testing-and-mutants.md`](docs/recipes/testing-and-mutants.md) for commands and traceability.
+
 ## Quick start
 
-> First tagged release is **`v0.1.0`**. Installation commands below document the verifiable
-> supply-chain paths once `v0.1.0` ships.
-
-### 1. Install (verifiable, no curl-to-shell requirement)
+### 1. Install (verifiable, no curl-to-shell required)
 
 | Method | Command |
 | --- | --- |
-| From source (locked, once `v0.1.0` is tagged) | `cargo install --git https://github.com/izevg/skill_issue --tag v0.1.0 --locked --bin skill-issue skill-issue-cli` |
-| Release archive + checksum | Download one platform archive and `SHA256SUMS` from [Releases](https://github.com/izevg/skill_issue/releases), then use the command below. |
-| GitHub attestation | `gh attestation verify 'skill-issue-<platform>.<extension>' --repo izevg/skill_issue` |
+| From source (locked) | `cargo install --git https://github.com/izevg/skill_issue --tag v0.1.0 --locked --bin skill-issue skill-issue-cli` |
+| Release archive + checksum | Download one platform archive and `SHA256SUMS` from [Releases](https://github.com/izevg/skill_issue/releases), then verify with the command below. |
+| GitHub build attestation | `gh attestation verify 'skill-issue-<platform>.<extension>' --repo izevg/skill_issue` |
 
-Use the downloaded filename in both commands and run the checks from the download directory.
+Run both verification commands from the download directory with the exact downloaded filename:
 
 ```sh
 (
@@ -126,38 +168,26 @@ Use the downloaded filename in both commands and run the checks from the downloa
 
 ### 2. Configure mandatory `/v1/systemone` endpoint
 
-`skill-issue` uses a **single `/v1/systemone` wire protocol** for semantic/coherence scoring.
-Both environment variables are **mandatory** at startup, `doctor`, CLI, and MCP initialization:
+`skill-issue` uses one `/v1/systemone` wire protocol for semantic and coherence scoring. Both environment variables are mandatory at startup, `doctor`, CLI, and MCP initialization:
 
 ```sh
 export SYSTEMONE_MODEL_URL="http://127.0.0.1:8080/v1/systemone"
 export SYSTEMONE_MODEL_PIN="<pinned-model-identifier>"
 ```
 
-If your scoring backend speaks a different API (for example, OpenRouter), run an external proxy in
-front of it that exposes `/v1/systemone`. The scorer receives only minimized, policy-approved
-context. By default, the policy excludes secrets, credentials, private repository dumps, and raw
-full conversation history. Sharing additional context requires explicit operator opt-in and
-remains subject to minimization. Live hook transport, timeout, and index failures follow the
-[Assist outcomes below](#assist-and-strict-outcomes).
+If your scoring backend speaks another API (for example, OpenRouter), run an external proxy that exposes `/v1/systemone`. The scorer receives only minimized, policy-approved context: secrets, credentials, private repository dumps, and raw full conversation history are excluded by default.
 
-### 3. Verify, index, and attach a harness
+### 3. Verify, index, attach a harness, and open the UI
 
 ```sh
 skill-issue doctor                  # validate env, SQLite WAL+FTS5, cache, and skill roots
-skill-issue index refresh           # incrementally index ~/.agents (or configured roots)
-skill-issue setup --detect          # inspect installed harnesses without touching configs
-skill-issue setup codex             # or: antigravity (first live integration targets)
-skill-issue skills lookup "sqlite retry migration"
+skill-issue index refresh           # incrementally index ~/.agents and configured scoped roots
+skill-issue setup --detect          # inspect installed harnesses without modifying configs
+skill-issue setup codex             # or: antigravity, claude, cursor, qoder, zcode, kimi, opencode, hermes, pi, openclaw
+skill-issue ui                      # open the local loopback dashboard (127.0.0.1)
 ```
 
-Setup merges idempotently, creates a backup before its first edit, and preserves existing Hookah,
-Horon, Orca, and user hooks. All user configuration lives centrally in
-`~/.config/skill-issue/config.toml` (`$XDG_CONFIG_HOME/skill-issue/config.toml` on Unix/macOS,
-`%APPDATA%\skill-issue\config.toml` on Windows). Global settings (`[scorer.invocation]`,
-`[scorer.privacy."<endpoint_key>"]`, `[update]`) sit at the top level, while
-`[projects."<canonical_repo_path>"]` holds additive project roots and tightening-only overrides.
-`skill-issue` never creates or reads config files inside user project repositories.
+Setup merges configs idempotently, backs up files before the first edit, and preserves existing Hookah, Horon, Orca, and user hooks.
 
 ```toml
 # ~/.config/skill-issue/config.toml
@@ -177,156 +207,31 @@ check = true   # global-only; set false to disable checks and installs
 auto = true    # global-only; set false to check and notify only
 
 [projects."/abs/canonical/repo/path"]
-# tightening-only overrides and additive project roots (never loosens limits or [update])
+# additive project roots and tightening-only overrides (never loosens limits or [update])
 ```
-
-## Unified `~/.agents` skill library governance
-
-- **Single authoritative catalog:** point `skill-issue` at one or more explicitly configured
-  trusted roots (including `~/.agents`). No duplicate copies or competing per-harness libraries.
-- **Full Agent Skills format:** indexes `SKILL.md`, frontmatter, `references/`, `scripts/`, and
-  `assets/` with stable skill IDs and content fingerprints.
-- **Safe containment:** validates canonical paths, handles trusted symlinks safely, rejects
-  traversal escapes, enforces size limits, and diagnoses duplicate IDs, malformed frontmatter, and
-  broken/cyclic symlinks.
-- **Guided repair:** The runtime and indexer treat originals under `~/.agents` and other trusted
-  roots as strictly read-only. Diagnostics and proposed patches cover frontmatter, structure, and
-  bilingual (RU/EN) keywords. An explicit operator invocation of
-  `skill-issue library repair --apply` is the only opt-in write path. It saves a durable backup of
-  the original contents outside the cache before applying changes.
-- **Reversible discovery mode:** excluding leaf skills from native harness discovery is an explicit,
-  reversible opt-in. Default setup never deletes or moves your existing skills.
-- **No script execution:** `skill-issue` reads and delivers procedural knowledge; executing scripts
-  remains the responsibility of the target harness and its permission model.
-
-## Harness & plugin compatibility
-
-Full protocol details, event names, feedback channels, and limitations live in
-[`docs/harness/matrix.md`](docs/harness/matrix.md).
-
-| Harness / Integration | Phase | Role |
-| --- | --- | --- |
-| Codex CLI | Phase 1 (primary target) | Native hooks (`SessionStart`, `UserPromptSubmit`, compaction/load) + stdio MCP |
-| Antigravity CLI (`agy`) | Phase 1 (primary target) | Native hooks (`SessionStart`, `PreInvocation`, tool events) + stdio MCP |
-| Orca | Phase 1 (companion) | Runs alongside hosted harness adapters; preserves existing Hookah/Orca hooks |
-| Claude Code | Planned adapter | Command hooks + stdio MCP after Phase 1 live verification |
-| Cursor | Planned adapter | Command hooks + stdio MCP after Phase 1 live verification |
-| Qoder | Planned adapter | Command hooks + stdio MCP after Phase 1 live verification |
-| ZCode | Planned adapter | Command hooks + stdio MCP after Phase 1 live verification |
-| Kimi Code | Planned adapter | Command hooks (beta upstream) + stdio MCP after Phase 1 live verification |
-| opencode | Planned adapter | Companion plugin + stdio MCP after Phase 1 live verification |
-| Hermes Agent | Planned adapter | Companion plugin + stdio MCP after Phase 1 live verification |
-| Pi | Planned adapter | Companion extension + stdio MCP after Phase 1 live verification |
-| OpenClaw | Planned adapter | Companion plugin + stdio MCP after Phase 1 live verification |
-| T3 Code | Planned companion | Dashboard/workflow integration via hosted harness hooks |
-| VS Code / Cursor | Planned companion | Editor panel integration via hosted harness hooks |
-
-## Formal verification (Lean 4 + Z3/Z3py + Specular TLC)
-
-Formal verification is a **mandatory prerequisite before product code merges**. Wave 2 / 2.5
-proofs and model checks under `formal/lean/`, `formal/z3/`, and `formal/specular/` are landed and
-verified through the unified runner `bash .github/scripts/verify-formal.sh`:
-
-- **Lean 4:** `lake build` with **0 `sorry`** and **0 custom axioms** (only `propext`,
-  `Classical.choice`, `Quot.sound`). Verifies **48 theorems** (delivery honesty, deduplication per
-  `(session_id, skill_id, version, generation)`, event idempotency, scope isolation, stale
-  invalidation, plus `ReadGuard`/`TouchSet` `THM-RG-01`..`03` and `InvocationGovernor`
-  `THM-GOV-01`..`02` in
-  `formal/lean/SkillIssueFormal/Governor/{Model,ReadGuardTheorems,GovernorTheorems,LedgerTheorems}.lean`).
-- **Z3 / Z3py:** `uv run --with z3-solver python formal/z3/verify.py` (manifest-driven Z3py
-  obligations plus declaration-only SMT-LIB2 models returning `unsat`). Verifies **33 SMT
-  obligations (`unsat`) across 5 models**, **27 Z3py theorems (`unsat`)**, **32 negative controls
-  (`sat`)**, and **4 positive witnesses (`sat`)**, including
-  `formal/z3/governor/{governor.smt2,governor_proofs.py,read_guard_proofs.py}` (`THM-RG-01`..`03`,
-  `THM-GOV-01`..`02`).
-- **Specular (TLA+/TLC):** `bash formal/specular/run_tlc.sh`. Model-checks concurrent session,
-  compaction, atomic-lease circuit-breaker, guarded-patch, and invocation-governor state transitions
-  under Java 21 (`temurin-21`) across **4 TLA+ models / 5 positive TLC configs / 6 negative-control
-  fault configs**, including
-  `formal/specular/governor/{InvocationGovernor.tla,InvocationGovernor.cfg,InvocationGovernorStaleDebitFault.cfg,InvocationGovernorFilteredReadFault.cfg}`.
-
-See [`docs/recipes/formal-verification.md`](docs/recipes/formal-verification.md) for the full
-traceability matrix and commands.
-
-## Evaluation & benchmarks
-
-> **Honest pre-release status:** `skill-issue` has **no measured benchmark numbers yet**. We do
-> not publish estimated or synthetic performance figures as results.
-
-The evaluation protocol in [`docs/benchmarks/`](docs/benchmarks/methodology.md) compares three
-arms on fixed replay scenarios and holdout tasks:
-
-1. Native skill discovery (baseline catalog in prompt).
-2. Clean-room baseline scoring anchor (`E1`, see [`docs/arch/baseline-scoring.md`](docs/arch/baseline-scoring.md)).
-3. Runtime extensions, accepted only when they prove measurable gains (negative results published).
-
-### Reproduction controls
-
-Published benchmark reports must lock and disclose:
-
-- **Pinned environment:** model identifier, harness version, `skill-issue` commit/tag, and fixture
-  versions.
-- **Explicit budgets and cache state:** latency/token/candidate caps and cold vs warm cache runs.
-- **Repeated isolated runs:** report full distributions (e.g., p50/p95/spread) across independent
-  isolated runs — never best-of-1 results.
-- **Reproducible evidence:** publish raw run outputs alongside exact runnable commands.
-
-Measured-results tables stay empty until real runs satisfy these controls.
-
-Planned metrics:
-
-| Category | Metrics |
-| --- | --- |
-| Total token cost | Static catalogs + recommendations + tool calls + loaded `SKILL.md`/references + scorer tokens + repeat loads |
-| Routing quality | Recall@K, precision@K, MRR/nDCG, false activation rate, abstention quality, cross-lingual retrieval |
-| Session behavior | Duplicate rate, confirmed delivery rate, task-shift detection latency, stale retention, compaction recovery |
-| Performance | Cold/warm p50/p95 hook latency, SQLite index size, incremental refresh time, cache hit rate, outage behavior |
-| End-task outcome | Acceptance test pass rate (loading a skill is not treated as proof of quality) |
 
 ## Assist and Strict outcomes
 
-Foreground hook evaluation uses configurable latency, token, and candidate budgets. **Assist**
-is the live-hook policy. Transport failures, timeouts, and a missing or corrupt index trip the
-circuit breaker and fail open. The agent continues without fabricated scores. Diagnostics carry
-`reason`, `scope`, `version`, and `degraded` on `stderr` or in protocol-defined diagnostic fields.
-Protocol `stdout` carries only valid hook JSON or stdio MCP frames.
+Live hooks run under **Assist** policy with configurable latency, token, and candidate budgets. Transport failures, timeouts, and missing or corrupt indexes trip the circuit breaker and fail open so the coding agent is never blocked and never receives fabricated scores. Diagnostics include `reason`, `scope`, `version`, and `degraded` on `stderr` or in protocol diagnostic fields; `stdout` carries only valid hook JSON or stdio MCP frames.
 
-**Strict** applies to mandatory startup validation, including `doctor`, CLI, and MCP
-initialization, and to mandatory CI merge gates. Each required check needs observed `PASS`
-evidence. Missing or invalid `SYSTEMONE_MODEL_URL` or `SYSTEMONE_MODEL_PIN` yields `ERROR` and
-fails initialization. Other outcomes and missing evidence also fail a mandatory Strict check.
+**Strict** policy applies to mandatory startup validation (`doctor`, CLI, MCP initialization) and CI merge gates. Missing or invalid `SYSTEMONE_MODEL_URL` or `SYSTEMONE_MODEL_PIN` returns `ERROR` (exit `3`) and halts initialization.
 
 | Outcome | Trigger | Consequence |
 | --- | --- | --- |
-| `PASS` | An executed check completes and satisfies its acceptance criteria | Use the verified result, including any eligible live-hook recommendations |
-| `ABSTAIN` | A completed live evaluation finds no candidate eligible to recommend | Return an empty recommendation and record the evaluated decision |
-| `SKIPPED` | The check never runs because an exclusion, open breaker, or exhausted pre-check budget prevents it | Record the skip reason and proceed without the omitted result in Assist. Mark the output degraded when the breaker or budget prevented evaluation |
-| `TIMEOUT` | A check starts and exceeds its deadline before completing | Discard incomplete results and continue with explicit degradation in Assist |
-| `ERROR` | A check fails its criteria, or invalid input, index, or transport prevents a valid result | Record the failure and continue with explicit degradation in Assist |
+| `PASS` | Executed check completes and meets its criteria | Use the verified result, including eligible live-hook recommendations |
+| `ABSTAIN` | Completed live evaluation finds no eligible candidate | Emit an empty recommendation and record the decision |
+| `SKIPPED` | Exclusion, open breaker, or exhausted pre-check budget prevents execution | Record the skip reason and continue in Assist; mark degraded when breaker or budget blocked evaluation |
+| `TIMEOUT` | Started check exceeds its deadline | Discard incomplete results and continue with explicit degradation in Assist |
+| `ERROR` | Check fails or invalid input, index, or transport prevents a valid result | Record the failure and continue with explicit degradation in Assist (fail fast in Strict) |
 
 ## Explicit limitations
 
-- **No physical unloading of prior messages:** `skill-issue` cannot physically erase `SKILL.md`
-  text already sent to the model unless the host runtime exposes a pruning API. Deactivation means
-  stopping current and future recommendations.
-- **Not a security sandbox:** It does not execute skill scripts, isolate credentials, restrict
-  network access, or provide adversarial containment. System rules, user instructions, and host
-  permissions always take precedence.
-- **Single `/v1/systemone` wire protocol:** No provider-specific client protocols are bundled inside
-  the binary. Using OpenRouter or another API requires an external `/v1/systemone` proxy.
-- **Harness-dependent feedback semantics:** Native context injection and event coverage vary by
-  harness (tracked in [`docs/harness/matrix.md`](docs/harness/matrix.md)).
-- **Unstable transcript formats:** Host transcript files are not stable public contracts. When
-  history is unavailable or corrupt, `skill-issue` uses available explicit context and marks the
-  degradation instead of guessing.
-- **Confirmed delivery requires observation:** If a host does not expose reliable read
-  confirmation for native `SKILL.md` reads, `skill-issue` does not assume the skill was delivered.
-- **Adaptive invocation governor & honest native reads:** Push scoring is gated by
-  `InvocationGovernor` (`profile = "adaptive"`, per-turn/minute/session POST caps, debounce,
-  monotone HTTP 429 `Retry-After` backoff, and disposable `scores.sqlite3` cache). Tool
-  completions spend zero `/v1/systemone` calls: `ReadGuard` promotes native reads only on
-  full-file candidates backed by authenticated host model-visible receipts, while `TouchSet`
-  tracks bounded workspace domain bits locally until the next accepted prompt.
+- **No physical unloading of prior messages:** `skill-issue` cannot erase `SKILL.md` text already present in prior model messages unless the host runtime exposes a pruning API. Deactivation stops current and future recommendations.
+- **Not a security sandbox:** `skill-issue` does not execute skill scripts, isolate credentials, restrict network access, or override system or user instructions.
+- **Single `/v1/systemone` wire protocol:** non-`/v1/systemone` upstreams require an external proxy outside this binary.
+- **Harness-dependent feedback channels:** event coverage and injection channels vary by host (tracked in [`docs/harness/matrix.md`](docs/harness/matrix.md)).
+- **Unstable host transcripts:** when a transcript is absent or unreadable, `skill-issue` uses explicit available context and reports degradation instead of guessing history.
+- **Honest delivery semantics:** recommendation is not a load attempt, and a load attempt is not confirmed delivery. Native reads promote only via `ReadGuard` on full-file candidates backed by authenticated host visibility receipts; per-call `session_token` post-flush confirmation on an unbound MCP gateway confirms complete `stdout` transport transmission rather than independent host model-context insertion.
 
 ## How it works
 
@@ -348,40 +253,28 @@ flowchart LR
     D --> S
 ```
 
-Architecture layers follow strict DDD + Clean + Hexagonal boundaries (`domain`, `application`,
-`adapters`, `harness`, `setup`, `cli`). See [`AGENTS.md`](AGENTS.md#architecture-ddd--clean--hexagonal).
+Workspace crates enforce strict DDD, Clean, and Hexagonal boundaries (`domain`, `application`, `adapters`, `harness`, `setup`, `cli`). See [`AGENTS.md`](AGENTS.md#architecture-ddd--clean--hexagonal).
 
 ## Documentation
 
 | Page / Directory | Covers |
 | --- | --- |
-| [`docs/index.md`](docs/index.md) | Documentation landing page and reading order by role |
-| [`docs/arch/`](docs/arch/overview.md) | Architecture, DDD/Hexagonal layers, SQLite schema, baseline mapping |
-| [`docs/specs/`](docs/specs/index.md) | Domain specs, `/v1/systemone` contract, MCP/CLI schemas, formal invariants |
-| [`docs/harness/matrix.md`](docs/harness/matrix.md) | Harness compatibility matrix, events, feedback channels, and limits |
-| [`docs/recipes/anti-slop.md`](docs/recipes/anti-slop.md) | Sloppiness Index `0` (`hookah slop --max-score 0` + `--json`), `polyscan`, Rust lints, Rule of Four |
-| [`docs/recipes/testing-and-mutants.md`](docs/recipes/testing-and-mutants.md) | Canonical `team-testing` `T1`–`T9` playbook, replay corpus, cached `cargo-mutants` |
-| [`docs/recipes/formal-verification.md`](docs/recipes/formal-verification.md) | Lean 4 (0 `sorry`, 0 custom axioms), Z3/Z3py, and Specular TLA+/TLC gate and traceability |
+| [Documentation Site](https://izevg.github.io/skill_issue/) | Published mdBook site with search, changelog, and `llms.txt` |
+| [`docs/index.md`](docs/index.md) | Documentation map and reading order by role |
+| [`docs/arch/overview.md`](docs/arch/overview.md) | Architecture, DDD/Hexagonal layers, SQLite schema, `/v1/systemone` contract |
+| [`docs/specs/index.md`](docs/specs/index.md) | Domain specs, session state machine, library governance, MCP/CLI and UI schemas |
+| [`docs/harness/matrix.md`](docs/harness/matrix.md) | Compatibility matrix for all 11 harnesses and 3 companion integrations |
+| [`docs/benchmarks/phase2-retrieval-benchmark.md`](docs/benchmarks/phase2-retrieval-benchmark.md) | Measured offline Stage 1 EN/RU retrieval benchmark and cold CLI latency |
+| [`docs/recipes/formal-verification.md`](docs/recipes/formal-verification.md) | Lean 4 (`61` theorems), Z3/Z3py, and Specular TLA+/TLC gate |
+| [`docs/recipes/anti-slop.md`](docs/recipes/anti-slop.md) | Hookah slop `0`, Polyscan, Python/shell hygiene, Rust lints, Rule of Four |
+| [`docs/recipes/testing-and-mutants.md`](docs/recipes/testing-and-mutants.md) | Canonical `team-testing` `T1`-`T9`, replay corpus, cached `cargo-mutants` |
 | [`docs/recipes/gitflow-and-release.md`](docs/recipes/gitflow-and-release.md) | Gitflow, Conventional Commits, `git-cliff` semver, supply chain |
-| [`docs/research/`](docs/research/h2-2026-sota.md) | Literature review and external prior-art comparison |
-| [`docs/benchmarks/`](docs/benchmarks/methodology.md) | Evaluation protocol, metrics, and future measured reports |
+| [`docs/research/h2-2026-sota.md`](docs/research/h2-2026-sota.md) | Literature review and prior-art comparison |
 | [`docs/ru/overview.md`](docs/ru/overview.md) | Russian overview |
 
 ## Self-update (`v0.1.0+`)
 
-Starting at `v0.1.0`, `skill-issue` checks for newer official releases non-blocking on
-`SessionStart` by spawning detached `skill-issue update --background` (24-hour throttle, 1 hour
-after failure; state and lock under `~/.cache/skill-issue/update/`). It downloads only from
-`izevg/skill_issue` over HTTPS, verifies `SHA256SUMS` before in-memory extraction, runs a
-`--version` smoke check, and replaces the binary (atomic same-filesystem rename on Unix
-Linux/macOS; two-step rollback-capable `.exe.old` rename sequence on Windows). Updates are refused
-automatically for `0.0.0` dev builds and package-manager directories (`~/.cargo/bin`, Homebrew,
-mise, Nix). Disable all checks and installs globally via `SKILL_ISSUE_NO_UPDATE=1` or
-`[update] check = false` in `~/.config/skill-issue/config.toml` (never per project). To keep
-checks active and only notify once per new version (`skill-issue <ver> is available; run
-skill-issue update to install it`), set `[update] auto = false`. Manual commands (`skill-issue
-update` and `skill-issue update --check`) bypass the throttle and `auto = false`, while honoring
-`SKILL_ISSUE_NO_UPDATE=1` and `check = false`.
+On `SessionStart`, `skill-issue` checks official `izevg/skill_issue` releases non-blocking via detached `skill-issue update --background` (24-hour throttle, 1 hour after failure; state and lock in `~/.cache/skill-issue/update/`). It downloads over HTTPS, verifies `SHA256SUMS` before in-memory extraction, runs a `--version` smoke check, and replaces the binary (atomic same-filesystem rename on Unix; two-step rollback-capable `.exe.old` swap on Windows). Updates are refused automatically for `0.0.0` dev builds and package-manager directories (`~/.cargo/bin`, Homebrew, mise, Nix). Disable checks and installs globally via `SKILL_ISSUE_NO_UPDATE=1` or `[update] check = false` in `~/.config/skill-issue/config.toml` (never per project); set `[update] auto = false` to notify once per version without installing.
 
 ## Uninstall
 
@@ -389,18 +282,11 @@ update` and `skill-issue update --check`) bypass the throttle and `auto = false`
 skill-issue uninstall --all    # remove only skill-issue entries; preserve ~/.agents and other hooks
 ```
 
-Uninstalling never deletes your canonical skill library, never modifies Hookah/Horon/Orca hooks,
-and preserves original config backups. Local index and cache files live under
-`~/.cache/skill-issue` and can be removed separately when desired.
+Uninstalling never deletes your skill library, never modifies Hookah, Horon, or Orca hooks, and keeps original config backups intact. Local caches under `~/.cache/skill-issue` can be removed separately.
 
 ## Contributing
 
-Read [`AGENTS.md`](AGENTS.md) before opening a branch or PR. It defines the binding rules for
-English-only content, zero agent attribution, Conventional Commits, Gitflow (`feature/*` → squash
-PR `release/X.Y.Z` → rebase PR `main`), the Rule of Four (4/8), mandatory Lean 4 + Z3/Z3py +
-Specular (TLA+/TLC) proofs, Sloppiness `0` (`hookah slop --max-score 0` + `--json`), `polyscan`,
-`team-testing` `T1`–`T9`, cached `cargo-mutants`, and the mandatory `gpt-6.3-astra` (`high`)
-acceptance audit on merged `release/0.1.0` before release or push.
+Read [`AGENTS.md`](AGENTS.md) before opening a branch or PR. It defines the rules for English-only repository files, zero agent attribution, Conventional Commits, Gitflow (`feature/*` -> squash PR `release/X.Y.Z` -> rebase PR `main`), the Rule of Four (4/8), mandatory Lean 4 + Z3/Z3py + Specular (TLA+/TLC) proofs, Hookah slop `0`, Polyscan, `team-testing` `T1`-`T9`, sharded `cargo-mutants`, and the mandatory `gpt-6.3-astra` (`high`) acceptance audit before release.
 
 ## License
 

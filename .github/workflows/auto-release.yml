@@ -7,6 +7,7 @@ name: auto-release
 #      commit types (docs, chore, ci, test, refactor, style, build) stop cleanly here.
 #   3. Calls release.yml to build cross-platform artifacts, generate per-archive .sha256 files,
 #      SHA256SUMS, and build provenance attestations, then create the `vX.Y.Z` tag and Release.
+#   4. Calls pages.yml to rebuild the docs site so its changelog page lists the new release.
 # The version is never committed back to main: Cargo.toml stays at 0.0.0.
 
 on:
@@ -79,3 +80,12 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
       ref: ${{ github.event.workflow_run.head_sha }}
+
+  site:
+    name: site
+    needs: release
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml

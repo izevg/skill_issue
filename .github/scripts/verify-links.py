@@ -33,7 +33,12 @@ def collect_markdown_files(root: Path) -> list[Path]:
         capture_output=True,
         check=True,
     )
-    items = [entry.decode("utf-8") for entry in proc.stdout.split(b"\0") if entry]
+    items = [
+        entry.decode("utf-8")
+        for entry in proc.stdout.split(b"\0")
+        # mdBook SUMMARY.md links resolve inside target/site/src/ and are verified by site.py check.
+        if entry and entry != b"site/SUMMARY.md"
+    ]
     return sorted(root / rel for rel in items if (root / rel).is_file())
 
 

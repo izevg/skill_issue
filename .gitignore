@@ -6,3 +6,6 @@
 /mutants.out.old
 
 node_modules/
+
+__pycache__/
+*.py[cod]
