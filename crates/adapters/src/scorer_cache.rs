@@ -1,6 +1,10 @@
 //! Disposable, independently opened SQLite numeric score cache.
 
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -39,6 +43,18 @@ fn cache_error(error: impl std::fmt::Display) -> CacheLookupError {
     }
 }
 
+fn check_missing_ancestors(path: &Path, not_found: &io::Error) -> Result<(), CacheLookupError> {
+    for ancestor in path.ancestors().skip(1) {
+        match fs::metadata(ancestor) {
+            Ok(meta) if !meta.is_dir() => return Err(cache_error(not_found)),
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(cache_error(err)),
+        }
+    }
+    Ok(())
+}
+
 impl ScorerCachePort for SqliteScorerCache {
     fn batch_key_digest(&self, key: &AbstractCacheKey) -> String {
         batch_key_digest(key)
@@ -58,7 +74,10 @@ impl ScorerCachePort for SqliteScorerCache {
     ) -> Result<Option<CacheBatch>, CacheLookupError> {
         match fs::metadata(&self.path) {
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                check_missing_ancestors(&self.path, &error)?;
+                return Ok(None);
+            }
             Err(error) => return Err(cache_error(error)),
         }
         let connection = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -202,4 +221,35 @@ pub(crate) fn key_hash(key: &AbstractCacheKey) -> [u8; 32] {
     field(&mut hash, candidates_hash(key));
     field(&mut hash, body_hash(key));
     hash.finalize().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, io};
+
+    use super::check_missing_ancestors;
+
+    #[test]
+    fn check_missing_ancestors_rejects_file_ancestor_and_allows_missing_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Arrange
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("missing/scores.sqlite3");
+        let blocker = dir.path().join("not-a-dir");
+        fs::write(&blocker, "file")?;
+        let direct = blocker.join("scores.sqlite3");
+        let nested = blocker.join("nested/scores.sqlite3");
+        let not_found = io::Error::new(io::ErrorKind::NotFound, "not found");
+
+        // Act
+        let missing_res = check_missing_ancestors(&missing, &not_found);
+        let direct_res = check_missing_ancestors(&direct, &not_found);
+        let nested_res = check_missing_ancestors(&nested, &not_found);
+
+        // Assert
+        assert_eq!(missing_res, Ok(()));
+        assert!(direct_res.is_err());
+        assert!(nested_res.is_err());
+        Ok(())
+    }
 }

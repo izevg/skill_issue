@@ -55,6 +55,12 @@ impl Sandbox {
             .env("SKILL_ISSUE_NO_UPDATE", "1")
             .env("SYSTEMONE_MODEL_URL", "http://127.0.0.1:1")
             .env("SYSTEMONE_MODEL_PIN", "fixture@1.0.0");
+        #[cfg(windows)]
+        for key in ["SystemRoot", "WINDIR", "COMSPEC"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
         cmd
     }
 

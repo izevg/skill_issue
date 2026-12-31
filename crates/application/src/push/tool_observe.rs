@@ -272,6 +272,21 @@ fn apply_verified_witness(
     }
 }
 
+fn join_root_rel_path(root_path: &str, rel_path: &str) -> String {
+    let (sep, other) = if root_path.contains('\\') {
+        ("\\", '/')
+    } else {
+        ("/", '\\')
+    };
+    let mut joined = root_path.trim_end_matches(['/', '\\']).to_owned();
+    let rel = rel_path.trim_start_matches(['/', '\\']);
+    if !rel.is_empty() {
+        joined.push_str(sep);
+        joined.push_str(&rel.replace(other, sep));
+    }
+    joined
+}
+
 pub(super) fn stat_active_artifact(
     fs: &dyn LibraryFsPort,
     store: &dyn StateStorePort,
@@ -280,11 +295,8 @@ pub(super) fn stat_active_artifact(
     let Some(root) = store.load_skill_root(&record.key.scope_root_id)? else {
         return Ok(None);
     };
-    let path = std::path::Path::new(&root.root_path).join(&record.rel_path);
-    let Some(path) = path.to_str() else {
-        return Ok(None);
-    };
-    fs.stat_skill_artifact(&root.scope_root_id, path)
+    let path = join_root_rel_path(&root.root_path, &record.rel_path);
+    fs.stat_skill_artifact(&root.scope_root_id, &path)
 }
 
 fn try_promote_native(
@@ -382,4 +394,33 @@ pub fn handle_tool_observed(
         }
     }
     record_workspace_touch(deps, req, &syntax)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::join_root_rel_path;
+
+    #[test]
+    fn join_root_rel_path_preserves_posix_and_windows_separators() {
+        assert_eq!(
+            join_root_rel_path("/home/dev/.agents/skills", "sql-opt/SKILL.md"),
+            "/home/dev/.agents/skills/sql-opt/SKILL.md"
+        );
+        assert_eq!(
+            join_root_rel_path("/home/dev/.agents/skills/", "/sql-opt\\SKILL.md"),
+            "/home/dev/.agents/skills/sql-opt/SKILL.md"
+        );
+        assert_eq!(
+            join_root_rel_path(r"C:\Users\dev\.agents\skills", "sql-opt/SKILL.md"),
+            r"C:\Users\dev\.agents\skills\sql-opt\SKILL.md"
+        );
+        assert_eq!(
+            join_root_rel_path(r"C:\Users\dev\.agents\skills\", r"\sql-opt/SKILL.md"),
+            r"C:\Users\dev\.agents\skills\sql-opt\SKILL.md"
+        );
+        assert_eq!(
+            join_root_rel_path("/home/dev/.agents/skills", ""),
+            "/home/dev/.agents/skills"
+        );
+    }
 }

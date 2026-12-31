@@ -193,10 +193,13 @@ def run_case(target, root, binary, case):
     return outcome
 
 
+INTEGRATION_BUDGET_MS = 10_000 if os.name == "posix" else 30_000
+
+
 def budget(target):
     if target.startswith(("skill-issue-domain::", "skill-issue-application::")):
         return 100
-    return 10_000
+    return INTEGRATION_BUDGET_MS
 
 
 def run_target(name, root, binary, filters):
@@ -249,7 +252,7 @@ def case_metrics():
         flakeCount=flakes,
         slowCount=len(slow),
         slowCases=slow,
-        slowBudgetMs={"unit": 100, "integration": 10_000},
+        slowBudgetMs={"unit": 100, "integration": INTEGRATION_BUDGET_MS},
         caseLatencyMs=times,
         slowestCases=sorted(measured, key=lambda row: -row["durationMs"])[:5],
     )
